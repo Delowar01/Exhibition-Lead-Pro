@@ -13,6 +13,23 @@ canned, and the real read-back helper ran against a throwaway database. That is 
 the restore rehearsal. Treat the first VPS run of each script as the first integration test and read
 its output in full.
 
+**A3 correction (after the restore run of 2026-11-27).** `b30-restore-rehearsal.sh` only; the set, the
+other scripts and the set format are unchanged. That run restored the database and the archive correctly and
+failed two checks, both reproduced offline with a real Docker daemon:
+- step 6, `readback` — the set's `b30-readback.ts` is mode 0600 and owned by the host user (the set script's
+  `chmod 600`), so the read-back container (uid 999) could not open its bind mount and printed no `B30_READBACK`
+  line. Step 6 now mounts a private 0644 copy, made only when its SHA-256 equals the manifest's
+  `readback_helper_sha256` (otherwise `CHECK FAIL: readback_helper`); the set is never changed.
+- step 7, `verify_counts` — with no bucket configured the product's discovery cannot attribute a legacy
+  reference at all (every one counted `unattributable`, none `unregistered`). Step 7 now passes two FIXED
+  placeholder values, `DEFAULT_OBJECT_STORAGE_BUCKET_ID=b30-offline-placeholder` and
+  `PRIVATE_OBJECT_DIR=/b30-offline-placeholder/.private` (never a host value, never a credential; `--verify`
+  never calls the legacy source), and additionally REQUIRES `vf_unattributable=0`.
+- step 2 — the readiness poll asks over TCP (`pg_isready -h 127.0.0.1`): the image's temporary init server
+  listens on no TCP address, so the poll no longer accepts it moments before it shuts down.
+- when step 6 prints no `B30_READBACK` line or step 7's summary cannot be parsed, the container exit code and
+  error code tokens only (for example `EACCES`) are logged — never text, paths, keys or values.
+
 **v1.2 (after the set run of 2026-11-22).** The first run of `b30-backup-set.sh` on the VPS was that
 integration test, and it failed: the dump was taken, the schema fingerprint was refused, the set was
 left INCOMPLETE. v1.2 changes `b30-backup-set.sh` only, in two places:
@@ -31,7 +48,7 @@ the API and migrate images). On the VPS, steps 3–6 have still never run.
 | file | role | sha256 |
 |---|---|---|
 | `b30-backup-set.sh` | A2 recovery backup set (VPS) | `bbb86d2c6a162f04f99dedee002f5ebde74583f721db93f30e31b022e2689cd1` |
-| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `f9aad8d3efee23eefdbaa6f5bdaabced786182abd732329e0d2f7899068f9efc` |
+| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `d6cb9bf9a4f2febc6ca495984078773873a2d3f190d9cabcf64d61ba5d2680ad` |
 | `b30-readback.ts` | read-only decrypt / read-back helper (runs inside the rehearsal) | `b50acc0695c0ef8811a4c3fea7a7ee7216fcd63705261f8d72357e40d074a27c` |
 | `b30-keyid-owner.sh` | A1 owner-side key-id check (owner's machine only) | `91e647ef84ca454dcd20e4d3939bb2bdf247601582002e1eff21e2f024d462d0` |
 
@@ -160,8 +177,8 @@ the set. Nothing in this toolkit deletes any backup, set or volume content.
 | throwaway postgres (rehearsal; the stack's postgres image) | image default | `b30-restore` (internal, no egress) | throwaway volume `b30-restore-pgdata` |
 | extraction (rehearsal) | 0:0 | none | set directory `:ro`, throwaway volume `b30-restore-objectdata` (rw, the only rw use) |
 | ownership check (rehearsal) | 0:0 | none | throwaway object volume `:ro` |
-| read-back helper (rehearsal) | 999:999 | `b30-restore` | throwaway object volume `:ro`, the set's `b30-readback.ts` `:ro`, key via `--env-file` only |
-| product `migrate-storage --verify` (rehearsal; invoked as `tsx ./scripts/migrate-storage.ts`, the package script's own command, so no package manager needs network) | 999:999 | `b30-restore` | throwaway object volume `:ro`, key via `--env-file` only; no bucket variable → legacy driver null, fully offline |
+| read-back helper (rehearsal) | 999:999 | `b30-restore` | throwaway object volume `:ro`, a private 0644 copy of the set's `b30-readback.ts` (SHA-256 = manifest) `:ro`, key via `--env-file` only |
+| product `migrate-storage --verify` (rehearsal; invoked as `tsx ./scripts/migrate-storage.ts`, the package script's own command, so no package manager needs network) | 999:999 | `b30-restore` | throwaway object volume `:ro`, key via `--env-file` only; two fixed placeholder legacy-layout values (no host value, no credential; the legacy source is never called in `--verify`), fully offline |
 
 The live volume name appears only in the set script and only with `:ro`; the restore script never
 references it, never touches the live database or the bucket, and the key env file is checked to
@@ -195,7 +212,8 @@ contain exactly the one key line so no database or bucket variable can be inject
 ## 10. Known limitations
 
 - Docker integration: `b30-backup-set.sh` verified locally since v1.2 (real client and PostgreSQL, stand-in images);
-  the restore rehearsal NOT VERIFIED locally. Either way the first VPS execution of a step is its first run there.
+  the restore rehearsal verified locally since the A3 correction (real client and PostgreSQL, a stand-in migrate image
+  built from the product commit's recipe, synthetic set and key). Either way the first VPS execution of a step is its first run there.
 - The set proves consistency between a dump and a volume archive taken in the same quiet period; the
   application does not enforce the quiet period.
 - A set held only on the VPS does not protect against total VPS loss (see §4 step 5).
