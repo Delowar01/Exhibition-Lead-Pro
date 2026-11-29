@@ -29,6 +29,20 @@ export { CAPABILITY_HEADER };
 
 type Trusted = Exclude<ClassifiedFileUrl, { kind: "rejected" }>;
 
+/**
+ * Where the platform lets us choose (fetch on web), a request that carries the
+ * session or the upload capability is never redirected: a redirect fails it
+ * (RequestRedirect "error"), so neither credential can be carried to whatever
+ * a redirect names. A legacy signed GCS URL carries no Lead Capture credential
+ * and keeps the default. On Android the native downloader/uploader (OkHttp)
+ * offers no such switch; there the API answers these routes directly (never a
+ * redirect — test/contact-card-image-url.test.ts) and OkHttp drops the
+ * Authorization header on a redirect to another host.
+ */
+export function redirectPolicy(target: Trusted): "error" | "follow" {
+  return target.kind === "first_party" ? "error" : "follow";
+}
+
 /** Classify against the configured API origin and build the headers; throws a fixed error before any request when refused. */
 function prepare(url: string, op: "get" | "put", extra: { uploadToken?: string | null; contentType?: string } = {}): { target: Trusted; headers: Record<string, string> } {
   const classified = classifyFileUrl(url, getBaseUrl());
@@ -49,7 +63,7 @@ export async function downloadPrivateFile(url: string, localUri: string): Promis
 /** Web platform: fetch a private file as a Blob. */
 export async function fetchPrivateBlob(url: string): Promise<Blob> {
   const { target, headers } = prepare(url, "get");
-  const res = await fetch(target.url, { headers });
+  const res = await fetch(target.url, { headers, redirect: redirectPolicy(target) });
   if (!res.ok) throw new Error(`Download failed (${res.status})`);
   return res.blob();
 }
@@ -83,7 +97,7 @@ export async function putPrivateUpload(uploadURL: string, uploadToken: string | 
   if (Platform.OS === "web") {
     const resp = await fetch(fileUri);
     const blob = await resp.blob();
-    const put = await fetch(target.url, { method: "PUT", body: blob, headers });
+    const put = await fetch(target.url, { method: "PUT", body: blob, headers, redirect: redirectPolicy(target) });
     if (!put.ok) throw new Error(`Upload failed (${put.status})`);
     return;
   }

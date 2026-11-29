@@ -55,6 +55,7 @@ import { useSettings } from "@/contexts/SettingsContext";
 import { useColors } from "@/hooks/useColors";
 import { useLocale } from "@/hooks/useLocale";
 import { answerWasLost, lostConnectionOrSession } from "@/lib/api-failure";
+import { trustedCardImageUrl } from "@/lib/card-image-url";
 import { formatGregorian } from "@/lib/date";
 import { enqueueFailureKeys } from "@/lib/offline-queue-store-model";
 import { scanActionFailureKey } from "@/lib/scan-error";
@@ -140,7 +141,8 @@ export default function ScanReviewScreen() {
   });
 
   const { token } = useAuth();
-  const scanId = params.scanId ? Number(params.scanId) : 0;
+  // A route parameter is untrusted text: only a positive integer names a scan.
+  const scanId = /^[1-9][0-9]{0,9}$/.test(params.scanId ?? "") ? Number(params.scanId) : 0;
   const reprocess = useReprocessScan();
   const rerunAi = useScoreScan();
   const replaceImage = useReplaceScanImage();
@@ -228,9 +230,10 @@ export default function ScanReviewScreen() {
   const [rotation, setRotation] = useState(0);
 
   const ocrLang = language === "ar" ? "ar" : "en";
-  const base = getBaseUrl();
-  const imageUri =
-    scanId && base ? `${base}/api/scans/${scanId}/image?v=${imageVersion}` : null;
+  // The scan image is requested with the session token: only the API's own
+  // scan-image route on the configured API origin (lib/card-image-url.ts).
+  const imagePath = scanId > 0 ? trustedCardImageUrl(`/api/scans/${scanId}/image`, getBaseUrl()) : null;
+  const imageUri = imagePath ? `${imagePath}?v=${imageVersion}` : null;
   const imageHeaders = token ? { Authorization: `Bearer ${token}` } : undefined;
 
   const scale = useSharedValue(1);
@@ -380,7 +383,7 @@ export default function ScanReviewScreen() {
       latitude: gps.latitude,
       longitude: gps.longitude,
       gpsAccuracy: gps.gpsAccuracy,
-      cardImageUrl: params.scanId ? `/api/scans/${params.scanId}/image` : null,
+      cardImageUrl: scanId > 0 ? `/api/scans/${scanId}/image` : null,
       // Link the originating scan so the created (or matched) contact records
       // this capture as a permanent interaction.
       scanId: scanId || undefined,
