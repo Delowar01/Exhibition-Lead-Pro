@@ -86,7 +86,9 @@ export default function SyncScreen() {
   // "Needs attention" = what will not go through by itself: a failed item and
   // a capture that matches an existing contact (the user decides).
   const failed = queue.filter((it) => it.status === "failed" || it.status === "conflict");
-  const pending = queue.filter((it) => it.status !== "failed" && it.status !== "conflict");
+  // Cards the server has read: no contact exists until the user reviews and saves each one.
+  const toReview = queue.filter((it) => it.status === "review");
+  const pending = queue.filter((it) => it.status !== "failed" && it.status !== "conflict" && it.status !== "review");
   const canSync = isOnline && queue.length > 0 && !isSyncing;
   const photos = queue.filter((it) => it.kind === "scan" && typeof it.imageBytes === "number");
   // This account's photos that were put back without their details and wait for a decision.
@@ -117,6 +119,24 @@ export default function SyncScreen() {
     ]);
   }
 
+  // Open a read card on the review screen; only its Save there creates the contact.
+  function openReview(item: QueueItem) {
+    if (!item.scanId) return;
+    router.push({
+      pathname: "/scan-review",
+      params: {
+        data: JSON.stringify(item.extracted ?? {}),
+        scanId: String(item.scanId),
+        source: item.source === "signature" ? "signature" : "card",
+        lat: item.latitude != null ? String(item.latitude) : "",
+        lng: item.longitude != null ? String(item.longitude) : "",
+        acc: item.gpsAccuracy != null ? String(item.gpsAccuracy) : "",
+        eventId: item.eventId != null ? String(item.eventId) : "",
+        reviewItemId: item.id,
+      },
+    });
+  }
+
   function onSyncPress() {
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     syncNow();
@@ -126,14 +146,17 @@ export default function SyncScreen() {
     const isFailed = item.status === "failed";
     const isConflict = item.status === "conflict";
     const isSyncingItem = item.status === "syncing";
-    const statusColor = isFailed ? colors.destructive : isSyncingItem || isConflict ? colors.primary : "#F59E0B";
+    const isReview = item.status === "review";
+    const statusColor = isFailed ? colors.destructive : isSyncingItem || isConflict || isReview ? colors.primary : "#F59E0B";
     const statusLabel = isFailed
       ? t("sync.failed")
       : isConflict
         ? t("sync.conflict")
-        : isSyncingItem
-          ? t("sync.syncing")
-          : t("sync.pending");
+        : isReview
+          ? t("sync.toReview")
+          : isSyncingItem
+            ? t("sync.syncing")
+            : t("sync.pending");
     const icon: keyof typeof Feather.glyphMap = item.kind === "scan" ? "camera" : "user";
     const title = item.label || (item.recovered ? t("sync.recoveredLabel") : t("contacts.newContact"));
     // Why it is not through yet — in the user's language, never the raw error text.
@@ -141,7 +164,9 @@ export default function SyncScreen() {
       ? t(item.conflict?.afterLostAnswer ? "sync.problem.duplicateMaybeSaved" : "sync.problem.duplicateNamed", {
           name: item.conflict?.name ?? t("sync.problem.duplicateUnnamed"),
         })
-      : isFailed || item.errorKind
+      : isReview
+        ? t("sync.reviewHint")
+        : isFailed || item.errorKind
         ? t(syncProblemKey(item.errorKind))
         : null;
     return (
@@ -158,12 +183,24 @@ export default function SyncScreen() {
           </Text>
           <Text numberOfLines={1} style={[styles.rowSub, { color: colors.mutedForeground, textAlign }]}>
             {sourceLabel(t, item.source)} · {timeAgo(t, item.createdAt)}
-            {item.kind === "scan" ? t("sync.needsOcr") : ""}
+            {item.kind === "scan" && !isReview ? t("sync.needsOcr") : ""}
           </Text>
           {problem ? (
             <Text numberOfLines={3} style={[styles.rowError, { color: isFailed ? colors.destructive : colors.mutedForeground, textAlign }]}>
               {problem}
             </Text>
+          ) : null}
+          {isReview ? (
+            <View style={[styles.conflictActions, { flexDirection: isRTL ? "row-reverse" : "row" }]}>
+              <Pressable
+                onPress={() => openReview(item)}
+                hitSlop={6}
+                style={[styles.conflictBtn, { borderColor: colors.primary }]}
+                testID={`button-review-${item.id}`}
+              >
+                <Text style={[styles.conflictBtnText, { color: colors.primary }]}>{t("sync.reviewAction")}</Text>
+              </Pressable>
+            </View>
           ) : null}
           {isConflict && item.conflict ? (
             // A matching contact exists and nothing was created. The decision is the user's.
@@ -437,6 +474,16 @@ export default function SyncScreen() {
           </View>
         ) : (
           <>
+            {toReview.length > 0 ? (
+              <>
+                <Text style={[styles.sectionTitle, { color: colors.mutedForeground }]}>
+                  {t("sync.toReviewSection")}
+                </Text>
+                <Card padded={false} style={{ overflow: "hidden" }}>
+                  {toReview.map(renderRow)}
+                </Card>
+              </>
+            ) : null}
             {failed.length > 0 ? (
               <>
                 <Text style={[styles.sectionTitle, { color: colors.mutedForeground }]}>

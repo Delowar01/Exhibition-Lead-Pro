@@ -212,7 +212,9 @@ describe("review 2 — a decision the user gave is not sent twice after a lost a
   it("a scan-linked item KEEPS the decision: its repeat is checked against the scan instead", async () => {
     const d = device();
     d.server.contacts.push({ id: 900, body: { email: "card@example.test" } });
-    d.queue = enqueueItem(d.queue, { kind: "scan", label: "c", source: "card", imageFile: "x.jpg" }, A, NOW, "s1")!;
+    // A reviewed card saved while it could not be sent: the contact names its scan.
+    const scan = (await d.server.createScan()) as { id: number };
+    d.queue = enqueueItem(d.queue, { kind: "contact", label: "c", source: "card", payload: { firstName: "Card", email: "card@example.test", scanId: scan.id } }, A, NOW, "s1")!;
     await sync(d);
     expect(item(d, "s1")?.status).toBe("conflict");
     d.queue = resolveOwnedConflict(d.queue, "s1", A, "add_interaction");
@@ -298,9 +300,10 @@ describe("review 3 — a kept capture that names its scan asks the server before
     expect(repeatIsUnverifiable({ kind: "card" })).toBe(false);
   });
 
-  it("the rapid and batch screens name the scan in their own contact request", () => {
+  it("rapid capture creates no contact (its reading waits for review); batch review names the scan in its contact request", () => {
     const camera = readFileSync(resolve(__dirname, "../app/capture-camera.tsx"), "utf8");
-    expect(camera).toMatch(/createContact\.mutateAsync\(\{\s*data: \{ \.\.\.extractedToContact\(extracted, gps, eventId\), scanId: scan\.id, cardImageUrl:/);
+    expect(camera).not.toMatch(/createContact/);
+    expect(camera).toContain("await keepForLater(null, gps, { scanId: scan.id, extracted }, capturedBy);");
     const batch = readFileSync(resolve(__dirname, "../app/batch-review.tsx"), "utf8");
     expect(batch).toMatch(/scanId: ocrResult\?\.scanId \?\? undefined,\n\s*\};\n\s*try \{\n\s*await createContact\.mutateAsync\(\{ data: payload \}\)/);
   });
@@ -333,7 +336,7 @@ describe("review 3d / 4 — 'possibly saved by an earlier attempt' only where th
     }
   });
 
-  it("a scan whose UPLOAD failed once, then meets a contact that existed all along: a plain 'already exists'", async () => {
+  it("a scan whose UPLOAD failed once is read on the next run and waits for review — never flagged, never a contact by itself", async () => {
     const d = device();
     d.server.contacts.push({ id: 500, body: { email: "card@example.test" } }); // a customer for years
     d.queue = enqueueItem(d.queue, { kind: "scan", label: "c", source: "card", imageFile: "x.jpg" }, A, NOW, "s1")!;
@@ -342,8 +345,11 @@ describe("review 3d / 4 — 'possibly saved by an earlier attempt' only where th
     expect(first.stopped).toBe("offline");
     expect(item(d, "s1")?.uncertain).toBeUndefined();
     await sync(d);
-    expect(item(d, "s1")).toMatchObject({ status: "conflict", conflict: { contactId: 500 } });
-    expect(item(d, "s1")?.conflict?.afterLostAnswer).toBeUndefined();
+    // The existing contact is met on the review screen (an interactive "already exists"), not here.
+    expect(item(d, "s1")).toMatchObject({ status: "review", scanId: 1 });
+    expect(item(d, "s1")?.uncertain).toBeUndefined();
+    expect(item(d, "s1")?.conflict).toBeUndefined();
+    expect(d.server.calls).not.toContain("createContact");
   });
 
   it("the wording no longer tells the user to remove the entry", () => {
@@ -376,7 +382,8 @@ describe("review 5 / 6 — account and storage guards in the provider and the sc
     expect(camera).toContain("owner: capturedBy,");
     // every place the camera keeps a capture names the account that took it
     const keeps = camera.split("\n").filter((line) => line.includes("await keepForLater("));
-    expect(keeps).toHaveLength(3);
+    // rapid: photo kept after a failed reading, reading kept for review; offline capture; failed single capture
+    expect(keeps).toHaveLength(4);
     for (const line of keeps) expect(line).toMatch(/, capturedBy\);$/);
     expect(camera).toContain("void processRapid(imageData, gps, rapidPerfTiming, quality, capturedBy);");
     for (const screen of ["../app/scan-review.tsx", "../app/capture-manual.tsx"]) {
@@ -450,7 +457,7 @@ describe("review 7 — the sync sends nothing whose outcome the device cannot re
     expect(item(d, "s1")?.status).toBe("pending");
   });
 
-  it("the removal after an upload cannot be stored: the photo is kept and the run stops", async () => {
+  it("the review mark after a card was read cannot be stored: the run stops and nothing further is sent", async () => {
     const d = device();
     manual(d, "i2", { firstName: "Next" });
     // added last = sent first
@@ -465,7 +472,39 @@ describe("review 7 — the sync sends nothing whose outcome the device cannot re
       setQueue: async (next) => {
         d.queue = next;
         writes += 1;
-        return writes < 3; // "being sent" and the scan id are stored; the removal is not
+        return writes < 3; // "being sent" and the scan id are stored; the review mark is not
+      },
+      perform,
+      classify: classifySyncFailure,
+      now: () => NOW,
+      force: true,
+    });
+    expect(r).toMatchObject({ stopped: "storage", toReview: 0, synced: 0 });
+    expect(d.server.calls).toEqual(["createScan"]); // the next item was not sent
+    expect(d.server.contacts).toHaveLength(0);
+    expect(item(d, "i2")?.status).toBe("pending");
+  });
+
+  it("the removal after an upload cannot be stored: the photo is kept and the run stops", async () => {
+    const d = device();
+    manual(d, "i2", { firstName: "Next" });
+    // A scan the user had already saved as a contact: the run finds it complete and removes it.
+    const scan = (await d.server.createScan()) as { id: number };
+    d.server.scans.get(scan.id)!.contactId = 77;
+    d.server.calls = [];
+    // added last = sent first
+    d.queue = enqueueItem(d.queue, { kind: "scan", label: "c", source: "card", imageFile: "x.jpg", scanId: scan.id, extracted: {} }, A, NOW, "s1")!;
+    let writes = 0;
+    const perform = createPerformer({ api: d.server, loadImage: async () => fakeImage(300, "X"), language: () => "en" });
+    const r = await syncOwnedQueue({
+      owner: A,
+      currentOwner: () => A,
+      isOnline: () => true,
+      getQueue: () => d.queue,
+      setQueue: async (next) => {
+        d.queue = next;
+        writes += 1;
+        return writes < 2; // "being sent" is stored; the removal is not
       },
       perform,
       classify: classifySyncFailure,
@@ -477,7 +516,7 @@ describe("review 7 — the sync sends nothing whose outcome the device cannot re
     });
     expect(r).toMatchObject({ stopped: "storage", synced: 1 });
     expect(d.synced).toEqual([]); // the photo was not deleted
-    expect(d.server.calls).toEqual(["createScan", "createContact"]); // the next item was not sent
+    expect(d.server.calls).toEqual(["getScan"]); // the next item was not sent
     expect(item(d, "i2")?.status).toBe("pending");
   });
 
@@ -582,7 +621,7 @@ describe("review 8 — account-wide refusals and automatic retries", () => {
     expect(item(d, "s1")?.status).toBe("pending");
   });
 
-  const result = (over: Partial<SyncResult> = {}): SyncResult => ({ attempted: 0, synced: 0, failed: 0, conflicts: 0, deferred: 0, stopped: null, reasonKind: null, ...over });
+  const result = (over: Partial<SyncResult> = {}): SyncResult => ({ attempted: 0, synced: 0, toReview: 0, failed: 0, conflicts: 0, deferred: 0, stopped: null, reasonKind: null, ...over });
   const input = { remaining: 3, now: NOW, online: true, heldScans: false };
 
   it("work left behind is tried again after 30 s, 1, 2, 5, then every 15 minutes", () => {

@@ -41,8 +41,14 @@ export type QueueItemKind = "scan" | "contact" | "card";
 /**
  * `conflict` = the server found an existing contact that matches this capture
  * and created nothing; the user decides (add to it, create separately, remove).
+ *
+ * `review` = a scan whose card the server has read (`scanId` + `extracted` are
+ * stored) and that waits for a person to check it. A sync run never sends it
+ * and never turns it into a contact: the contact is created only when the user
+ * saves the reviewed card (owner ruling: no CRM contact from unreviewed capture
+ * or OCR output). It belongs to its account like every item.
  */
-export type QueueItemStatus = "pending" | "syncing" | "failed" | "conflict";
+export type QueueItemStatus = "pending" | "syncing" | "failed" | "conflict" | "review";
 
 /** The existing contact a queued capture collided with. */
 export interface QueueConflict {
@@ -226,7 +232,15 @@ export function normalizeStoredItem(entry: unknown): QueueItem | null {
   if (typeof it.id !== "string" || it.id.length === 0 || !isKind(it.kind)) return null;
   const conflict = parseConflict(it.conflict);
   // A conflict without its contact cannot be resolved: it waits as an ordinary pending item.
-  const status: QueueItemStatus = it.status === "failed" ? "failed" : it.status === "conflict" && conflict ? "conflict" : "pending";
+  const reviewable = it.kind === "scan" && positiveInt(it.scanId) !== null;
+  const status: QueueItemStatus =
+    it.status === "failed"
+      ? "failed"
+      : it.status === "conflict" && conflict
+        ? "conflict"
+        : it.status === "review" && reviewable
+          ? "review"
+          : "pending";
   const interrupted = it.status === "syncing" && repeatIsUnverifiable(it as unknown as QueueItem);
   return {
     ...(it as unknown as QueueItem),
@@ -445,7 +459,8 @@ export interface SyncTargetOptions {
  *   • a failed item unless it is marked `retryable: false` (those wait for the
  *     user's own Retry; a forced run also takes the account-wide refusals) —
  *     and, when `now` is given, only once its delay passed;
- *   • never a conflict (it waits for the user's decision).
+ *   • never a conflict (it waits for the user's decision);
+ *   • never a card waiting for review (only the user's Save creates its contact).
  */
 export function syncTargets(items: QueueItem[], owner: string | null | undefined, options: SyncTargetOptions = {}): QueueItem[] {
   return visibleQueue(items, owner).filter((it) => {
@@ -468,7 +483,9 @@ export interface QueueCounts {
   failed: number;
   /** Captures that match an existing contact and wait for the user's decision. */
   conflicts: number;
-  /** Everything of this owner (pending + syncing + failed + conflicts). */
+  /** Cards read by the server that wait for the user's review before any contact exists. */
+  review: number;
+  /** Everything of this owner (pending + syncing + failed + conflicts + review). */
   queued: number;
 }
 
@@ -479,6 +496,7 @@ export function queueCounts(items: QueueItem[], owner: string | null | undefined
     pending: mine.filter((it) => it.status === "pending" || it.status === "syncing").length,
     failed: mine.filter((it) => it.status === "failed").length,
     conflicts: mine.filter((it) => it.status === "conflict").length,
+    review: mine.filter((it) => it.status === "review").length,
     queued: mine.length,
   };
 }
@@ -501,9 +519,12 @@ export function enqueueItem(
   owner: string | null | undefined,
   now: number = Date.now(),
   id: string = makeQueueId(),
+  /** "review": a scan the server already read (needs `scanId`); it waits for the user, never for a sync run. */
+  status: "pending" | "review" = "pending",
 ): QueueItem[] | null {
   if (!isTenantOwnerKey(owner)) return null;
-  const item: QueueItem = { ...draft, id, status: "pending", createdAt: now, attempts: 0, owner };
+  if (status === "review" && !(draft.kind === "scan" && positiveInt(draft.scanId) !== null)) return null;
+  const item: QueueItem = { ...draft, id, status, createdAt: now, attempts: 0, owner };
   const base = draft.kind === "card" ? items.filter((it) => !(it.kind === "card" && it.owner === owner)) : items;
   return [item, ...base];
 }
@@ -558,6 +579,43 @@ export function replacedBy(before: readonly QueueItem[], next: readonly QueueIte
 export function removeOwnedItem(items: QueueItem[], id: string, owner: string | null | undefined): QueueItem[] {
   if (!ownsItem(items, id, owner)) return items;
   return items.filter((it) => it.id !== id);
+}
+
+/** The owner's card waiting for review with this id, or null (foreign, quarantined, other status, gone). */
+export function ownedReviewItem(items: QueueItem[], id: string, owner: string | null | undefined): QueueItem | null {
+  if (!isTenantOwnerKey(owner)) return null;
+  return items.find((it) => it.id === id && it.owner === owner && it.status === "review" && it.kind === "scan") ?? null;
+}
+
+/**
+ * The reviewed card was saved as a contact (the server created it, or it is
+ * already linked to one): the review item leaves the queue. Anything but the
+ * owner's own review item is left alone.
+ */
+export function completeOwnedReview(items: QueueItem[], id: string, owner: string | null | undefined): QueueItem[] {
+  if (!ownedReviewItem(items, id, owner)) return items;
+  return items.filter((it) => it.id !== id);
+}
+
+/**
+ * The user saved the reviewed card while it cannot be sent right now: in ONE
+ * change, the review item is replaced by the reviewed contact (which names the
+ * scan, so the sync can ask whether it was already saved before creating it).
+ * Returns null — nothing changed — unless `reviewId` is the owner's review item
+ * and the contact names that item's scan.
+ */
+export function replaceReviewWithContact(
+  items: QueueItem[],
+  reviewId: string,
+  owner: string | null | undefined,
+  draft: QueueItemDraft,
+  now: number = Date.now(),
+  id: string = makeQueueId(),
+): QueueItem[] | null {
+  const review = ownedReviewItem(items, reviewId, owner);
+  if (!review || draft.kind !== "contact" || positiveInt(draft.payload?.scanId) !== review.scanId) return null;
+  const next = enqueueItem(items.filter((it) => it.id !== reviewId), draft, owner, now, id);
+  return next;
 }
 
 /** Explicit, user-initiated discard of EVERY quarantined item (the only way they ever leave the device). */
@@ -629,8 +687,12 @@ export interface SyncDeps {
    * then sends nothing further (it must be able to record what it does).
    */
   setQueue: (next: QueueItem[]) => void | Promise<unknown>;
-  /** The network mutation(s) for one item, sent under the current session. */
-  perform: (item: QueueItem, ctx: PerformContext) => Promise<void>;
+  /**
+   * The network mutation(s) for one item, sent under the current session.
+   * Resolves "review" when the item is a scan whose card is now read and must
+   * wait for the user's review (it then stays, with status "review").
+   */
+  perform: (item: QueueItem, ctx: PerformContext) => Promise<void | "review">;
   /**
    * Classifies what `perform` threw. Without it every failure marks the item
    * failed and retryable, with the error's message as `lastError` (the
@@ -658,6 +720,8 @@ export interface SyncDeps {
 export interface SyncResult {
   attempted: number;
   synced: number;
+  /** Scans whose card was read in this run and that now wait for the user's review (no contact created). */
+  toReview: number;
   failed: number;
   /** Items that became a conflict in this run. */
   conflicts: number;
@@ -674,7 +738,7 @@ export interface SyncResult {
  * the owner captured at start; before EACH request the bound owner is read
  * again and must still be the same account — otherwise no further request
  * starts (an in-flight request completes under the session it was sent with).
- * Foreign, quarantined and conflicting items are never targets.
+ * Foreign, quarantined and conflicting items, and cards waiting for review, are never targets.
  *
  * Every state change is published through `setQueue` and awaited, so the
  * stored queue never lags behind a request that was already answered. When
@@ -688,7 +752,7 @@ export interface SyncResult {
  * being created a second time.
  */
 export async function syncOwnedQueue(deps: SyncDeps): Promise<SyncResult> {
-  const result: SyncResult = { attempted: 0, synced: 0, failed: 0, conflicts: 0, deferred: 0, stopped: null, reasonKind: null };
+  const result: SyncResult = { attempted: 0, synced: 0, toReview: 0, failed: 0, conflicts: 0, deferred: 0, stopped: null, reasonKind: null };
   const owner = deps.owner;
   if (!isTenantOwnerKey(owner)) {
     result.stopped = "no-owner";
@@ -751,8 +815,28 @@ export async function syncOwnedQueue(deps: SyncDeps): Promise<SyncResult> {
     let stored = true;
     try {
       const current = deps.getQueue().find((it) => it.id === item.id && it.owner === owner) ?? item;
-      await deps.perform(current, ctx);
+      const outcome = await deps.perform(current, ctx);
       open = false;
+      if (outcome === "review") {
+        // The card is read; no contact exists. The item waits for the user's review.
+        stored = await patch(item.id, (it) => ({
+          ...it,
+          status: "review" as const,
+          lastError: undefined,
+          errorKind: undefined,
+          retryable: undefined,
+          uncertain: undefined,
+          conflict: undefined,
+          resolution: undefined,
+          lastAttemptAt: now(),
+        }));
+        if (!stored) {
+          result.stopped = "storage";
+          break;
+        }
+        result.toReview += 1;
+        continue;
+      }
       const done = deps.getQueue().find((it) => it.id === item.id && it.owner === owner) ?? current;
       deps.onUploaded?.(done);
       stored = (await deps.setQueue(deps.getQueue().filter((it) => !(it.id === item.id && it.owner === owner)))) !== false;
@@ -882,10 +966,10 @@ export function planAutoRetry(state: AutoRetryState, result: SyncResult, input: 
   if (input.remaining <= 0) return { state: NO_AUTO_RETRY, nextInMs: null };
   const aiHoldActive = state.aiHoldUntil > input.now;
   // Nothing was asked of the server that could have changed the picture: keep waiting for the hold to end.
-  if (input.heldScans && result.attempted === 0 && result.synced === 0 && result.stopped === null && aiHoldActive) {
+  if (input.heldScans && result.attempted === 0 && result.synced === 0 && result.toReview === 0 && result.stopped === null && aiHoldActive) {
     return { state, nextInMs: input.online ? Math.max(state.aiHoldUntil - input.now, 1_000) : null };
   }
-  const step = result.synced > 0 ? 1 : state.step + 1;
+  const step = result.synced > 0 || result.toReview > 0 ? 1 : state.step + 1;
   const delay = retryDelayMs(step);
   const next: AutoRetryState = {
     step,

@@ -21,7 +21,6 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   ApiError,
   type ExtractedCardData,
-  useCreateContact,
   useCreateScan,
 } from "@workspace/api-client-react";
 
@@ -148,7 +147,6 @@ export default function CaptureCameraScreen() {
   const cameraRef = useRef<CameraView>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const createScan = useCreateScan();
-  const createContact = useCreateContact();
   const { isOnline, enqueueScan, captureOwner } = useOffline();
   const { activeEventId, activeEventName, language } = useSettings();
   const eventId = activeEventId ?? null;
@@ -388,11 +386,15 @@ export default function CaptureCameraScreen() {
     [enqueueScan, queueLabel, source, language, eventId],
   );
 
-  // #3 Rapid — OCR + save happen in the background so the camera frees instantly.
+  // #3 Rapid — the card is read in the background so the camera frees instantly.
+  //
+  // Owner ruling: no CRM contact is created from an unreviewed card reading.
+  // The reading (scan id + extracted fields) is kept on the device as a card
+  // WAITING FOR REVIEW, for the account that took the photo; the contact is
+  // created only when the user opens it (Sync Center / Home) and taps Save.
   //
   // perfTiming carries the device-side capture metrics captured before the call
-  // so the background task can assemble and record a complete ScanMetric once
-  // both OCR and contact creation finish.
+  // so the background task can assemble and record a complete ScanMetric.
   const processRapid = useCallback(
     async (
       imageData: string,
@@ -410,11 +412,10 @@ export default function CaptureCameraScreen() {
       capturedBy: string | null,
     ) => {
       const tOcr = Date.now();
-      // What the server already has of this capture, should the second step fail.
-      let scanned: { scanId: number; extracted: ExtractedCardData } | null = null;
+      let scan: Awaited<ReturnType<typeof createScan.mutateAsync>>;
       try {
         scanLog("rapid: OCR started", { bytes: imageData.length, language });
-        const scan = await createScan.mutateAsync({
+        scan = await createScan.mutateAsync({
           data: {
             imageData,
             appLanguage: language,
@@ -427,68 +428,64 @@ export default function CaptureCameraScreen() {
             qualityMeta: quality?.meta ?? null,
           },
         });
-        const uploadAndOcrMs = Date.now() - tOcr;
-        const extracted = scan.extractedData ?? {};
-        scanned = { scanId: scan.id, extracted };
-        scanLog("rapid: OCR completed", { confidence: scan.confidence, uploadAndOcrMs });
-        const tContact = Date.now();
-        // The contact names its scan: the server links the two, the contact
-        // carries its card image, and a capture kept after this request failed
-        // can later be checked ("does that scan already have its contact?")
-        // instead of being created a second time.
-        await createContact.mutateAsync({
-          data: { ...extractedToContact(extracted, gps, eventId), scanId: scan.id, cardImageUrl: `/api/scans/${scan.id}/image` },
-        });
-        const contactMs = Date.now() - tContact;
-        const totalMs = perfTiming ? Date.now() - perfTiming.tStart : uploadAndOcrMs + contactMs;
-        scanLog("rapid: contact saved", { contactMs, totalMs });
-        if (__DEV__ && perfTiming) {
-          addScanMetric({
-            id: String(perfTiming.tStart),
-            ts: perfTiming.tStart,
-            mode: "rapid",
-            source,
-            captureRawMs: perfTiming.captureRawMs,
-            processMs: perfTiming.processMs,
-            uploadAndOcrMs,
-            contactMs,
-            totalMs,
-            captureW: perfTiming.srcW,
-            captureH: perfTiming.srcH,
-            uploadW: perfTiming.outW,
-            payloadKb: perfTiming.payloadKb,
-            confidence: scan.confidence ?? null,
-          });
-        }
-        setSavedCount((c) => c + 1);
-        setLastSaved(contactDisplayName(extracted, t("capture.newContactFallback")));
       } catch (e) {
         scanLog("rapid: FAILED", {
           status: e instanceof ApiError ? e.status : undefined,
           message: e instanceof Error ? e.message : String(e),
         });
-        // Phase 2 Batch 1: a rapid capture is no longer dropped when sending it
-        // failed for a reason that is not the photo's fault (no connection,
-        // session ended, AI unavailable or over budget) or when the contact
-        // already exists. It is kept on the device — with the card reading, if
-        // the server already made one, so it is not read twice — and the user
-        // is told why.
+        // Phase 2 Batch 1: a rapid capture is not dropped when reading it failed
+        // for a reason that is not the photo's fault (no connection, session
+        // ended, AI unavailable or over budget). The photo is kept on the device
+        // and read later; it, too, waits for the user's review afterwards.
         const d = describeScanFailure(e);
         const reason = d.serverMessage || t(d.key);
-        if (worthKeepingForLater(d.kind) || (d.kind === "duplicate" && scanned)) {
-          const kept = await keepForLater(scanned ? null : imageData, gps, scanned ?? undefined, capturedBy);
+        if (worthKeepingForLater(d.kind)) {
+          const kept = await keepForLater(imageData, gps, undefined, capturedBy);
           if (kept.ok) {
             setSavedCount((c) => c + 1);
             setLastSaved(t("capture.offlineSuffix", { label: queueLabel() }));
-            setErrorMsg(d.kind === "duplicate" ? t("capture.duplicateKept") : `${reason} ${t("capture.keptForLater")}`);
+            setErrorMsg(`${reason} ${t("capture.keptForLater")}`);
             return;
           }
         }
         setFailedCount((c) => c + 1);
         setErrorMsg(reason);
+        return;
       }
+      const uploadAndOcrMs = Date.now() - tOcr;
+      const extracted = scan.extractedData ?? {};
+      scanLog("rapid: OCR completed", { confidence: scan.confidence, uploadAndOcrMs });
+      // The reading waits for the user's review; no contact request is made here.
+      const kept = await keepForLater(null, gps, { scanId: scan.id, extracted }, capturedBy);
+      if (!kept.ok) {
+        const msg = enqueueFailureKeys(kept.reason);
+        setFailedCount((c) => c + 1);
+        setErrorMsg(t(msg.body));
+        return;
+      }
+      const totalMs = perfTiming ? Date.now() - perfTiming.tStart : uploadAndOcrMs;
+      if (__DEV__ && perfTiming) {
+        addScanMetric({
+          id: String(perfTiming.tStart),
+          ts: perfTiming.tStart,
+          mode: "rapid",
+          source,
+          captureRawMs: perfTiming.captureRawMs,
+          processMs: perfTiming.processMs,
+          uploadAndOcrMs,
+          contactMs: 0,
+          totalMs,
+          captureW: perfTiming.srcW,
+          captureH: perfTiming.srcH,
+          uploadW: perfTiming.outW,
+          payloadKb: perfTiming.payloadKb,
+          confidence: scan.confidence ?? null,
+        });
+      }
+      setSavedCount((c) => c + 1);
+      setLastSaved(t("capture.readyForReview", { name: contactDisplayName(extracted, t("capture.newContactFallback")) }));
     },
-    [createScan, createContact, eventId, language, source, captureSource, t, keepForLater, queueLabel],
+    [createScan, eventId, language, source, captureSource, t, keepForLater, queueLabel],
   );
 
   // Phase 7: turn raw failures into specific, actionable messages instead of a
@@ -902,7 +899,7 @@ export default function CaptureCameraScreen() {
           <View style={[styles.rapidBanner, { flexDirection: rowDir }]}>
             <Feather name="check-circle" size={18} color="#FFFFFF" />
             <Text style={styles.rapidBannerText}>
-              {t("capture.savedCount", { count: savedCount })}
+              {t("capture.toReviewCount", { count: savedCount })}
               {failedCount > 0 ? t("capture.failedSuffix", { count: failedCount }) : ""}
               {lastSaved ? ` · ${lastSaved}` : ""}
             </Text>

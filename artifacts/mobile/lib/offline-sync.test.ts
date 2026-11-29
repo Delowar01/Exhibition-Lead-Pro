@@ -11,6 +11,7 @@ import {
   enqueueItem,
   parseStoredQueue,
   queueCounts,
+  replaceReviewWithContact,
   resolveOwnedConflict,
   retryDelayMs,
   retryOwnedItem,
@@ -184,103 +185,84 @@ function restart(d: Device, storedAt: string = d.stored): void {
 
 const item = (d: Device, id: string) => d.queue.find((it) => it.id === id);
 
-describe("a scan is two requests; the result of the first is stored before the second", () => {
-  it("normal run: one scan, one contact, the contact linked to the scan, the item gone", async () => {
+describe("a scan is read once and then waits for the user's review — the sync never creates its contact", () => {
+  it("normal run: the card is read, the reading is kept, no contact is created, the item waits for review", async () => {
     const d = device();
     addScan(d, "s1");
     const result = await sync(d);
-    expect(result).toMatchObject({ attempted: 1, synced: 1, failed: 0, conflicts: 0, stopped: null });
-    expect(d.server.calls).toEqual(["createScan", "createContact"]);
-    expect(d.server.contacts).toHaveLength(1);
-    expect(d.server.contacts[0]).toMatchObject({ owner: A, scanId: 1 });
-    expect(d.server.contacts[0]!.body).toMatchObject({ scanId: 1, cardImageUrl: "/api/scans/1/image", eventId: 5 });
-    expect(d.queue).toEqual([]);
-    expect(d.uploaded).toEqual(["s1"]);
-  });
-
-  it("the connection drops between the two requests: the next run does NOT read the card again", async () => {
-    const d = device();
-    addScan(d, "s1");
-    d.server.before = (call) => {
-      if (call === "createContact") throw NETWORK();
-    };
-    const first = await sync(d);
-    expect(first).toMatchObject({ synced: 0, failed: 0, stopped: "offline", reasonKind: "network" });
-    // not failed, not lost: waiting, with the server's reading of the card kept
-    expect(item(d, "s1")).toMatchObject({ status: "pending", scanId: 1, errorKind: "network", attempts: 0 });
+    expect(result).toMatchObject({ attempted: 1, synced: 0, toReview: 1, failed: 0, conflicts: 0, stopped: null });
+    expect(d.server.calls).toEqual(["createScan"]);
+    expect(d.server.contacts).toEqual([]);
+    expect(item(d, "s1")).toMatchObject({ status: "review", scanId: 1, owner: A, eventId: 5 });
     expect(item(d, "s1")!.extracted).toMatchObject({ firstName: "Card" });
-
-    d.server.before = () => {};
-    d.server.calls = [];
-    const second = await sync(d);
-    expect(second).toMatchObject({ synced: 1, stopped: null });
-    expect(d.server.calls).toEqual(["getScan", "createContact"]); // no second createScan
-    expect(d.server.scans.size).toBe(1);
-    expect(d.server.contacts).toHaveLength(1);
+    expect(d.uploaded).toEqual([]); // not finished: it waits for the user
+    expect(queueCounts(d.queue, A)).toEqual({ pending: 0, failed: 0, conflicts: 0, review: 1, queued: 1 });
   });
 
-  it("the app is closed between the two requests: after the restart the card is still not read twice", async () => {
+  it("a card waiting for review is never sent again — not by a later run, not by \"Sync now\", not after a restart", async () => {
     const d = device();
     addScan(d, "s1");
-    let storedWhenKilled = "";
-    d.server.before = (call) => {
-      if (call === "createContact") {
-        storedWhenKilled = d.stored; // exactly what was on the device at that moment
-        throw new Error("process killed");
-      }
-    };
     await sync(d);
-    expect(storedWhenKilled).toContain('"scanId":1'); // the scan id was stored BEFORE the contact request
+    d.server.calls = [];
+    d.now += 24 * 60 * 60_000;
+    await sync(d);
+    await sync(d, { force: true });
+    restart(d);
+    expect(item(d, "s1")).toMatchObject({ status: "review", scanId: 1 });
+    await sync(d, { force: true });
+    expect(d.server.calls).toEqual([]);
+    expect(d.server.contacts).toEqual([]);
+    expect(syncTargets(d.queue, A)).toEqual([]);
+  });
 
-    restart(d, storedWhenKilled);
+  it("the app is closed after the reading was stored but before the item reached review: the restart does not read the card again", async () => {
+    const d = device();
+    addScan(d, "s1");
+    await sync(d);
+    // What the device held right after the reading was stored: the scan id, the item still "syncing".
+    const afterProgress = serializeQueue(d.queue.map((it) => (it.id === "s1" ? { ...it, status: "syncing" as const } : it)));
+    restart(d, afterProgress);
     expect(item(d, "s1")).toMatchObject({ status: "pending", scanId: 1 }); // "syncing" came back as pending
-    d.server.before = () => {};
     d.server.calls = [];
     await sync(d);
-    expect(d.server.calls).toEqual(["getScan", "createContact"]);
+    expect(d.server.calls).toEqual(["getScan"]); // asked about the scan; not read twice
     expect(d.server.scans.size).toBe(1);
-    expect(d.server.contacts).toHaveLength(1);
-    expect(d.queue).toEqual([]);
+    expect(d.server.contacts).toEqual([]);
+    expect(item(d, "s1")).toMatchObject({ status: "review", scanId: 1 });
   });
 
-  it("the contact WAS created but its answer was lost: the next run sees that and creates no second contact", async () => {
+  it("the scan already has its contact (saved by the user or an earlier version): the item is finished, nothing is sent", async () => {
     const d = device();
-    addScan(d, "s1");
-    d.server.after = (call) => {
-      if (call === "createContact") throw NETWORK(); // the server did its work; the answer never arrived
-    };
-    const first = await sync(d);
-    expect(first.stopped).toBe("offline");
-    expect(d.server.contacts).toHaveLength(1);
-    expect(item(d, "s1")).toMatchObject({ status: "pending", scanId: 1 });
-
-    d.server.after = () => {};
+    await d.server.createScan({ imageData: "x" });
+    d.server.scans.get(1)!.contactId = 41;
     d.server.calls = [];
-    const second = await sync(d);
-    expect(second).toMatchObject({ synced: 1 });
-    expect(d.server.calls).toEqual(["getScan"]); // the scan already has its contact: nothing more is sent
-    expect(d.server.contacts).toHaveLength(1);
+    addScan(d, "s1", A, { scanId: 1, extracted: { firstName: "Earlier" } });
+    const result = await sync(d);
+    expect(result).toMatchObject({ synced: 1, toReview: 0 });
+    expect(d.server.calls).toEqual(["getScan"]);
+    expect(d.server.contacts).toEqual([]);
     expect(d.queue).toEqual([]);
   });
 
-  it("a scan that no longer exists on the server starts over instead of failing forever", async () => {
+  it("a scan that no longer exists on the server starts over instead of failing forever — and still waits for review", async () => {
     const d = device();
     addScan(d, "s1", A, { scanId: 999, extracted: { firstName: "Stale" } });
     const result = await sync(d);
-    expect(result).toMatchObject({ synced: 1 });
-    expect(d.server.calls).toEqual(["getScan", "createScan", "createContact"]);
-    expect(d.server.contacts).toHaveLength(1);
+    expect(result).toMatchObject({ toReview: 1 });
+    expect(d.server.calls).toEqual(["getScan", "createScan"]);
+    expect(d.server.contacts).toEqual([]);
+    expect(item(d, "s1")).toMatchObject({ status: "review", scanId: 1 });
   });
 
-  it("a capture whose card was already read online carries no photo and still becomes a linked contact", async () => {
+  it("a stored reading that lost its fields is completed from the server before the review", async () => {
     const d = device();
-    await d.server.createScan({ imageData: "x" }); // rapid capture: the scan request had succeeded
+    await d.server.createScan({ imageData: "x" });
     d.server.calls = [];
-    d.queue = enqueueItem(d.queue, { kind: "scan", label: "Rapid", source: "card", scanId: 1, extracted: { firstName: "Rapid", email: "rapid@example.test" } }, A, d.now, "r1")!;
-    const result = await sync(d);
-    expect(result).toMatchObject({ synced: 1 });
-    expect(d.server.calls).toEqual(["getScan", "createContact"]);
-    expect(d.server.contacts[0]!.body).toMatchObject({ firstName: "Rapid", scanId: 1 });
+    addScan(d, "s1", A, { scanId: 1 });
+    await sync(d);
+    expect(d.server.calls).toEqual(["getScan"]);
+    expect(item(d, "s1")).toMatchObject({ status: "review", scanId: 1 });
+    expect(item(d, "s1")!.extracted).toMatchObject({ firstName: "Card", lastName: "1" });
   });
 });
 
@@ -293,11 +275,11 @@ describe("an expired session stops the run and loses nothing", () => {
     const result = await sync(d);
     expect(result).toMatchObject({ attempted: 0, synced: 0, failed: 0, stopped: "auth", reasonKind: "session_expired" });
     expect(d.server.calls).toHaveLength(1);
-    expect(queueCounts(d.queue, A)).toEqual({ pending: 4, failed: 0, conflicts: 0, queued: 4 });
+    expect(queueCounts(d.queue, A)).toEqual({ pending: 4, failed: 0, conflicts: 0, review: 0, queued: 4 });
     expect(d.queue.every((it) => it.attempts === 0)).toBe(true);
   });
 
-  it("after signing in again the same account's items go through, each exactly once", async () => {
+  it("after signing in again the same account's cards are read, each exactly once, and wait for review", async () => {
     const d = device();
     for (const id of ["s1", "s2"]) addScan(d, id);
     d.server.session = null;
@@ -307,48 +289,52 @@ describe("an expired session stops the run and loses nothing", () => {
     d.owner = A;
     d.server.session = A;
     const result = await sync(d);
-    expect(result).toMatchObject({ synced: 2, failed: 0, stopped: null });
-    expect(d.server.contacts.map((c) => c.owner)).toEqual([A, A]);
+    expect(result).toMatchObject({ toReview: 2, failed: 0, stopped: null });
+    expect(d.server.contacts).toEqual([]);
     expect(d.server.scans.size).toBe(2);
+    expect([...d.server.scans.values()].map((sc) => sc.owner)).toEqual([A, A]);
+    expect(queueCounts(d.queue, A)).toMatchObject({ review: 2, pending: 0 });
   });
 
-  it("the session expires between the two requests of a scan: the scan id survives and is used after sign-in", async () => {
+  it("the session expires after the card was read: the reading survives, the card is not read again after sign-in", async () => {
     const d = device();
-    addScan(d, "s1");
-    d.server.before = (call) => {
-      if (call === "createContact") d.server.session = null;
-    };
+    addScan(d, "s1", A, { scanId: 1, extracted: { firstName: "Read" } });
+    await d.server.createScan({ imageData: "x" });
+    d.server.calls = [];
+    d.server.session = null;
     const first = await sync(d);
     expect(first.stopped).toBe("auth");
     expect(item(d, "s1")).toMatchObject({ status: "pending", scanId: 1 });
-    d.server.before = () => {};
     d.server.session = A;
     d.server.calls = [];
     await sync(d);
-    expect(d.server.calls).toEqual(["getScan", "createContact"]);
+    expect(d.server.calls).toEqual(["getScan"]);
     expect(d.server.scans.size).toBe(1);
-    expect(d.server.contacts).toHaveLength(1);
+    expect(d.server.contacts).toEqual([]);
+    expect(item(d, "s1")).toMatchObject({ status: "review" });
   });
 });
 
 describe("account switching", () => {
-  it("another account signs in between the two requests of a scan: the second request is never sent under it", async () => {
+  it("another account signs in while a card is being read: nothing further is sent under it, and A's card waits for A's review", async () => {
     const d = device();
     addScan(d, "s1");
+    addScan(d, "s2");
     d.server.after = (call) => {
-      if (call === "createScan") {
+      if (call === "createScan" && d.owner === A) {
         d.owner = B; // A signed out and B signed in while the scan request was under way
         d.server.session = B;
       }
     };
     const result = await sync(d);
-    expect(result).toMatchObject({ synced: 0, failed: 0, stopped: "owner-changed" });
-    expect(d.server.calls).toEqual(["createScan"]); // no createContact under B
+    expect(result).toMatchObject({ failed: 0, stopped: "owner-changed" });
+    expect(d.server.calls).toEqual(["createScan"]); // the second card is not sent under B
     expect(d.server.contacts).toEqual([]);
-    // A's item waits, with its progress, invisible to B
-    expect(item(d, "s1")).toMatchObject({ owner: A, status: "pending", scanId: 1 });
+    // A's items stay A's, invisible to B; a card waiting for review is never B's to see or send
+    expect(d.queue.every((it) => it.owner === A)).toBe(true);
     expect(visibleQueue(d.queue, B)).toEqual([]);
     expect(syncTargets(d.queue, B)).toEqual([]);
+    expect(queueCounts(d.queue, B)).toEqual({ pending: 0, failed: 0, conflicts: 0, review: 0, queued: 0 });
   });
 
   it("B's run never touches A's waiting items; when A returns they continue where they stopped", async () => {
@@ -359,17 +345,19 @@ describe("account switching", () => {
     d.owner = B;
     d.server.session = B;
     const asB = await sync(d);
-    expect(asB).toMatchObject({ attempted: 1, synced: 1 });
-    expect(d.server.contacts.map((c) => c.owner)).toEqual([B]);
-    expect(d.queue.map((it) => it.id).sort()).toEqual(["a1", "a2"]);
+    expect(asB).toMatchObject({ attempted: 1, toReview: 1 });
+    expect(d.server.contacts).toEqual([]);
+    expect(item(d, "b1")).toMatchObject({ owner: B, status: "review" });
+    expect(item(d, "a1")).toMatchObject({ owner: A, status: "pending" });
+    expect(item(d, "a2")).toMatchObject({ owner: A, status: "pending" });
 
     d.owner = A;
     d.server.session = A;
     const asA = await sync(d);
-    expect(asA).toMatchObject({ attempted: 2, synced: 2 });
-    expect(d.server.contacts.filter((c) => c.owner === A)).toHaveLength(2);
-    expect(d.server.contacts.filter((c) => c.owner === B)).toHaveLength(1);
-    expect(d.queue).toEqual([]);
+    expect(asA).toMatchObject({ attempted: 2, synced: 1, toReview: 1 });
+    // A's typed contact (saved by A) went through; A's card waits for A's review; B's card is untouched
+    expect(d.server.contacts.map((c) => c.owner)).toEqual([A]);
+    expect(d.queue.map((it) => `${it.id}:${it.status}`).sort()).toEqual(["a1:review", "b1:review"]);
   });
 
   it("an item is sent with the image of ITS owner's directory only", async () => {
@@ -377,7 +365,7 @@ describe("account switching", () => {
     addScan(d, "same-id", A);
     // B has no image under that name: were B's directory consulted, the load would fail
     d.images.delete(`${B}/same-id.jpg`);
-    expect((await sync(d)).synced).toBe(1);
+    expect((await sync(d)).toReview).toBe(1);
   });
 });
 
@@ -398,23 +386,20 @@ describe("a contact that already exists becomes the user's decision, never a sil
     expect(item(d, "c1")).toMatchObject({ status: "conflict", conflict: { contactId: 77 } });
   });
 
-  it('"Add to this contact" sends the explicit resolution for the contact the conflict named', async () => {
+  it('"Add to this contact" for a reviewed card sends the explicit resolution for the contact the conflict named', async () => {
     const d = device();
-    addScan(d, "s1");
-    d.server.before = (call) => {
-      if (call === "createContact" && d.server.existing.size === 0) {
-        const scan = d.server.scans.get(1)!;
-        d.server.existing.set(String(scan.extractedData.email), { id: 77, fullName: "Known Person" });
-      }
-    };
+    await d.server.createScan({ imageData: "x" }); // the card was read; the user reviewed and saved it offline
+    d.server.existing.set("known@example.test", { id: 77, fullName: "Known Person" });
+    d.server.calls = [];
+    d.queue = enqueueItem(d.queue, { kind: "contact", label: "Reviewed", source: "card", payload: { firstName: "Known", email: "known@example.test", scanId: 1, cardImageUrl: "/api/scans/1/image" } }, A, d.now, "r1")!;
     await sync(d);
-    expect(item(d, "s1")).toMatchObject({ status: "conflict", scanId: 1 });
-    d.queue = resolveOwnedConflict(d.queue, "s1", A, "add_interaction");
-    expect(item(d, "s1")).toMatchObject({ status: "pending", resolution: { mode: "add_interaction", contactId: 77 } });
+    expect(item(d, "r1")).toMatchObject({ status: "conflict" });
+    d.queue = resolveOwnedConflict(d.queue, "r1", A, "add_interaction");
+    expect(item(d, "r1")).toMatchObject({ status: "pending", resolution: { mode: "add_interaction", contactId: 77 } });
     d.server.calls = [];
     const second = await sync(d);
     expect(second).toMatchObject({ synced: 1 });
-    expect(d.server.calls).toEqual(["getScan", "createContact"]); // the card is not read again
+    expect(d.server.calls).toEqual(["getScan", "createContact"]); // asked about the scan first
     expect(d.server.contacts).toEqual([]); // no new contact
     expect(d.server.scans.get(1)!.contactId).toBe(77); // the capture is linked to the existing one
   });
@@ -492,7 +477,8 @@ describe("failures: what is retried automatically and what waits for the user", 
     d.queue = retryOwnedItem(d.queue, "s1", A);
     d.server.before = () => {};
     await sync(d);
-    expect(d.server.contacts).toHaveLength(1);
+    expect(d.server.contacts).toEqual([]);
+    expect(item(d, "s1")).toMatchObject({ status: "review" });
   });
 
   it("a server-side hiccup is retried later with a growing delay, immediately when the user asks", async () => {
@@ -583,16 +569,16 @@ describe("offline", () => {
     expect(d.server.calls).toEqual([]);
     d.online = true;
     d.server.after = (call) => {
-      if (call === "createContact") d.online = false; // connection lost after the first item
+      if (call === "createScan") d.online = false; // connection lost after the first item
     };
     const result = await sync(d);
-    expect(result).toMatchObject({ synced: 1, failed: 0, stopped: "offline" });
-    expect(queueCounts(d.queue, A)).toMatchObject({ pending: 2, failed: 0 });
+    expect(result).toMatchObject({ toReview: 1, failed: 0, stopped: "offline" });
+    expect(queueCounts(d.queue, A)).toMatchObject({ pending: 2, failed: 0, review: 1 });
   });
 });
 
 describe("stress: a long session with interruptions of every kind", () => {
-  it("300 captures, repeatedly interrupted and restarted: every one ends up as exactly one contact of its own account", async () => {
+  it("300 captures, repeatedly interrupted and restarted: every one ends up as exactly one contact of its own account — each card only after its review", async () => {
     const d = device();
     const owners: Record<string, string> = {};
     for (let i = 0; i < 300; i += 1) {
@@ -620,6 +606,7 @@ describe("stress: a long session with interruptions of every kind", () => {
     };
     let rounds = 0;
     let explainedConflicts = 0;
+    let reviewed = 0;
     while (d.queue.length > 0 && rounds < 4000) {
       rounds += 1;
       d.owner = rounds % 3 === 0 ? B : A;
@@ -642,10 +629,24 @@ describe("stress: a long session with interruptions of every kind", () => {
         d.queue = d.queue.filter((q) => q.id !== it.id);
         d.stored = serializeQueue(d.queue);
       }
+      // The user reviews every card the server has read and saves it. No contact
+      // exists for a card before this point; the save replaces the review item
+      // by the reviewed contact in one stored change (it names the scan).
+      for (const it of visibleQueue(d.queue, d.owner)) {
+        if (it.status !== "review") continue;
+        expect(d.server.contacts.some((c) => c.scanId === it.scanId)).toBe(false);
+        const payload = { ...extractedToContact(it.extracted ?? {}), scanId: it.scanId!, cardImageUrl: `/api/scans/${it.scanId}/image` };
+        const next = replaceReviewWithContact(d.queue, it.id, d.owner, { kind: "contact", label: it.label, source: it.source, payload }, d.now, `${it.id}-saved`);
+        expect(next).not.toBeNull();
+        d.queue = next!;
+        d.stored = serializeQueue(d.queue);
+        reviewed += 1;
+      }
       if (rounds % 5 === 0) restart(d); // the app is closed and opened again
     }
     expect(d.queue).toEqual([]);
     expect(explainedConflicts).toBeGreaterThan(0);
+    expect(reviewed).toBe(240); // every card was reviewed exactly once
     expect(d.server.contacts).toHaveLength(300);
     // exactly one contact per capture, under the account that made it
     const scanContacts = d.server.contacts.filter((c) => c.scanId !== null);

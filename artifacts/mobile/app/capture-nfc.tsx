@@ -16,7 +16,6 @@ import React, {
   useState,
 } from "react";
 import {
-  Alert,
   Linking,
   Platform,
   Pressable,
@@ -52,11 +51,7 @@ import Svg, {
 import { Feather } from "@/components/icons";
 import { FONT } from "@/components/ui";
 import { useAuth } from "@/contexts/AuthContext";
-import { useOffline } from "@/contexts/OfflineContext";
-import { useSettings } from "@/contexts/SettingsContext";
 import { useLocale } from "@/hooks/useLocale";
-import { extractedToContact } from "@/lib/contact-parse";
-import { enqueueFailureKeys } from "@/lib/offline-queue-store-model";
 import { featureAllowed } from "@/lib/entitlements";
 import {
   NfcError,
@@ -483,9 +478,6 @@ export default function CaptureNfcScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { t, isRTL } = useLocale();
-  const { isOnline, enqueueContact } = useOffline();
-  const { activeEventId } = useSettings();
-  const eventId = activeEventId ?? null;
 
   const [phase, setPhase] = useState<Phase>("checking");
   const [errorMsg, setErrorMsg] = useState("");
@@ -537,23 +529,10 @@ export default function CaptureNfcScreen() {
 
       await new Promise((r) => setTimeout(r, 1100));
 
-      if (!isOnline) {
-        const label =
-          [data.firstName, data.lastName].filter(Boolean).join(" ") ||
-          data.company ||
-          t("nfc.contactFallback");
-        // The capture mode travels WITH the contact (`source: "nfc"`), so the
-        // API applies the `nfc.capture` entitlement when the item syncs.
-        const kept = await enqueueContact({ ...extractedToContact(data), eventId, source: "nfc" }, { label, source: "nfc", eventId });
-        if (!kept.ok) {
-          const msg = enqueueFailureKeys(kept.reason);
-          Alert.alert(t(msg.title), t(msg.body));
-          setPhase("ready");
-          return;
-        }
-        router.replace("/contacts");
-        return;
-      }
+      // Online or offline, the tag's card goes to the review screen: a contact
+      // is created only by the user's explicit Save there (offline, the reviewed
+      // contact is kept on the device and sent later; it still carries
+      // `source: "nfc"`, so the API applies the `nfc.capture` entitlement).
       router.replace({
         pathname: "/scan-review",
         params: { data: JSON.stringify(data), source: "nfc" },
@@ -575,7 +554,7 @@ export default function CaptureNfcScreen() {
     } finally {
       busyRef.current = false;
     }
-  }, [eventId, enqueueContact, isOnline, nfcEntitled, router, t]);
+  }, [nfcEntitled, router, t]);
 
   const handleCancel = useCallback(async () => {
     await cancelNfcScan();

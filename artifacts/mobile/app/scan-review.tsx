@@ -32,6 +32,7 @@ import {
   type ExtractedCardOriginal,
   type FieldValidation,
   getBaseUrl,
+  getScan,
   type LeadScorePreview,
   type OrganizationMatch,
   type SmartSuggestion,
@@ -93,6 +94,10 @@ export default function ScanReviewScreen() {
     acc?: string;
     scanId?: string;
     meta?: string;
+    /** A card waiting for review in the offline queue (Sync Center / Home): its contact is created only by Save here. */
+    reviewItemId?: string;
+    /** The event the card was captured at (a card reviewed later keeps it). */
+    eventId?: string;
   }>();
   const scanMeta = useMemo(() => {
     try {
@@ -111,11 +116,13 @@ export default function ScanReviewScreen() {
     }
   }, [params.meta]);
   const createContact = useCreateContact();
-  const { isOnline, enqueueContact, captureOwner } = useOffline();
+  const { isOnline, enqueueContact, captureOwner, completeReview, saveReviewedOffline } = useOffline();
   // One save at a time: a second tap while the first is being stored or sent must not queue the card twice.
   const savingRef = useRef(false);
   const { activeEventId } = useSettings();
-  const eventId = activeEventId ?? null;
+  const reviewItemId = typeof params.reviewItemId === "string" && params.reviewItemId.length > 0 ? params.reviewItemId : null;
+  const capturedEventId = /^[1-9][0-9]{0,9}$/.test(params.eventId ?? "") ? Number(params.eventId) : null;
+  const eventId = reviewItemId && capturedEventId !== null ? capturedEventId : activeEventId ?? null;
   const gps = {
     latitude: parseNum(params.lat),
     longitude: parseNum(params.lng),
@@ -400,7 +407,7 @@ export default function ScanReviewScreen() {
         [payload.firstName, payload.lastName].filter(Boolean).join(" ") ||
         payload.contactCompany ||
         t("contacts.newContact");
-      const kept = await enqueueContact(payload, {
+      const meta = {
         label,
         source: params.source ?? "card",
         eventId,
@@ -409,7 +416,10 @@ export default function ScanReviewScreen() {
         gpsAccuracy: gps.gpsAccuracy,
         owner: savedBy,
         answerLost,
-      });
+      };
+      // A card from the review queue is replaced, in one stored change, by the
+      // reviewed contact; it names the scan, so it is never created twice.
+      const kept = reviewItemId ? await saveReviewedOffline(reviewItemId, payload, meta) : await enqueueContact(payload, meta);
       if (!kept.ok) {
         const msg = enqueueFailureKeys(kept.reason);
         Alert.alert(t(msg.title), t(msg.body));
@@ -421,8 +431,30 @@ export default function ScanReviewScreen() {
       await keepOffline();
       return;
     }
+    // A card from the review queue may already have been saved (an earlier
+    // Save whose answer was lost, or another device): the scan then names its
+    // contact, and nothing is created a second time.
+    if (reviewItemId && scanId > 0) {
+      let linkedContactId: number | null = null;
+      try {
+        const existing = (await getScan(scanId)) as { contactId?: number | null } | null;
+        linkedContactId = typeof existing?.contactId === "number" && existing.contactId > 0 ? existing.contactId : null;
+      } catch (err) {
+        if (lostConnectionOrSession(err)) {
+          await keepOffline(answerWasLost(err));
+          return;
+        }
+        // Anything else: the save below is sent and reports what the server says.
+      }
+      if (linkedContactId !== null) {
+        await completeReview(reviewItemId);
+        router.replace(`/contact/${linkedContactId}`);
+        return;
+      }
+    }
     try {
       await createContact.mutateAsync({ data: payload });
+      if (reviewItemId) await completeReview(reviewItemId);
       router.replace("/contacts");
     } catch (err) {
       // The connection dropped (or the session ended) while saving: the reviewed
@@ -461,6 +493,7 @@ export default function ScanReviewScreen() {
         },
       });
       setExistingMatch(null);
+      if (reviewItemId) await completeReview(reviewItemId);
       router.replace(`/contact/${targetId}`);
     } catch {
       // surfaced via createContact.isError
@@ -478,6 +511,7 @@ export default function ScanReviewScreen() {
         data: { ...pendingPayload, dedupeResolution: "create_separate" },
       });
       setExistingMatch(null);
+      if (reviewItemId) await completeReview(reviewItemId);
       router.replace("/contacts");
     } catch {
       // surfaced via createContact.isError

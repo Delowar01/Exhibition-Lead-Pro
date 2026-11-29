@@ -119,7 +119,7 @@ export default function HomeScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
   const { user } = useAuth();
-  const { isOnline, queuedCount, incident } = useOffline();
+  const { isOnline, queuedCount, incident, reviewCount } = useOffline();
   const { setContactFilters, country } = useSettings();
   const { t, isRTL, textAlign } = useLocale();
   const currencyCode = getCountry(country).currencyCode;
@@ -442,6 +442,33 @@ export default function HomeScreen() {
               {t(incident.kind === "lost" ? "sync.lostTitle" : "sync.damagedTitle")}
             </Text>
             <Feather name={isRTL ? "chevron-left" : "chevron-right"} size={18} color={colors.destructive} />
+          </Pressable>
+        ) : null}
+
+        {/* Cards read by the server wait for the user's review: no contact exists for them until Save. */}
+        {reviewCount > 0 ? (
+          <Pressable
+            onPress={() => {
+              router.push("/sync");
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={t("home.reviewBanner", { count: reviewCount })}
+            testID="home-review-pending"
+            style={({ pressed }) => [
+              styles.offlineBanner,
+              {
+                backgroundColor: colors.primary + "14",
+                borderRadius: colors.radius + 2,
+                opacity: pressed ? 0.8 : 1,
+                flexDirection: isRTL ? "row-reverse" : "row",
+              },
+            ]}
+          >
+            <Feather name="edit-3" size={18} color={colors.primary} />
+            <Text style={[styles.offlineBannerText, { color: colors.primary, textAlign }]}>
+              {t("home.reviewBanner", { count: reviewCount })}
+            </Text>
+            <Feather name={isRTL ? "chevron-left" : "chevron-right"} size={18} color={colors.primary} />
           </Pressable>
         ) : null}
 

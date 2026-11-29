@@ -28,8 +28,11 @@ import i18n from "@/lib/i18n";
 import { discardDamagedCopies, loadQueue, queueWritable, saveQueue, type QueueItem } from "@/lib/offline-queue";
 import {
   canStartSync,
+  completeOwnedReview,
   discardQuarantined,
   enqueueItem,
+  ownedReviewItem,
+  replaceReviewWithContact,
   isTenantOwnerKey,
   makeQueueId,
   quarantinedCount as countQuarantined,
@@ -121,7 +124,9 @@ interface OfflineContextValue {
   failedCount: number;
   /** Captures that match an existing contact and wait for the user's decision. */
   conflictCount: number;
-  /** Everything of this account (pending + syncing + failed + conflicts). */
+  /** Cards read by the server that wait for this account's review — no contact exists for them yet. */
+  reviewCount: number;
+  /** Everything of this account (pending + syncing + failed + conflicts + review). */
   queuedCount: number;
   /** Items from an older app version (no ownership) kept quarantined on the device; count only. */
   legacyCount: number;
@@ -155,7 +160,22 @@ interface OfflineContextValue {
    */
   captureOwner: () => string | null;
   enqueueContact: (payload: ContactInput, meta: EnqueueMeta) => Promise<EnqueueResult>;
+  /**
+   * Keep a scan. With `progress` (the server already read the card) it is kept
+   * as a card WAITING FOR REVIEW: no contact is created until the user saves it.
+   */
   enqueueScan: (imageData: string | null, meta: EnqueueMeta, progress?: ScanProgress) => Promise<EnqueueResult>;
+  /** This account's card waiting for review with this id (null when gone, foreign or not a review item). */
+  reviewItem: (id: string) => QueueItem | null;
+  /** The reviewed card was saved as a contact (or is already linked to one): it leaves the queue. */
+  completeReview: (id: string) => Promise<boolean>;
+  /**
+   * The user saved the reviewed card but it cannot be sent now: the review item
+   * is replaced, in one stored change, by the reviewed contact (which names the
+   * scan, so it is never created twice). Falls back to an ordinary kept contact
+   * when the review item is gone.
+   */
+  saveReviewedOffline: (reviewId: string, payload: ContactInput, meta: EnqueueMeta) => Promise<EnqueueResult>;
   enqueueCard: (payload: BusinessCardInput, label: string) => Promise<EnqueueResult>;
   syncNow: () => void;
   retryItem: (id: string) => void;
@@ -176,6 +196,7 @@ const OfflineContext = createContext<OfflineContextValue>({
   pendingCount: 0,
   failedCount: 0,
   conflictCount: 0,
+  reviewCount: 0,
   queuedCount: 0,
   legacyCount: 0,
   isSyncing: false,
@@ -190,6 +211,9 @@ const OfflineContext = createContext<OfflineContextValue>({
   captureOwner: () => null,
   enqueueContact: async () => NOT_READY,
   enqueueScan: async () => NOT_READY,
+  reviewItem: () => null,
+  completeReview: async () => false,
+  saveReviewedOffline: async () => NOT_READY,
   enqueueCard: async () => NOT_READY,
   syncNow: () => {},
   retryItem: () => {},
@@ -618,9 +642,9 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
 
   /** Add one item and report whether the device really stored it. */
   const keep = useCallback(
-    async (draft: QueueItemDraft, itemOwner: string, id: string): Promise<boolean> => {
+    async (draft: QueueItemDraft, itemOwner: string, id: string, status: "pending" | "review" = "pending"): Promise<boolean> => {
       const before = queueRef.current;
-      const next = enqueueItem(before, draft, itemOwner, Date.now(), id);
+      const next = enqueueItem(before, draft, itemOwner, Date.now(), id, status);
       if (!next) return false;
       const superseded = replacedBy(before, next).map((it) => it.id);
       if (await commit(next)) {
@@ -636,7 +660,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
         // Kept while online (sending it failed a moment ago): it is tried again
         // by itself, after a pause — not at once, and not only when the user
         // next opens the Sync Center. A run already planned is left as it is.
-        if (isOnlineRef.current && !syncingRef.current && retryTimerRef.current === null && itemOwner === ownerRef.current) {
+        if (status === "pending" && isOnlineRef.current && !syncingRef.current && retryTimerRef.current === null && itemOwner === ownerRef.current) {
           scheduleAutoSync(retryDelayMs(1));
         }
         return true;
@@ -685,8 +709,9 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
         gpsAccuracy: meta.gpsAccuracy ?? null,
       };
       if (progress) {
-        // The server already holds the photo and its reading; only the contact is missing.
-        const stored = await keep({ ...base, scanId: progress.scanId, extracted: progress.extracted ?? {} }, itemOwner, id);
+        // The server already holds the photo and its reading. No contact exists:
+        // the card waits for the user's review (only a Save creates the contact).
+        const stored = await keep({ ...base, scanId: progress.scanId, extracted: progress.extracted ?? {} }, itemOwner, id, "review");
         return stored ? { ok: true, id } : { ok: false, reason: "storage-unavailable" };
       }
       if (!imageData) return { ok: false, reason: "image-invalid" };
@@ -759,6 +784,45 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     [commit],
   );
 
+  const reviewItem = useCallback((id: string): QueueItem | null => ownedReviewItem(queueRef.current, id, ownerRef.current), []);
+
+  const completeReview = useCallback(
+    async (id: string): Promise<boolean> => {
+      const target = ownedReviewItem(queueRef.current, id, ownerRef.current);
+      if (!target) return false;
+      const stored = await commit(completeOwnedReview(queueRef.current, id, ownerRef.current));
+      if (!stored) return false;
+      // Saved as a contact: its photo (if one was kept) is no longer needed, and never restored as new work.
+      doneRef.current = rememberDone(doneRef.current, id);
+      void commit(queueRef.current).then(() => {
+        if (target.imageFile) void scanFiles.deleteImage(target.owner, target.imageFile);
+      });
+      return true;
+    },
+    [commit],
+  );
+
+  const saveReviewedOffline = useCallback(
+    async (reviewId: string, payload: ContactInput, meta: EnqueueMeta): Promise<EnqueueResult> => {
+      await hydration.current?.promise;
+      const itemOwner = ownerRef.current;
+      const review = ownedReviewItem(queueRef.current, reviewId, itemOwner);
+      if (!review || !isTenantOwnerKey(itemOwner)) return enqueueContact(payload, meta);
+      const id = makeQueueId();
+      const draft: QueueItemDraft = { kind: "contact", label: meta.label, source: meta.source, payload };
+      const next = replaceReviewWithContact(queueRef.current, reviewId, itemOwner, draft, Date.now(), id);
+      if (!next) return enqueueContact(payload, meta);
+      if (!(await commit(next))) return { ok: false, reason: "storage-unavailable" };
+      doneRef.current = rememberDone(doneRef.current, reviewId);
+      void commit(queueRef.current).then(() => {
+        if (review.imageFile) void scanFiles.deleteImage(review.owner, review.imageFile);
+      });
+      if (isOnlineRef.current && !syncingRef.current && retryTimerRef.current === null) scheduleAutoSync(retryDelayMs(1));
+      return { ok: true, id };
+    },
+    [commit, enqueueContact, scheduleAutoSync],
+  );
+
   const resolveConflict = useCallback(
     (id: string, mode: QueueResolution["mode"]) => {
       const next = resolveOwnedConflict(queueRef.current, id, ownerRef.current, mode);
@@ -795,6 +859,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     pendingCount: counts.pending,
     failedCount: counts.failed,
     conflictCount: counts.conflicts,
+    reviewCount: counts.review,
     queuedCount: counts.queued,
     legacyCount: countQuarantined(queue),
     isSyncing,
@@ -809,6 +874,9 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     captureOwner,
     enqueueContact,
     enqueueScan,
+    reviewItem,
+    completeReview,
+    saveReviewedOffline,
     enqueueCard,
     syncNow: () => void runSync(true),
     retryItem,

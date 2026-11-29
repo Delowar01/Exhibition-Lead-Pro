@@ -334,7 +334,7 @@ describe("A — a damaged queue index: nothing recoverable is lost, and it is sa
       expect(syncProblemKey("image-missing")).toBe("sync.problem.imageMissing");
     });
 
-    it("a recovered scan that the server had already read needs no photo: it resumes at the contact", async () => {
+    it("a recovered scan that the server had already read needs no photo: it goes to the user's review (no contact by itself)", async () => {
       // Read back from a damaged list: the entry still knows that the server has scan 41 of this card.
       const reading = readStoredQueue(JSON.stringify(queued()).slice(0, -25));
       let queue: QueueItem[] = reading.items.filter((it) => it.id === SCAN);
@@ -373,8 +373,9 @@ describe("A — a damaged queue index: nothing recoverable is lost, and it is sa
         classify: classifySyncFailure,
         now: () => T0,
       });
-      expect(result.synced).toBe(1);
-      expect(calls).toEqual(["getScan", "createContact"]);
+      expect(result).toMatchObject({ synced: 0, toReview: 1 });
+      expect(calls).toEqual(["getScan"]);
+      expect(queue[0]).toMatchObject({ status: "review", scanId: 41 });
     });
 
     it("a photo from BEFORE the damage lost its entry: it is put back but waits for the user, and is never sent by itself", () => {
@@ -681,7 +682,7 @@ describe("B — hard deadlines: a request that ignores cancellation still ends, 
     expect(calls).toEqual(["createScan"]); // no contact request on the late answer's behalf
   });
 
-  it("the contact request never answers: the next run asks the scan instead of creating the contact again", async () => {
+  it("the contact request of a reviewed card never answers: the next run asks the scan instead of creating the contact again", async () => {
     vi.useFakeTimers();
     const calls: string[] = [];
     const scans = new Map<number, number | null>([[41, null]]);
@@ -700,11 +701,13 @@ describe("B — hard deadlines: a request that ignores cancellation still ends, 
       upsertOwnCard: async () => ({}),
     };
     const d = timedDevice(raw);
-    d.state.queue = enqueueItem([], { kind: "scan", label: "c", source: "card", imageFile: "x.jpg" }, A, T0, "s1") as QueueItem[];
+    // The user reviewed the card and saved it while it could not be sent: the contact names scan 41.
+    d.state.queue = enqueueItem([], { kind: "contact", label: "c", source: "card", payload: { firstName: "C", scanId: 41, cardImageUrl: "/api/scans/41/image" } }, A, T0, "r1") as QueueItem[];
     const first = d.run();
     await vi.advanceTimersByTimeAsync(1_001);
     expect(await first).toMatchObject({ stopped: "offline" });
-    expect(d.state.queue[0]).toMatchObject({ scanId: 41, status: "pending" });
+    expect(d.state.queue[0]).toMatchObject({ id: "r1", status: "pending" });
+    expect(calls).toEqual(["getScan", "createContact"]);
 
     hang = false;
     calls.length = 0;

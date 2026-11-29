@@ -3,22 +3,24 @@
 // so the interrupted-sync, duplicate-prevention and account-switch rules are
 // unit-tested without a device.
 //
-// A queued SCAN is two requests against the existing API contract:
-//   1. POST /scans      — the server reads the card and stores the scan;
-//   2. POST /contacts   — the contact, linked to that scan (`scanId`).
-// The scan id returned by step 1 is stored on the item before step 2 starts.
-// When an attempt is interrupted after step 1 (connection lost, app closed,
-// session ended), the next attempt does NOT read the card again: it asks the
-// server whether that scan already has its contact (GET /scans/{id} →
-// `contactId`) and only creates the contact when it does not. That link is the
-// duplicate guard, and it needs no new server capability.
+// A queued SCAN is ONE request against the existing API contract:
+//   POST /scans — the server reads the card and stores the scan.
+// The scan id and the reading are stored on the item, which then WAITS FOR THE
+// USER'S REVIEW (status "review"). The sync never creates a contact from a
+// card reading: only the user's explicit Save on the review screen does (owner
+// ruling — no finalized CRM contact from unreviewed capture or OCR output).
+// When an attempt is interrupted after the scan was stored on the device, the
+// next attempt does NOT read the card again: it asks the server about that scan
+// (GET /scans/{id}) — a scan that already has its contact (saved by an earlier
+// version, or by the user) is finished; otherwise the item goes to review.
 //
-// The same question is asked for a queued CONTACT that names its scan (a card
-// reviewed on screen whose save could not be completed, a rapid or batch
-// capture kept after its contact request failed).
+// A queued CONTACT that names its scan (a reviewed card saved while it could
+// not be sent) is created by the sync — the user has reviewed and saved it —
+// after asking the server whether that scan already has its contact. That link
+// is the duplicate guard, and it needs no new server capability.
 //
 // What remains open without a server-side idempotency key:
-//   • an attempt cut off DURING step 1, after the server stored the scan but
+//   • an attempt cut off DURING the scan request, after the server stored the scan but
 //     before the app received its id, is repeated from the start and can leave
 //     one extra scan record without a contact. It never produces a second contact;
 //   • a queued contact WITHOUT a scan (manual, QR, NFC) whose answer was lost
@@ -113,10 +115,11 @@ function assertContact(value: unknown): void {
  * item's request(s) under the session active at that moment and calls
  * `ctx.guard()` right before each one.
  */
-export function createPerformer(deps: PerformerDeps): (item: QueueItem, ctx: PerformContext) => Promise<void> {
+export function createPerformer(deps: PerformerDeps): (item: QueueItem, ctx: PerformContext) => Promise<void | "review"> {
   const { api } = deps;
 
-  async function performScan(item: QueueItem, ctx: PerformContext): Promise<void> {
+  /** Read the card (once) and hand the item to the user's review. Never creates a contact. */
+  async function performScan(item: QueueItem, ctx: PerformContext): Promise<void | "review"> {
     let scanId = positiveId(item.scanId);
     let extracted: ExtractedCardData | null = item.extracted ?? null;
 
@@ -136,7 +139,10 @@ export function createPerformer(deps: PerformerDeps): (item: QueueItem, ctx: Per
         await ctx.progress({ scanId: null, extracted: null });
       }
       if (existing && positiveId(existing.contactId) !== null) return; // already complete: send nothing more
-      if (existing && !extracted) extracted = (asRecord(existing.extractedData) as ExtractedCardData | null) ?? {};
+      if (existing && !extracted) {
+        extracted = (asRecord(existing.extractedData) as ExtractedCardData | null) ?? {};
+        await ctx.progress({ extracted });
+      }
     }
 
     if (scanId === null) {
@@ -156,24 +162,12 @@ export function createPerformer(deps: PerformerDeps): (item: QueueItem, ctx: Per
       scanId = positiveId(scan?.id);
       if (scanId === null) throw new UnexpectedResponseError("scan");
       extracted = (asRecord(scan?.extractedData) as ExtractedCardData | null) ?? {};
-      // Durable BEFORE the contact request: an interruption from here on resumes at step 2.
+      // Durable before the item is handed to review: an interruption from here on never reads the card again.
       await ctx.progress({ scanId, extracted });
     }
 
-    ctx.guard();
-    assertContact(
-      await api.createContact({
-        ...extractedToContact(extracted ?? {}, {
-          eventId: item.eventId ?? null,
-          latitude: item.latitude ?? null,
-          longitude: item.longitude ?? null,
-          gpsAccuracy: item.gpsAccuracy ?? null,
-        }),
-        scanId,
-        cardImageUrl: `/api/scans/${scanId}/image`,
-        ...resolutionFields(item),
-      }),
-    );
+    // The card is read. Its contact is created only by the user's Save on the review screen.
+    return "review";
   }
 
   /**
@@ -198,7 +192,7 @@ export function createPerformer(deps: PerformerDeps): (item: QueueItem, ctx: Per
     assertContact(await api.createContact({ ...body, ...resolutionFields(item) }));
   }
 
-  return async function perform(item, ctx) {
+  return async function perform(item, ctx): Promise<void | "review"> {
     if (item.kind === "contact" && item.payload) {
       const linked = positiveId(item.payload.scanId);
       if (linked !== null) {
@@ -215,8 +209,7 @@ export function createPerformer(deps: PerformerDeps): (item: QueueItem, ctx: Per
       return;
     }
     if (item.kind === "scan" && (item.imageData || item.imageFile || positiveId(item.scanId) !== null)) {
-      await performScan(item, ctx);
-      return;
+      return performScan(item, ctx);
     }
     throw new MalformedItemError();
   };
