@@ -1,0 +1,99 @@
+#!/bin/bash
+# =============================================================================
+# Static checks of the vps-op v3 integration (contract §14 "Static (CI)").
+# NOTHING is executed: files are only parsed (bash -n), read and hashed.
+# =============================================================================
+#   bash docker/scripts/test/vps-op-static.check.sh [--kit <dir>]…
+#
+#   S1  bash -n of every product shell script under docker/scripts (not tests)
+#   S2  deploy-vps.sh: line 1 is the shebang and the guard is the FIRST command
+#       after it (nothing but the guard's own marker comment before it)
+#   S3  the guard block appears exactly once; its identity hash (block without the
+#       VPS_OP_PROJECT= line) is 0fcab6f9…; the project/kind line is exactly lcp/build;
+#       `set -euo pipefail` comes after the block
+#   S4  no VPS_OP_BYPASS anywhere in scope except inside that identity-hashed block
+#   S5  no VPS_OP_* variable in workflows or kit scripts except VPS_OP_BUILD_WAIT=900;
+#       in product scripts only the guard's own names, inside the block
+#   S6  every vps-op call in workflows / kit scripts coordinates project lcp only
+#   S7  the deploy workflow wraps the whole remote command in `vps-op lcp build`,
+#       proves the lock (`vps-op verify lcp build`) before the checkout, streams
+#       nothing (no `bash -s`), and its job timeout covers the waits (≥ 40 min)
+#   S8  backup-postgres.sh takes no vps-op lock (a fail-fast project lock could skip
+#       the nightly backup while a deploy runs)
+# Scope: .github/workflows, docker (except docker/scripts/test), ops, scripts, and
+# every --kit directory given (sealed kits are checked, never edited).
+# =============================================================================
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
+DEPLOY="$ROOT/docker/scripts/deploy-vps.sh"; WF="$ROOT/.github/workflows/deploy-dev-vps.yml"
+EXPECTED_BLOCK_SHA=0fcab6f9e16474a9896e0906acb45e98f4f168ff0b98a4206c742651a32b7347
+BEGIN_MARK='# --- vps-op guard v2 (isolation) ---'; END_MARK='# --- end vps-op guard v2 ---'
+KITS=()
+while [ $# -gt 0 ]; do case "$1" in --kit) KITS+=("$2"); shift 2;; *) echo "usage: $0 [--kit <dir>]…"; exit 2;; esac; done
+pass=0; failn=0
+ok()  { pass=$((pass + 1)); echo "PASS $1"; }
+bad() { failn=$((failn + 1)); echo "FAIL $1${2:+ — $2}"; }
+
+# S1
+n=0; for f in "$ROOT"/docker/scripts/*.sh; do bash -n "$f" 2>/dev/null || { bad "S1 bash -n ${f#$ROOT/}"; n=1; }; done
+[ "$n" = 0 ] && ok "S1 bash -n: every product script under docker/scripts parses"
+
+# S2 / S3
+[ "$(sed -n 1p "$DEPLOY")" = '#!/bin/bash' ] && ok "S2 deploy-vps.sh line 1 is the shebang" || bad "S2 deploy-vps.sh line 1 is the shebang"
+first_cmd="$(awk 'NR > 1 && $0 !~ /^[[:space:]]*(#|$)/ {print NR": "$0; exit}' "$DEPLOY")"
+begin_line="$(grep -nxF -- "$BEGIN_MARK" "$DEPLOY" | head -1 | cut -d: -f1)"
+[ "$begin_line" = 2 ] && [ "$first_cmd" = "3: VPS_OP_PROJECT=lcp VPS_OP_KIND=build" ] \
+  && ok "S2 the guard is the first command after the shebang (marker line 2, VPS_OP_PROJECT=lcp VPS_OP_KIND=build line 3)" \
+  || bad "S2 the guard is the first command after the shebang" "marker line '${begin_line:-none}', first command '$first_cmd'"
+nb="$(grep -cxF -- "$BEGIN_MARK" "$DEPLOY")"; ne="$(grep -cxF -- "$END_MARK" "$DEPLOY")"
+[ "$nb" = 1 ] && [ "$ne" = 1 ] && ok "S3 exactly one guard block" || bad "S3 exactly one guard block" "begin=$nb end=$ne"
+sum="$(sed -n "/^$(printf '%s' "$BEGIN_MARK" | sed 's/[][\.*^$/]/\\&/g')\$/,/^$(printf '%s' "$END_MARK" | sed 's/[][\.*^$/]/\\&/g')\$/p" "$DEPLOY" | grep -v '^VPS_OP_PROJECT=' | sha256sum | cut -c1-64)"
+[ "$sum" = "$EXPECTED_BLOCK_SHA" ] && ok "S3 guard block identity hash = ${EXPECTED_BLOCK_SHA:0:16}…" || bad "S3 guard block identity hash" "got $sum"
+end_line="$(grep -nxF -- "$END_MARK" "$DEPLOY" | head -1 | cut -d: -f1)"
+set_line="$(grep -nx 'set -euo pipefail' "$DEPLOY" | head -1 | cut -d: -f1)"
+[ -n "$end_line" ] && [ -n "$set_line" ] && [ "$set_line" -gt "$end_line" ] && ok "S3 set -euo pipefail comes after the guard (line $set_line > $end_line)" || bad "S3 set -euo pipefail after the guard"
+
+# Files in scope (product, workflows, host templates, kits); never the tests and never the double.
+mapfile -t SCOPE < <( { find "$ROOT/.github/workflows" -type f 2>/dev/null; find "$ROOT/docker" -type f \( -name '*.sh' -o -name '*.yml' -o -name 'Dockerfile*' \) -not -path '*/docker/scripts/test/*' 2>/dev/null
+                        find "$ROOT/ops" "$ROOT/scripts" -type f -not -path '*/node_modules/*' -not -path '*/test/*' 2>/dev/null; } | sort)
+mapfile -t KITFILES < <(for k in "${KITS[@]}"; do find "$k" -type f \( -name '*.sh' -o -name '*.yml' -o -name '*.md' \) -not -path '*/test/*'; done | sort)
+outside_block() { if [ "$1" = "$DEPLOY" ]; then sed "/^$(printf '%s' "$BEGIN_MARK" | sed 's/[][\.*^$/]/\\&/g')\$/,/^$(printf '%s' "$END_MARK" | sed 's/[][\.*^$/]/\\&/g')\$/d" "$1"; else cat "$1"; fi; }
+
+# S4
+hits=""; for f in "${SCOPE[@]}" "${KITFILES[@]}"; do [ "$(outside_block "$f" | grep -c 'VPS_OP_BYPASS')" != 0 ] && hits="$hits ${f#$ROOT/}"; done
+[ -z "$hits" ] && ok "S4 no VPS_OP_BYPASS outside the identity-hashed guard block (${#SCOPE[@]} files + ${#KITFILES[@]} kit files)" || bad "S4 VPS_OP_BYPASS found" "$hits"
+
+# S5
+hits=""
+for f in "${SCOPE[@]}" "${KITFILES[@]}"; do
+  allow='^VPS_OP_BUILD_WAIT=900$'
+  while IFS= read -r v; do [ -n "$v" ] || continue; [[ "$v" =~ $allow ]] || hits="$hits ${f#$ROOT/}:$v"; done < <(outside_block "$f" | grep -oE 'VPS_OP_[A-Z_]+(=[^ "'"'"';]*)?' | sort -u)
+done
+[ -z "$hits" ] && ok "S5 no VPS_OP_* variable outside the guard block except VPS_OP_BUILD_WAIT=900" || bad "S5 forbidden VPS_OP_* use" "$hits"
+
+# S6
+hits=""
+for f in $(printf '%s\n' "${SCOPE[@]}" "${KITFILES[@]}" | grep -E '/\.github/workflows/|/kit|\.sh$'); do
+  [ "$f" = "$DEPLOY" ] && continue
+  while IFS= read -r c; do [[ "$c" =~ vps-op\ (verify\ )?lcp\ (read|light|build)( |$) ]] || hits="$hits ${f#$ROOT/}:[$c]"; done < <(outside_block "$f" | grep -oE '/usr/local/sbin/vps-op [a-z]+( [a-z]+)?( [a-z]+)?' )
+done
+[ -z "$hits" ] && ok "S6 every vps-op call coordinates project lcp only" || bad "S6 vps-op call for another project or kind" "$hits"
+
+# S7
+step="$(awk '/- name: Deploy exact commit over SSH/{f=1} f' "$WF")"
+remote_ok=1
+grep -qF 'VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c' <<<"$step" || remote_ok=0
+v="$(grep -boF '/usr/local/sbin/vps-op verify lcp build' <<<"$step" | head -1 | cut -d: -f1)"; c="$(grep -boF 'git -c advice.detachedHead=false checkout' <<<"$step" | head -1 | cut -d: -f1)"
+[ -n "$v" ] && [ -n "$c" ] && [ "$v" -lt "$c" ] || remote_ok=0
+[ "$remote_ok" = 1 ] && ok "S7 deploy workflow: whole remote command under vps-op lcp build; verify before the checkout" || bad "S7 deploy workflow remote command shape"
+grep -qE '(^|[^-])bash -s' <<<"$step" && bad "S7 deploy workflow streams a script (bash -s)" || ok "S7 deploy workflow streams nothing (no bash -s)"
+to="$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["jobs"]["deploy"]["timeout-minutes"])' "$WF" 2>/dev/null || echo 0)"
+[ "${to:-0}" -ge 40 ] && ok "S7 deploy job timeout $to min ≥ 40 (600 s host + 900 s build wait + deploy + rollback)" || bad "S7 deploy job timeout" "$to"
+grep -qE '^ *75\) ' <<<"$step" && grep -q 'retry later' <<<"$step" && ok "S7 exit 75 maps to a 'retry later' failure" || bad "S7 exit 75 mapping"
+
+# S8
+grep -qE 'vps-op|VPS_OP_' "$ROOT/docker/scripts/backup-postgres.sh" && bad "S8 backup-postgres.sh must not take a vps-op lock" || ok "S8 backup-postgres.sh takes no vps-op lock"
+
+echo; echo "vps-op static checks: $pass passed, $failn failed (nothing executed)"
+[ "$failn" = 0 ]

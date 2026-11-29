@@ -1,4 +1,11 @@
 #!/bin/bash
+# --- vps-op guard v2 (isolation) ---
+VPS_OP_PROJECT=lcp VPS_OP_KIND=build
+if /usr/local/sbin/vps-op verify "$VPS_OP_PROJECT" "$VPS_OP_KIND" 2>/dev/null; then :
+elif [ -n "${VPS_OP_BYPASS:-}" ]; then /usr/local/sbin/vps-op emergency check "$VPS_OP_PROJECT" "${0##*/}" || exit 64
+elif { [ -r "$0" ] && [ -x /usr/local/sbin/vps-op ]; }; then exec /usr/local/sbin/vps-op "$VPS_OP_PROJECT" "$VPS_OP_KIND" -- /bin/bash "$0" "$@"
+else echo "vps-op guard: run ${0##*/} from a file on the server, or wrap it: vps-op $VPS_OP_PROJECT $VPS_OP_KIND -- bash -s" >&2; exit 64; fi
+# --- end vps-op guard v2 ---
 # =============================================================================
 # Card Scanner Pro — Hostinger VPS deployment (dev.kaptnow.com)
 # =============================================================================
@@ -15,6 +22,14 @@
 #
 # Safety: never starts bundled postgres/redis, never prunes, never touches
 # volumes or any resource outside the card-scanner-pro compose project.
+#
+# Shared-VPS coordination: the vps-op guard v2 block above (supplied by the
+# isolation terminal, identity-hashed — never edit it) lets this script run
+# only under a provable `vps-op lcp build` ancestor; otherwise it re-runs the
+# script under `vps-op lcp build`. The CI workflow wraps the whole SSH command
+# (fetch + checkout + this script) in `vps-op lcp build`, so every refusal
+# (75 busy / admission / protected period, 64, 70) happens before anything
+# changes. docs/VPS_COORDINATION_AND_HARDENING.md, "Coordinator v3".
 # =============================================================================
 set -euo pipefail
 
