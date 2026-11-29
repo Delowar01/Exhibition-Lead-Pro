@@ -33,6 +33,7 @@ import { classifyRefreshFailure, decideOnUnauthorized, parseRefreshResponse, wit
 import {
   enqueueItem,
   queueOwnerKey,
+  replaceReviewWithContact,
   resolveOwnedConflict,
   syncOwnedQueue,
   type QueueItem,
@@ -271,92 +272,68 @@ live("mobile ↔ API compatibility (local API, stub AI, synthetic accounts)", ()
   });
 
   describe("offline scan sync against the real endpoints", () => {
-    it("a queued scan becomes ONE scan and ONE contact, linked to each other", async () => {
+    it("a queued scan is read ONCE and waits for the user's review: one scan, no contact", async () => {
       const d: Device = { queue: [], owner: a.owner, images: new Map() };
       queueScan(d, `${Date.now()}-l1`, 1);
-      const before = await as(a, () => customFetch<{ total?: number; contacts?: unknown[] }>("/api/contacts?limit=1"));
-      void before;
       const result = await as(a, () => sync(d, realApi));
-      // The stub reads the same card every time. On a database where that card's
-      // contact already exists the server answers 409 — also a correct outcome,
-      // covered by the next block; here either "created" or "conflict" is fine.
-      expect(result.synced + result.conflicts).toBe(1);
-      if (result.synced === 1) expect(d.queue).toEqual([]);
+      expect(result).toMatchObject({ toReview: 1, synced: 0, failed: 0, conflicts: 0 });
+      expect(d.queue[0]).toMatchObject({ status: "review" });
+      const scanId = d.queue[0]!.scanId as number;
+      expect(scanId).toBeGreaterThan(0);
+      expect((await as(a, () => getScan(scanId))).contactId ?? null).toBeNull(); // no contact without a Save
+      // never sent again, not even by "Sync now"
+      expect(await as(a, () => sync(d, realApi))).toMatchObject({ attempted: 0, toReview: 0 });
     });
 
-    it("interrupted between the two requests: the next run reads no card again and the scan gets exactly one contact", async () => {
-      // Every scan of the stub reads the same person; give this capture its own identity through a
-      // contact the app would create from it (the server links the scan either way).
+    it("interrupted after the card was read: the next run reads no card again, and still creates no contact", async () => {
       const d: Device = { queue: [], owner: a.owner, images: new Map() };
       const id = `${Date.now()}-l2`;
       queueScan(d, id, 2);
       const calls: string[] = [];
-      let dropContact = true;
-      const flaky: SyncApi = {
-        createScan: async (input) => {
-          calls.push("createScan");
-          return createScan(input);
-        },
-        getScan: async (scanId) => {
-          calls.push("getScan");
-          return getScan(scanId);
-        },
-        createContact: async (input) => {
-          calls.push("createContact");
-          if (dropContact) throw new TypeError("Network request failed"); // lost before it was sent
-          return createContact(distinct(input, "Interrupted"));
-        },
-        upsertOwnCard: (input) => upsertOwnCard(input),
+      const counting: SyncApi = {
+        ...realApi,
+        createScan: async (input) => (calls.push("createScan"), createScan(input)),
+        getScan: async (scanId) => (calls.push("getScan"), getScan(scanId)),
+        createContact: async (input) => (calls.push("createContact"), createContact(input)),
       };
-      const first = await as(a, () => sync(d, flaky));
-      expect(first).toMatchObject({ synced: 0, failed: 0, stopped: "offline" });
+      await as(a, () => sync(d, counting));
       const scanId = d.queue[0]!.scanId as number;
-      expect(scanId).toBeGreaterThan(0);
-      const pending = await as(a, () => getScan(scanId));
-      expect(pending.contactId ?? null).toBeNull();
-
-      dropContact = false;
+      // The app was closed after the reading was stored, before the item reached review.
+      d.queue = d.queue.map((it) => ({ ...it, status: "pending" as const }));
       calls.length = 0;
-      const second = await as(a, () => sync(d, flaky));
-      expect(second).toMatchObject({ synced: 1, failed: 0 });
-      expect(calls).toEqual(["getScan", "createContact"]); // no second card reading
-      const linked = await as(a, () => getScan(scanId));
-      expect(linked.contactId).toBeGreaterThan(0);
-      expect(d.queue).toEqual([]);
+      const second = await as(a, () => sync(d, counting));
+      expect(second).toMatchObject({ toReview: 1, failed: 0 });
+      expect(calls).toEqual(["getScan"]); // no second card reading, no contact request
+      expect((await as(a, () => getScan(scanId))).contactId ?? null).toBeNull();
     });
 
-    it("the contact was created but its answer was lost: the next run finds the link and sends nothing more", async () => {
+    it("the user reviews and saves the card while offline: the reviewed contact syncs ONCE, linked to its scan", async () => {
       const d: Device = { queue: [], owner: a.owner, images: new Map() };
       queueScan(d, `${Date.now()}-l3`, 3);
+      await as(a, () => sync(d, realApi));
+      const review = d.queue[0]!;
+      const scanId = review.scanId as number;
+      const payload = distinct(extractedToContact(review.extracted ?? {}, { scanId, cardImageUrl: `/api/scans/${scanId}/image` }), "Saved");
+      d.queue = replaceReviewWithContact(d.queue, review.id, d.owner, { kind: "contact", label: "Saved", source: "card", payload }, Date.now(), `${Date.now()}-c3`)!;
+      expect(d.queue.map((it) => it.kind)).toEqual(["contact"]);
+      const first = await as(a, () => sync(d, realApi));
+      expect(first).toMatchObject({ synced: 1, failed: 0, conflicts: 0 });
+      const contactId = (await as(a, () => getScan(scanId))).contactId as number;
+      expect(contactId).toBeGreaterThan(0);
+      // The same save arrives again (a double tap, a restored copy): the scan names its contact — nothing is created twice.
+      d.queue = enqueueItem(d.queue, { kind: "contact", label: "Saved", source: "card", payload }, d.owner, Date.now(), `${Date.now()}-c3b`) as QueueItem[];
       const calls: string[] = [];
-      let loseAnswer = true;
-      let createdId: number | null = null;
-      const lossy: SyncApi = {
-        createScan: (input) => createScan(input),
-        getScan: async (scanId) => {
-          calls.push("getScan");
-          return getScan(scanId);
-        },
-        createContact: async (input) => {
-          calls.push("createContact");
-          const created = await createContact(distinct(input, "Lostanswer"));
-          createdId = created.id;
-          if (loseAnswer) throw new TypeError("Network request failed"); // the server did its work; the answer never arrived
-          return created;
-        },
-        upsertOwnCard: (input) => upsertOwnCard(input),
-      };
-      const first = await as(a, () => sync(d, lossy));
-      expect(first.stopped).toBe("offline");
-      expect(createdId).toBeGreaterThan(0);
-      const scanId = d.queue[0]!.scanId as number;
+      const counting: SyncApi = { ...realApi, getScan: async (id) => (calls.push("getScan"), getScan(id)), createContact: async (i) => (calls.push("createContact"), createContact(i)) };
+      const again = await as(a, () => sync(d, counting));
+      expect(again).toMatchObject({ synced: 1 });
+      expect(calls).toEqual(["getScan"]);
+      expect((await as(a, () => getScan(scanId))).contactId).toBe(contactId);
+    });
 
-      loseAnswer = false;
-      calls.length = 0;
-      const second = await as(a, () => sync(d, lossy));
-      expect(second).toMatchObject({ synced: 1 });
-      expect(calls).toEqual(["getScan"]); // the scan already has its contact
-      expect((await as(a, () => getScan(scanId))).contactId).toBe(createdId);
+    it("the API keeps refusing a card image that names another host (server-side rule)", async () => {
+      const refused = await as(a, () => createContact(distinct({ cardImageUrl: "@attacker.example/x.jpg" }, "Refused"))).catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(ApiError);
+      expect((refused as ApiError).status).toBe(400);
     });
 
     it("a reviewed card whose save answer was lost: the sync asks its scan and creates no second contact", async () => {
@@ -391,33 +368,32 @@ live("mobile ↔ API compatibility (local API, stub AI, synthetic accounts)", ()
       expect((await as(a, () => getScan(scan.id))).contactId).toBe(created.id);
     });
 
-    it("a card whose contact already exists: 409 → conflict; 'add to this contact' links the capture and creates no contact", async () => {
+    it("a reviewed card whose contact already exists: 409 → conflict; 'add to this contact' links the capture and creates no contact", async () => {
       const d: Device = { queue: [], owner: b.owner, images: new Map() };
-      // first capture of the stub's card in tenant B creates the contact (or finds it from an earlier run)
-      queueScan(d, `${Date.now()}-l4a`, 4);
-      const first = await as(b, () => sync(d, realApi));
-      if (first.conflicts === 1) {
-        d.queue = resolveOwnedConflict(d.queue, d.queue[0]!.id, b.owner, "add_interaction");
-        await as(b, () => sync(d, realApi));
-      }
-      expect(d.queue).toEqual([]);
+      // The stub reads the same person from every image. Make sure tenant B has that contact.
+      const firstScan = await as(b, () => createScan({ imageData: cardImage(4), appLanguage: "en" }));
+      const reviewed = extractedToContact(firstScan.extractedData ?? {}, { scanId: firstScan.id, cardImageUrl: `/api/scans/${firstScan.id}/image` });
+      await as(b, () => createContact(reviewed)).catch((e: unknown) => {
+        if (!(e instanceof ApiError && e.status === 409)) throw e; // already there from an earlier run: fine
+      });
 
-      // the same card again
+      // The same card again, read and reviewed, saved while offline.
+      const scan = await as(b, () => createScan({ imageData: cardImage(5), appLanguage: "en" }));
+      const payload = extractedToContact(scan.extractedData ?? {}, { scanId: scan.id, cardImageUrl: `/api/scans/${scan.id}/image` });
       const id = `${Date.now()}-l4b`;
-      queueScan(d, id, 5);
+      d.queue = enqueueItem(d.queue, { kind: "contact", label: "Again", source: "card", payload }, d.owner, Date.now(), id) as QueueItem[];
       const second = await as(b, () => sync(d, realApi));
       expect(second).toMatchObject({ synced: 0, failed: 0, conflicts: 1 });
       const conflict = d.queue[0]!;
       expect(conflict.status).toBe("conflict");
       expect(conflict.conflict!.contactId).toBeGreaterThan(0);
       expect(typeof conflict.conflict!.name).toBe("string");
-      const scanId = conflict.scanId as number;
-      expect((await as(b, () => getScan(scanId))).contactId ?? null).toBeNull(); // nothing was created or linked
+      expect((await as(b, () => getScan(scan.id))).contactId ?? null).toBeNull(); // nothing was created or linked
 
       d.queue = resolveOwnedConflict(d.queue, id, b.owner, "add_interaction");
       const third = await as(b, () => sync(d, realApi));
       expect(third).toMatchObject({ synced: 1 });
-      expect((await as(b, () => getScan(scanId))).contactId).toBe(conflict.conflict!.contactId);
+      expect((await as(b, () => getScan(scan.id))).contactId).toBe(conflict.conflict!.contactId);
     });
   });
 
