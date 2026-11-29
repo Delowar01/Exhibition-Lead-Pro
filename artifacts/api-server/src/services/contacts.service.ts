@@ -6,6 +6,7 @@ import { scoreLead, enrichContact as aiEnrichContact, logAiError } from "../lib/
 import { notifyUser } from "../lib/push.js";
 import * as contactsRepo from "../repositories/contacts.repository.js";
 import * as scansRepo from "../repositories/scans.repository.js";
+import { parseCardImageUrl } from "../lib/card-image-ref.js";
 import * as leadsRepo from "../repositories/leads.repository.js";
 import type { ContactRow } from "../repositories/contacts.repository.js";
 import * as mergeHistoryRepo from "../repositories/merge_history.repository.js";
@@ -194,6 +195,20 @@ export type CreateContactResult =
       lastInteractionDate: string | null;
     } };
 
+/**
+ * May this value be stored as the card image of a contact of `companyId`?
+ * Only `/api/scans/<id>/image` of a scan of that same tenant, or an inline
+ * `data:image/(png|jpeg|webp);base64,…` image (see lib/card-image-ref.ts).
+ * null / undefined (nothing to store) is acceptable.
+ */
+async function cardImageUrlAcceptable(user: AuthUser, companyId: number, value: unknown): Promise<boolean> {
+  const ref = parseCardImageUrl(value);
+  if (ref === "invalid") return false;
+  if (ref?.kind !== "scan") return true;
+  const scan = await scansRepo.findById(user, ref.scanId);
+  return !!scan && scan.companyId === companyId;
+}
+
 export async function createContact(user: AuthUser, input: CreateContactInput) {
   const companyId = user.companyId ?? null;
   if (!companyId) throw new AppError(400, "No company context");
@@ -207,6 +222,9 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
   // (target-company-scoped), NOT refAccessible (caller-scoped), so a multi-company
   // caller cannot point this contact at another tenant's organization.
   if (organizationId != null && !(await refInCompany("organizations", companyId, organizationId))) throw new AppError(400, "Invalid organizationId");
+  // The card image is requested by clients with the session token: only the
+  // tenant's own scan image or an inline image is ever stored (lib/card-image-ref.ts).
+  if (!(await cardImageUrlAcceptable(user, companyId, cardImageUrl))) throw new AppError(400, "Invalid cardImageUrl");
   const fullName = [firstName, lastName].filter(Boolean).join(" ") || null;
   const { arabicName } = input;
 
@@ -841,13 +859,22 @@ export async function mergeContacts(
   for (const field of MERGE_BACKFILL_FIELDS) {
     if (!isEmpty(primary[field])) continue;
     for (const d of dups) {
-      if (!isEmpty(d[field])) { updates[field] = d[field]; break; }
+      if (isEmpty(d[field])) continue;
+      // A stored card image of another shape (or of another tenant's scan) is
+      // left where it is, never carried onto the surviving contact.
+      if (field === "cardImageUrl" && !(await cardImageUrlAcceptable(user, primary.companyId, d[field]))) continue;
+      updates[field] = d[field];
+      break;
     }
   }
   // Explicit per-field winning values override the backfill heuristic (the user
   // resolved a conflict in the merge UI). Only allow the known backfill fields.
   for (const [field, value] of Object.entries(body.fieldValues ?? {})) {
-    if (MERGE_OVERRIDABLE_FIELDS.has(field)) updates[field] = value;
+    if (!MERGE_OVERRIDABLE_FIELDS.has(field)) continue;
+    if (field === "cardImageUrl" && !(await cardImageUrlAcceptable(user, primary.companyId, value))) {
+      throw new AppError(400, "Invalid cardImageUrl");
+    }
+    updates[field] = value;
   }
   const tagSet = new Set<string>(parseTags(primary.tags));
   for (const d of dups) for (const t of parseTags(d.tags)) tagSet.add(t);

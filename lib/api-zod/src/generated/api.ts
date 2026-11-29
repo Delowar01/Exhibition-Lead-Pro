@@ -5692,6 +5692,11 @@ export const ListContactsResponse = zod.object({
  * @summary Create contact
  */
 export const createContactBodyStatusDefault = `new`;
+export const createContactBodyCardImageUrlMax = 13981039;
+
+
+export const createContactBodyCardImageUrlRegExp = new RegExp('^(\/api\/scans\/[1-9][0-9]{0,9}\/image|data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+\/]+={0,2})$');
+
 
 export const CreateContactBody = zod.object({
   "firstName": zod.string().nullish(),
@@ -5720,7 +5725,7 @@ export const CreateContactBody = zod.object({
   "eventId": zod.number().nullish(),
   "assignedToId": zod.number().nullish(),
   "organizationId": zod.number().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().max(createContactBodyCardImageUrlMax).regex(createContactBodyCardImageUrlRegExp).nullish().describe('The captured card image. Exactly one of two forms: the relative path of a scan image of the SAME tenant (`\/api\/scans\/{scanId}\/image`, no host, no query), or an inline `data:image\/(png|jpeg|webp);base64,…` image no larger than the scan image limit (10 MB decoded). Anything else is refused with 400; a path naming a scan of another tenant or no scan is refused with 400 \"Invalid cardImageUrl\".'),
   "scanId": zod.number().nullish().describe('The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record.'),
   "dedupeResolution": zod.union([zod.literal('add_interaction'),zod.literal('create_separate'),zod.literal(null)]).nullish().describe('Explicit human resolution when a probable existing contact is detected. Omitted → the server responds 409 with ExistingContactFound when a high-confidence match exists (no contact is created). \"add_interaction\" records the capture as a new interaction on the matched contact instead of creating a duplicate. \"create_separate\" forces creation of a separate contact (manual override). No automatic merging or linking ever occurs.'),
   "matchedContactId": zod.number().nullish().describe('Required with dedupeResolution=add_interaction — the existing contact to attach the interaction to.')

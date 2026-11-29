@@ -1882,7 +1882,12 @@ export interface ContactInput {
   assignedToId?: number | null;
   /** @nullable */
   organizationId?: number | null;
-  /** @nullable */
+  /**
+     * The captured card image. Exactly one of two forms: the relative path of a scan image of the SAME tenant (`/api/scans/{scanId}/image`, no host, no query), or an inline `data:image/(png|jpeg|webp);base64,…` image no larger than the scan image limit (10 MB decoded). Anything else is refused with 400; a path naming a scan of another tenant or no scan is refused with 400 "Invalid cardImageUrl".
+     * @maxLength 13981039
+     * @nullable
+     * @pattern ^(/api/scans/[1-9][0-9]{0,9}/image|data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2})$
+     */
   cardImageUrl?: string | null;
   /**
      * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record.
