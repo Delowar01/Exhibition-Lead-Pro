@@ -57,6 +57,7 @@ import {
 } from "@/lib/notifications";
 
 import { DateTimeField } from "@/components/DateTimeField";
+import { trustedCardImageUrl } from "@/lib/card-image-url";
 import { eventActionKey } from "@/lib/event-assign-model";
 import {
   Avatar,
@@ -344,8 +345,7 @@ export default function ContactDetailScreen() {
   }
 
   async function handleDownloadImage() {
-    const base = getBaseUrl();
-    const uri = contact?.cardImageUrl && base ? `${base}${contact.cardImageUrl}` : null;
+    const uri = trustedCardImageUrl(contact?.cardImageUrl, getBaseUrl());
     if (!uri) return;
     if (Platform.OS === "web") {
       Alert.alert(t("contacts.notAvailableTitle"), t("contacts.notAvailableBody"));
@@ -377,8 +377,7 @@ export default function ContactDetailScreen() {
   }
 
   async function handleShareImage() {
-    const base = getBaseUrl();
-    const uri = contact?.cardImageUrl && base ? `${base}${contact.cardImageUrl}` : null;
+    const uri = trustedCardImageUrl(contact?.cardImageUrl, getBaseUrl());
     if (!uri || Platform.OS === "web") return;
     setIsSharingImage(true);
     try {
@@ -556,7 +555,7 @@ export default function ContactDetailScreen() {
               subtitle={[contact.jobTitle, contact.contactCompany].filter(Boolean).join(" · ")}
               avatarName={contactName(contact, t("common.unnamedContact"))}
               avatarColor={CONTACT_STATUS_COLORS[contact.status] ?? colors.primary}
-              avatarUri={contact.cardImageUrl ? `${getBaseUrl()}${contact.cardImageUrl}` : undefined}
+              avatarUri={trustedCardImageUrl(contact.cardImageUrl, getBaseUrl()) ?? undefined}
               badges={[
                 { label: t(`leads.stages.${contact.status}`, { defaultValue: prettyLabel(contact.status) }), color: CONTACT_STATUS_COLORS[contact.status] ?? colors.mutedForeground },
                 ...(contact.assignedToName ? [{ label: contact.assignedToName, color: colors.primary }] : [])
@@ -746,8 +745,7 @@ export default function ContactDetailScreen() {
 
                 {/* Captured card image */}
                 {(() => {
-                  const base = getBaseUrl();
-                  if (!contact.cardImageUrl || !base) return null;
+                  if (!trustedCardImageUrl(contact.cardImageUrl, getBaseUrl())) return null;
                   return (
                     <Section title={t("contacts.sectionCapturedCard")}>
                       <ManageRow
@@ -1017,8 +1015,7 @@ export default function ContactDetailScreen() {
 
       {/* Full-screen card image viewer — pinch-to-zoom + pan + double-tap reset */}
       {(() => {
-        const base = getBaseUrl();
-        const uri = contact?.cardImageUrl && base ? `${base}${contact.cardImageUrl}` : null;
+        const uri = trustedCardImageUrl(contact?.cardImageUrl, getBaseUrl());
         const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
         return (
           <Modal
