@@ -248,10 +248,20 @@ describe("POST /contacts/merge — the card image of the surviving contact follo
 });
 
 describe("authenticated image and file routes answer directly — never with a redirect a token could follow", () => {
-  it("GET /scans/:id/image and GET /files/:id return no 3xx", async () => {
-    for (const path of [`/scans/${techScan}/image`, "/files/0f8fad5b-d9cb-469f-a165-70867728950e"]) {
-      const res = await fetch(`${BASE}${path}`, { headers: { Authorization: `Bearer ${tech.token}` }, redirect: "manual" });
-      expect(res.status, path).not.toBeGreaterThanOrEqual(300);
+  it("GET /scans/:id/image, GET /files/:id and PUT /files/uploads/:id answer without a 3xx or a Location", async () => {
+    const requests: Array<[string, RequestInit]> = [
+      [`/scans/${techScan}/image`, { method: "GET" }],
+      ["/files/0f8fad5b-d9cb-469f-a165-70867728950e", { method: "GET" }],
+      ["/files/uploads/0f8fad5b-d9cb-469f-a165-70867728950e", { method: "PUT", body: "x", headers: { "Content-Type": "application/octet-stream" } }],
+    ];
+    for (const [path, init] of requests) {
+      const res = await fetch(`${BASE}${path}`, {
+        ...init,
+        headers: { ...(init.headers as Record<string, string> | undefined), Authorization: `Bearer ${tech.token}` },
+        redirect: "manual",
+      });
+      const isRedirect = res.status >= 300 && res.status < 400;
+      expect(isRedirect, `${path} answered ${res.status}`).toBe(false);
       expect(res.headers.get("location"), path).toBeNull();
       await res.arrayBuffer();
     }
