@@ -107,6 +107,15 @@ log "verifying GCS credential is readable inside the api container"
 compose run --rm --no-deps --entrypoint "" api \
   sh -c 'test -r "$GOOGLE_APPLICATION_CREDENTIALS"' \
   || fail "GCS credential not readable by the api container — check owner leadpro:leadpro, mode 640, and GCS_CREDENTIAL_GID (leadpro's numeric primary gid) in $ENV_FILE"
+# Fail fast on object-volume ownership BEFORE touching the running stack: the
+# new image's app user must own and be able to write the object root. A uid
+# change of the image (Dockerfile.api APP_UID / APP_GID) therefore stops here —
+# with the running api untouched — until the one-time ownership migration of
+# the volume (docker/scripts/migrate-object-ownership.sh) has been performed.
+log "verifying the object volume is owned and writable by the api image's app user"
+compose run --rm --no-deps --entrypoint "" api \
+  sh -c 'test -d /data/objects && test -O /data/objects && test -w /data/objects' \
+  || fail "object root /data/objects is not owned/writable by the api image's app user — run the ownership migration first (docker/scripts/migrate-object-ownership.sh)"
 
 # Explicit safe startup order: bring postgres up FIRST and block until its
 # healthcheck passes (--wait exits non-zero on failure, aborting the deploy).

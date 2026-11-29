@@ -49,6 +49,7 @@ echo "docker $*" >> "$STUB_CALLS"
 case "$*" in
   *" config --services"*) printf 'api\npostgres\nweb\n';;
   *" build "*) [ -n "${STUB_BUILD_SLEEP:-}" ] && sleep "$STUB_BUILD_SLEEP"; exit 0;;
+  *"test -O /data/objects"*) [ "${STUB_OWNER_FAIL:-0}" = 1 ] && exit 1; exit 0;;
   *" run --rm"*|*" up "*|*" logs "*) exit 0;;
   *"ps --status running postgres"*) echo "card-scanner-pro-postgres-1";;
   *" ps "*) echo "NAME STATUS PORTS";;
@@ -140,6 +141,9 @@ reset; dep BAD_SHA="$C2"
 tv "G15 health fails inside the build lock: automatic rollback to C1, exit 1, markers kept" "1 $C1 $C1" "$RC $(head_now) $(marker)"
 tv "G15 one coordinated operation for deploy + rollback (one start, end rc=1), 4 builds" "1 1 4" "$(grep -c 'start project=lcp kind=build' "$T/journal") $(grep -c 'end project=lcp kind=build .*rc=1' "$T/journal") $(grep -c ' build ' "$STUB_CALLS")"
 t  "G15 locks free after the failed deploy" locks_free
+reset; dep STUB_OWNER_FAIL=1
+tv "G17 image user does not own /data/objects (uid change without migration): exit 1 before any compose up, marker kept" "1 0 $C1" "$RC $(grep -c ' up ' "$STUB_CALLS") $(marker)"
+t  "G17 locks free afterwards" locks_free
 reset; dep
 tv "G16 no stdout/stderr line from the coordinator or the guard before the deploy banner" "[deploy] fetching origin/develop" "$(head -1 <<<"$OUT")"
 
