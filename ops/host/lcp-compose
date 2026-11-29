@@ -1,0 +1,113 @@
+#!/bin/bash
+# =============================================================================
+# lcp-compose — root-owned, allow-listed compose wrapper for the LCP deploy
+# account, so that account no longer needs the docker group (root-equivalent).
+# =============================================================================
+# HOST-SIDE TEMPLATE. Installed by the owner / infrastructure terminal as
+# root:root 0755 /usr/local/sbin/lcp-compose with ONE sudoers rule
+# (visudo -f /etc/sudoers.d/lcp-compose):
+#
+#   Defaults!/usr/local/sbin/lcp-compose env_reset
+#   leadpro ALL=(root) NOPASSWD: /usr/local/sbin/lcp-compose
+#
+# deploy-vps.sh and backup-postgres.sh use it automatically when it exists and
+# the calling user is not in the docker group (docker/scripts/*: compose()).
+#
+# It runs `docker compose` for the card-scanner-pro project ONLY, with the
+# project directory and the two compose files fixed here, and ONLY for the exact
+# argument vectors the ordinary deployment and the nightly backup use (list
+# below — anything else is refused: no other service, flag, command or exec).
+# Before every build / up / run it renders the merged configuration (after .env
+# interpolation) and refuses it unless it passes the policy: only the api, web
+# and postgres services with their expected images; no privileged, cap_add,
+# devices, security_opt, host pid / ipc / network, userns; bind mounts only from
+# the two allow-listed host paths; named volumes only pgdata / objectdata /
+# redisdata; host ports only on 127.0.0.1; build contexts only the app checkout
+# with the two Dockerfiles and no build network / privilege / entitlement /
+# secret / ssh; env_file only docker/.env, which must be the documented symlink
+# to the mode-600 env file of the deploy account; no top-level secrets / configs.
+# Owner-attended operations (release kits, Stage 2A/2B tooling, recovery
+# toolkit, the uid migration) are NOT covered: they run in an owner-opened ops
+# window with temporary docker access (docs/VPS_COORDINATION_AND_HARDENING.md).
+#
+# Test-only overrides (refused under sudo): LCP_COMPOSE_APP_DIR,
+# LCP_COMPOSE_STATE_DIR, LCP_COMPOSE_DOCKER, LCP_COMPOSE_DEPLOY_USER.
+# =============================================================================
+set -uo pipefail
+export LC_ALL=C
+APP_DIR=/opt/lead-capture-pro/app; STATE_DIR=/opt/lead-capture-pro/env; DOCKER=/usr/bin/docker; DEPLOY_USER=leadpro
+if [ -n "${LCP_COMPOSE_APP_DIR:-}${LCP_COMPOSE_STATE_DIR:-}${LCP_COMPOSE_DOCKER:-}${LCP_COMPOSE_DEPLOY_USER:-}" ]; then
+  [ -z "${SUDO_USER:-}" ] || { echo "lcp-compose: REFUSED (test overrides under sudo)" >&2; exit 126; }
+  APP_DIR="${LCP_COMPOSE_APP_DIR:-$APP_DIR}"; STATE_DIR="${LCP_COMPOSE_STATE_DIR:-$STATE_DIR}"
+  DOCKER="${LCP_COMPOSE_DOCKER:-$DOCKER}"; DEPLOY_USER="${LCP_COMPOSE_DEPLOY_USER:-$DEPLOY_USER}"
+fi
+DIR="$APP_DIR/docker"
+refuse() { logger -t lcp-compose -- "REFUSE $1" 2>/dev/null || true; echo "lcp-compose: REFUSED — $1" >&2; exit 126; }
+
+# ── the exact argument vectors (one per line, fields separated by US 0x1f) ───
+US=$'\x1f'
+ALLOWED=(
+  "config${US}--services"
+  "build${US}api"
+  "build${US}web"
+  "run${US}--rm${US}--no-deps${US}--entrypoint${US}${US}api${US}sh${US}-c${US}test -r \"\$GOOGLE_APPLICATION_CREDENTIALS\""
+  "run${US}--rm${US}--no-deps${US}--entrypoint${US}${US}api${US}sh${US}-c${US}test -d /data/objects && test -O /data/objects && test -w /data/objects"
+  "up${US}-d${US}--wait${US}--wait-timeout${US}120${US}postgres"
+  "up${US}-d${US}--no-deps${US}api${US}web"
+  "ps${US}--format${US}table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+  "ps${US}--status${US}running${US}postgres${US}--format${US}{{.Name}}"
+  "logs${US}--tail${US}25${US}api${US}web"
+  "exec${US}-T${US}postgres${US}sh${US}-c${US}exec pg_dump -U \"\$POSTGRES_USER\" \"\$POSTGRES_DB\""
+)
+argv="$(printf "%s$US" "$@")"; argv="${argv%"$US"}"
+allowed=0; for a in "${ALLOWED[@]}"; do [ "$a" = "$argv" ] && allowed=1; done
+[ "$allowed" = 1 ] || refuse "argument vector not allow-listed ($(printf '%s' "${1:-}" | tr -cd 'a-z' | cut -c1-12) …)"
+
+# ── fixed files: regular, not symlinks (the env symlink is checked exactly) ──
+for f in "$DIR/docker-compose.yml" "$DIR/compose.vps.yml" "$DIR/Dockerfile.api" "$DIR/Dockerfile.web"; do
+  [ -f "$f" ] && [ ! -L "$f" ] || refuse "$(basename "$f") is not a regular file"
+done
+[ -L "$DIR/.env" ] && [ "$(readlink "$DIR/.env")" = "$STATE_DIR/.env" ] || refuse "docker/.env is not the documented symlink to $STATE_DIR/.env"
+[ -f "$STATE_DIR/.env" ] && [ ! -L "$STATE_DIR/.env" ] || refuse "the env file is not a regular file"
+[ "$(stat -c '%a %U' "$STATE_DIR/.env")" = "600 $DEPLOY_USER" ] || refuse "the env file is not mode 600 owned by $DEPLOY_USER"
+
+compose() { "$DOCKER" compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" -f "$DIR/compose.vps.yml" "$@"; }
+
+# ── policy on the merged configuration, before anything that creates or starts ─
+case "$1" in
+  build|up|run)
+    cfg="$(compose config --format json 2>/dev/null)" || refuse "the merged configuration could not be rendered"
+    verdict="$(printf '%s' "$cfg" | jq -r --arg app "$APP_DIR" --arg env "$STATE_DIR/.env" '
+      def bad(m): "DENY " + m;
+      [ ( .services | keys - ["api","postgres","web"] | if length > 0 then bad("unexpected services") else empty end ),
+        ( if (.secrets // {}) != {} or (.configs // {}) != {} then bad("top-level secrets/configs") else empty end ),
+        ( .services | to_entries[] | .key as $s | .value as $v |
+          ( if ($v.privileged // false) then bad($s + ": privileged") else empty end ),
+          ( if ($v.cap_add // []) != [] then bad($s + ": cap_add") else empty end ),
+          ( if ($v.devices // []) != [] then bad($s + ": devices") else empty end ),
+          ( if ($v.security_opt // []) != [] then bad($s + ": security_opt") else empty end ),
+          ( if ($v.pid // "") != "" or ($v.ipc // "") != "" or ($v.userns_mode // "") != "" or ($v.cgroup_parent // "") != "" then bad($s + ": host namespace") else empty end ),
+          ( if ($v.network_mode // "") != "" then bad($s + ": network_mode") else empty end ),
+          ( if ($v.volumes_from // []) != [] then bad($s + ": volumes_from") else empty end ),
+          ( if ($v.secrets // []) != [] or ($v.configs // []) != [] then bad($s + ": secrets/configs") else empty end ),
+          ( { api: "cardscanner/api:latest", web: "cardscanner/web:latest", postgres: "postgres:16-alpine" }[$s] as $img
+            | if $v.image != $img then bad($s + ": image") else empty end ),
+          ( ($v.ports // [])[] | if (.host_ip // "") != "127.0.0.1" then bad($s + ": port not on loopback") else empty end ),
+          ( ($v.env_file // [])[] | (if type == "object" then .path else . end) | if . != ($app + "/docker/.env") then bad($s + ": env_file") else empty end ),
+          ( ($v.volumes // [])[] |
+            if .type == "volume" then (if (.source | IN("pgdata","objectdata","redisdata")) then empty else bad($s + ": named volume") end)
+            elif .type == "bind" then
+              (if (.source == "/opt/lead-capture-pro/env/gcs-service-account.json" and (.read_only // false)) or .source == "/opt/lead-capture-pro/data/objects"
+               then empty else bad($s + ": bind mount") end)
+            else bad($s + ": mount type") end ),
+          ( if $v.build then
+              ( if $v.build.context != $app then bad($s + ": build context") else empty end ),
+              ( if ($v.build.dockerfile | IN("docker/Dockerfile.api","docker/Dockerfile.web")) | not then bad($s + ": dockerfile") else empty end ),
+              ( if ($v.build.network // "") != "" or ($v.build.privileged // false) or ($v.build.entitlements // []) != [] or ($v.build.secrets // []) != [] or ($v.build.ssh // []) != [] or ($v.build.extra_hosts // {}) != {} then bad($s + ": build option") else empty end )
+            else empty end )
+        )
+      ] | if length == 0 then "ALLOW" else .[0] end' 2>/dev/null)" || refuse "the merged configuration could not be checked"
+    [ "$verdict" = ALLOW ] || refuse "policy: ${verdict#DENY }";;
+esac
+logger -t lcp-compose -- "ALLOW $(printf '%s' "$1")" 2>/dev/null || true
+exec "$DOCKER" compose --project-directory "$DIR" -f "$DIR/docker-compose.yml" -f "$DIR/compose.vps.yml" "$@"

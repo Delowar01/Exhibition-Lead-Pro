@@ -47,6 +47,7 @@ cat > "$T/bin/docker" <<'STUB'
 #!/bin/bash
 echo "docker $*" >> "$STUB_CALLS"
 case "$*" in
+  *" config --format json") cat "$STUB_CONFIG_JSON";;
   *" config --services"*) printf 'api\npostgres\nweb\n';;
   *" build "*) [ -n "${STUB_BUILD_SLEEP:-}" ] && sleep "$STUB_BUILD_SLEEP"; exit 0;;
   *"test -O /data/objects"*) [ "${STUB_OWNER_FAIL:-0}" = 1 ] && exit 1; exit 0;;
@@ -76,6 +77,7 @@ chmod 755 "$T/bin/docker" "$T/bin/curl" "$T/bin/ssh"
 G() { git -c user.name=lcp-test -c user.email=lcp-test@example.invalid -c init.defaultBranch=develop "$@"; }
 G init -q --bare "$T/origin.git"; G init -q "$T/seed"; mkdir -p "$T/seed/docker/scripts"
 printf 'docker/.env\n' > "$T/seed/.gitignore"; printf 'name: card-scanner-pro\n' > "$T/seed/docker/docker-compose.yml"; printf 'services: {}\n' > "$T/seed/docker/compose.vps.yml"
+printf 'FROM scratch\n' > "$T/seed/docker/Dockerfile.api"; printf 'FROM scratch\n' > "$T/seed/docker/Dockerfile.web"
 cp "$DEPLOY" "$T/seed/docker/scripts/deploy-vps.sh"     # the candidate commits carry THIS tree's deploy-vps.sh (the CI command runs the checked-out one)
 G -C "$T/seed" add -A; G -C "$T/seed" commit -qm C1; C1="$(G -C "$T/seed" rev-parse HEAD)"
 echo v2 > "$T/seed/docker/marker"; G -C "$T/seed" add -A; G -C "$T/seed" commit -qm C2; C2="$(G -C "$T/seed" rev-parse HEAD)"
@@ -222,6 +224,30 @@ tv "B2 the nightly backup started during a deploy is NOT skipped (published whil
 reset; rm -rf "$T/backups"; mkdir -p "$T/backups"; hold 6 lcp build; bk; unhold
 tv "B3 backup while any LCP build operation holds the locks: still runs (it takes no vps-op lock)" "0 2" "$RC $(dumps)"
 t  "B4 backup-postgres.sh carries no guard and no vps-op call" bash -c '! grep -qE "vps-op|VPS_OP_" "$1"' _ "$BACKUP"
+
+echo "== L. least privilege inside the build lock: every compose call of a deploy (incl. rollback) and a backup passes the allow-listed wrapper"
+WRAPPER="$ROOT/ops/host/lcp-compose"
+if [ -f "$WRAPPER" ]; then
+  cat > "$T/config.json" <<JSON
+{"name":"card-scanner-pro","services":{
+ "api":{"image":"cardscanner/api:latest","build":{"context":"$T/app","dockerfile":"docker/Dockerfile.api"},"volumes":[{"type":"volume","source":"objectdata","target":"/data/objects"},{"type":"bind","source":"/opt/lead-capture-pro/env/gcs-service-account.json","target":"/secrets/gcs-service-account.json","read_only":true}]},
+ "web":{"image":"cardscanner/web:latest","build":{"context":"$T/app","dockerfile":"docker/Dockerfile.web"},"ports":[{"host_ip":"127.0.0.1","published":"18080","target":80}]},
+ "postgres":{"image":"postgres:16-alpine","volumes":[{"type":"volume","source":"pgdata","target":"/var/lib/postgresql/data"}]}}}
+JSON
+  printf '#!/bin/bash\n[ "$1" = -n ] && shift\necho "sudo $*" >> "$STUB_CALLS"\nexec bash "$@"\n' > "$T/bin/sudo"
+  printf '#!/bin/bash\n[ "$1" = -Gn ] && { echo "leadpro"; exit 0; }\nexec /usr/bin/id "$@"\n' > "$T/bin/id"
+  chmod 755 "$T/bin/sudo" "$T/bin/id"
+  WENV=(LCP_COMPOSE_WRAPPER="$WRAPPER" LCP_COMPOSE_APP_DIR="$T/app" LCP_COMPOSE_STATE_DIR="$T/env" LCP_COMPOSE_DOCKER="$T/bin/docker" LCP_COMPOSE_DEPLOY_USER="$(/usr/bin/id -un)" STUB_CONFIG_JSON="$T/config.json")
+  reset; dep "${WENV[@]}"
+  tv "L1 coordinated deploy through sudo + wrapper: success, no direct docker compose call, nothing refused" "0 $C2 0 0" "$RC $(marker) $(grep -c '^docker compose -f docker-compose.yml' "$STUB_CALLS") $(grep -c REFUSED <<<"$OUT")"
+  reset; dep "${WENV[@]}" BAD_SHA="$C2"
+  tv "L2 unhealthy deploy + automatic rollback through the wrapper: exit 1, rolled back, nothing refused" "1 $C1 0" "$RC $(head_now) $(grep -c REFUSED <<<"$OUT")"
+  reset; rm -rf "$T/backups"; mkdir -p "$T/backups"; bk "${WENV[@]}"
+  tv "L3 nightly backup through the wrapper: published, nothing refused" "0 2 0" "$RC $(dumps) $(grep -c REFUSED <<<"$OUT")"
+  rm -f "$T/bin/sudo" "$T/bin/id"
+else
+  echo "SKIP L: $WRAPPER not found"
+fi
 
 echo; echo "vps-op v3 integration tests (DOUBLE, not the real coordinator): $pass passed, $failn failed"
 [ "$failn" = 0 ]

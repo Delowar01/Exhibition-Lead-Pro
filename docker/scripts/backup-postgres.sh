@@ -63,7 +63,14 @@ cleanup() {
   if [ -n "$SCTMP" ] && [ -e "$SCTMP" ]; then rm -f "$SCTMP"; log "removed this run's temporary checksum file"; fi
   if [ "$SC_PUBLISHED" = "1" ] && [ "$PUBLISHED" != "1" ] && [ -e "$OUT.sha256" ]; then rm -f "$OUT.sha256"; log "removed this run's sidecar (its dump was not published)"; fi
 }
-compose() { docker compose -f docker-compose.yml -f compose.vps.yml "$@"; }
+# Least privilege (as deploy-vps.sh): the root-owned allow-listed wrapper through sudo when the host
+# provides it and this account is not in the docker group; otherwise unchanged.
+LCP_COMPOSE_WRAPPER="${LCP_COMPOSE_WRAPPER:-/usr/local/sbin/lcp-compose}"
+if [ -x "$LCP_COMPOSE_WRAPPER" ] && ! id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+  compose() { sudo -n "$LCP_COMPOSE_WRAPPER" "$@"; }
+else
+  compose() { docker compose -f docker-compose.yml -f compose.vps.yml "$@"; }
+fi
 
 [[ "$KEEP" =~ ^[0-9]+$ ]] && [ "$KEEP" -ge 1 ] || fail "KEEP must be a positive integer (is '$KEEP')"
 [[ "$MIN_BYTES" =~ ^[0-9]+$ ]] || fail "BACKUP_MIN_BYTES must be an integer (is '$MIN_BYTES')"

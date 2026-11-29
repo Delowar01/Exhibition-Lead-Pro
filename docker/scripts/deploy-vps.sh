@@ -44,9 +44,15 @@ HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-150}"
 log()  { echo "[deploy] $*"; }
 fail() { echo "[deploy] ERROR: $*" >&2; exit 1; }
 
-compose() {
-  docker compose -f docker-compose.yml -f compose.vps.yml "$@"
-}
+# Least privilege: once the host provides the root-owned, allow-listed wrapper
+# (ops/host/lcp-compose, through one sudoers rule) and this account is no longer
+# in the docker group, every compose call goes through it; otherwise unchanged.
+LCP_COMPOSE_WRAPPER="${LCP_COMPOSE_WRAPPER:-/usr/local/sbin/lcp-compose}"
+if [ -x "$LCP_COMPOSE_WRAPPER" ] && ! id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+  compose() { sudo -n "$LCP_COMPOSE_WRAPPER" "$@"; }
+else
+  compose() { docker compose -f docker-compose.yml -f compose.vps.yml "$@"; }
+fi
 
 # ── 1. Preconditions ─────────────────────────────────────────────────────────
 [ -d "$APP_DIR/.git" ] || fail "$APP_DIR is not a git checkout"
