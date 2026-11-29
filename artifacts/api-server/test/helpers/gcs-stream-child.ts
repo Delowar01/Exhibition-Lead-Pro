@@ -6,11 +6,19 @@
 // drained 5 s later reports NOT_DRAINED with the resources still alive and exits 97. The parent adds a
 // SIGKILL watchdog on top. argv[2] = scenario, argv[3] = sha256 of the stand-in's object bytes.
 import { Storage } from "@google-cloud/storage";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Writable, type Readable } from "node:stream";
+import type { StorageObjectRow } from "@workspace/db";
+import type { StorageError } from "../../src/storage/contract.js";
+import { FsStorageDriver } from "../../src/storage/fs-driver.js";
 import { GcsStorageDriver } from "../../src/storage/gcs-driver.js";
+import { tenantKey, type StorageKind } from "../../src/storage/keys.js";
+import type { InventoryAdapter } from "../../src/storage/migration.js";
 import { VerifyingStream } from "../../src/storage/verify.js";
 
 const scenario = process.argv[2] || "cancel-before-response";
@@ -66,6 +74,19 @@ async function untilAttempts(behaviour: string, n: number, boundMs = 5000): Prom
     await sleep(5);
   }
 }
+/** B25 C10 — a private filesystem object store for one scenario (outside the repository; removed before the drain check). */
+function fsTarget() {
+  const root = mkdtempSync(path.join(os.tmpdir(), "b25c10-"));
+  const fs = new FsStorageDriver({ root, key: randomBytes(32) });
+  /** Every file under the root (relative paths), temporary files included. */
+  const files = (): string[] => (readdirSync(root, { recursive: true, withFileTypes: true }) as Array<{ isFile(): boolean; parentPath: string; name: string }>).filter((e) => e.isFile()).map((e) => path.relative(root, path.join(e.parentPath, e.name))).sort();
+  const tmpFiles = () => files().filter((f) => path.basename(f).startsWith(".tmp-"));
+  return { root, fs, files, tmpFiles, remove: () => rmSync(root, { recursive: true, force: true }) };
+}
+const SMALL = Buffer.alloc(16 * 1024, 7); // the stand-in's "small" object
+const smallSha = createHash("sha256").update(SMALL).digest("hex");
+const errLine = (e: unknown) => { const x = e as StorageError & { name?: string }; return `code=${x.code || x.name} reason=${x.reason || "-"} cause=${x.causeInfo?.code ?? "-"}`; };
+
 const source = async (behaviour: string) => { const st = await stats(); const n = K(behaviour); return `source[${behaviour}]: media_attempts=${JSON.stringify(st.media[n] || [])} aborted=${st.aborted[n] || 0} completed=${st.completed[n] || 0} open_connections=${st.open}`; };
 
 async function run() {
@@ -194,6 +215,90 @@ async function run() {
     say(await outcome(s.stream, 8000)); // ERROR code=STORAGE_UNAVAILABLE
     say(await source("err500")); // media_attempts=[500,500,500]
     say("ALIVE after exhausted attempts");
+  } else if (scenario === "sdk-hash-ok") {
+    // B25 C10 — the SDK's end-of-download check is active (x-goog-hash) and passes: the filesystem put receives
+    // the exact bytes; `out` ends only after the SDK stream closed cleanly
+    const t = fsTarget();
+    const put = await t.fs.put("tenants/1/documents/ok", (await open("small-sdkhash")).stream, { contentType: "application/pdf", maxBytes: MAX });
+    const back = await readAll((await t.fs.getStream("tenants/1/documents/ok", { maxBytes: MAX })).stream);
+    say(`PUT ok bytes=${put.sizeBytes} sha_match=${put.sha256 === smallSha} readback_match=${back.sha === smallSha} tmp_files=${JSON.stringify(t.tmpFiles())}`);
+    t.remove();
+  } else if (scenario === "sdk-mismatch-fs-put") {
+    // B25 C10 — the reported crash: a small legacy object whose body disagrees with x-goog-hash, piped into the
+    // filesystem put. put subscribes only after its own mkdir / open; whether the SDK fails first is a race in a
+    // real run (see sdk-mismatch-migration), so here the SDK is given the time to fail BEFORE put is called.
+    // Red before the fix: uncaught 'error' event. After: put rejects and leaves no temporary file.
+    const t = fsTarget();
+    const s = await open("small-sdkmismatch");
+    await sleep(500);
+    try {
+      await t.fs.put("tenants/1/documents/bad", s.stream, { contentType: "application/pdf", maxBytes: MAX });
+      say("UNEXPECTED: a mismatching download was stored");
+    } catch (e) {
+      say(`PUT rejected ${errLine(e)}`);
+    }
+    say(`target files=${JSON.stringify(t.files())} tmp_files=${JSON.stringify(t.tmpFiles())}`);
+    t.remove();
+    say("ALIVE after SDK download mismatch into the filesystem put");
+  } else if (scenario === "sdk-mismatch-late-consumer") {
+    // B25 C10 — the SDK has downloaded, checked and failed the object BEFORE anyone subscribed to the stream
+    // (what routes/files.ts does while it looks up the file name): the failure waits on the stream for the consumer
+    const s = await open("small-sdkmismatch");
+    await sleep(500);
+    say(`before subscribing: destroyed=${s.stream.destroyed} errored=${(s.stream.errored as StorageError | null)?.code ?? "-"}`);
+    try {
+      await readAll(s.stream);
+      say("UNEXPECTED: a mismatching download completed");
+    } catch (e) {
+      say(`late consumer rejected ${errLine(e)}`);
+    }
+    say("ALIVE after a failure that preceded the consumer");
+  } else if (scenario === "sdk-mismatch-migration") {
+    // B25 C10 — migrate-storage --copy core (runMigration) with the REAL legacy driver as source and the REAL
+    // filesystem driver as target, four rows in flight at once, one of them a download mismatch. Red before the
+    // fix: the process exits 1 with no summary, the other rows stay on gcs and a .tmp-* file can be left behind.
+    const t = fsTarget();
+    const rows = new Map<string, StorageObjectRow>();
+    for (const behaviour of ["small-sdkhash", "small-sdkmismatch", "small-plain", "plain"]) {
+      const id = randomUUID();
+      rows.set(id, { id, companyId: 1, kind: "document", reference: `/objects/uploads/${id}`, storageKey: tenantKey("document", 1, id), driver: "gcs", legacyKey: `gs://fake-bucket/${K(behaviour)}`, contentType: "application/pdf", sizeBytes: null, sha256: null, state: "active", entityType: null, entityId: null, mirrorState: null, mirrorKey: null, leaseToken: null, leaseExpiresAt: null, lastError: null, createdAt: new Date(), updatedAt: new Date(), deletedAt: null } as StorageObjectRow);
+    }
+    const inventory: InventoryAdapter = {
+      findByReference: async () => null,
+      register: async () => null,
+      listPending: async (afterId, limit) => [...rows.values()].filter((r) => r.state === "active" && r.legacyKey).sort((a, b) => (a.id < b.id ? -1 : 1)).filter((r) => !afterId || r.id > afterId).slice(0, limit),
+      update: async (id, patch) => void Object.assign(rows.get(id)!, patch),
+    };
+    const limits = { document: MAX, export: MAX, report: MAX, scan_image: MAX, branding_logo: MAX } as Record<StorageKind, number>;
+    // loaded here: the migration core reads the API config (SESSION_SECRET), which no other scenario needs
+    const { runMigration } = await import("../../src/storage/migration.js");
+    const summary = await runMigration({ mode: "copy", source: driver, target: t.fs, inventory, discover: async () => ({ candidates: [], unattributable: 0 }), limits, concurrency: 4 });
+    const byBehaviour = [...rows.values()].map((r) => `${/-(small-sdkhash|small-sdkmismatch|small-plain|plain)-row$/.exec(r.legacyKey!)![1]}:${r.driver}`).sort();
+    say(`SUMMARY processed=${summary.processed} copied=${summary.counts.copied} failed=${summary.counts.failed} complete=${summary.complete} problems=${JSON.stringify(summary.problems.map((p) => ({ status: p.status, code: p.code })))}`);
+    say(`rows ${JSON.stringify(byBehaviour)}`);
+    say(`target objects=${t.files().length} tmp_files=${JSON.stringify(t.tmpFiles())}`);
+    t.remove();
+    say("ALIVE after a copy run with a download mismatch");
+  } else if (scenario === "fs-corrupt-late-consumer") {
+    // B25 C10 — the filesystem driver's read stream has the same window: a small object that fails
+    // authentication (here: one ciphertext byte flipped on the volume) is rejected before a consumer that
+    // awaits other I/O first has subscribed. Red before the fix: uncaught 'error' event.
+    const t = fsTarget();
+    await t.fs.put("tenants/1/documents/c", SMALL, { contentType: "application/pdf", maxBytes: MAX });
+    const file = path.join(t.root, "tenants/1/documents/c");
+    const b = readFileSync(file);
+    b[b.length - 5] ^= 1;
+    writeFileSync(file, b);
+    const s = await t.fs.getStream("tenants/1/documents/c", { maxBytes: MAX });
+    await sleep(200);
+    try {
+      await readAll(s.stream);
+      say("UNEXPECTED: a tampered object was served");
+    } catch (e) {
+      say(`late consumer rejected ${errLine(e)}`);
+    }
+    t.remove();
+    say("ALIVE after a tampered filesystem object");
   } else {
     say(`UNKNOWN scenario ${scenario}`);
     process.exitCode = 95;

@@ -250,6 +250,60 @@ run(`B25 C9 — HTTP route proof: GET/HEAD /api/files/:id through a real API wir
     await alive();
   }, 30_000);
 
+  // B25 Correction 10 — routes/files.ts awaits the file-name lookup (a database query for a pre-B25 legacy
+  // reference) between openObject() and pipeline(). A small object the SDK downloads and fails inside that window
+  // (CONTENT_DOWNLOAD_MISMATCH: the body disagrees with x-goog-hash) must never terminate the API — neither on the
+  // raw driver stream (row without an inventory digest) nor through VerifyingStream (row with one).
+  const SMALL = 16 * 1024;
+  const smallSha = createHash("sha256").update(Buffer.alloc(SMALL, 7)).digest("hex");
+  async function seedLegacySmall(behaviour: string, digest: boolean) {
+    const id = crypto.randomUUID();
+    const reference = `/objects/uploads/${id}`; // a pre-B25 legacy reference: displayFileName queries document_versions
+    const storageKey = `tenants/${companyId}/documents/${id}-${behaviour}-row`;
+    await db.insert(storageObjectsTable).values({
+      id, companyId, kind: "document", reference, storageKey, driver: "gcs", legacyKey: `gs://fake-bucket/${storageKey}`,
+      contentType: "application/pdf", sizeBytes: digest ? SMALL : null, sha256: digest ? smallSha : null, state: "active",
+    } as never);
+    const [doc] = await db.insert(documentsTable).values({ companyId, entityType: "lead", entityId: 1, name: `b25c10 ${behaviour}`, category: "other" } as never).returning({ id: documentsTable.id });
+    await db.insert(documentVersionsTable).values({ companyId, documentId: doc.id, versionNumber: 1, objectPath: reference, fileName: "legacy.pdf", fileSize: SMALL, mimeType: "application/pdf" } as never);
+    objectIds.push(id);
+    return id;
+  }
+  const aliveC10 = async () => {
+    await alive();
+    expect(apiLog).not.toContain("Unhandled 'error' event");
+  };
+
+  it("C10: a small pre-B25 legacy object whose download passes the SDK's x-goog-hash check is served byte-exact", async () => {
+    const id = await seedLegacySmall("small-sdkhash", false);
+    const r = await request("GET", `/api/files/${id}`);
+    expect(r.status).toBe(200);
+    expect(r.bytes).toBe(SMALL);
+    expect(r.sha).toBe(smallSha);
+    expect(r.ended).toBe(true);
+    await aliveC10();
+  }, 30_000);
+
+  it("C10: ten concurrent GETs + ten HEADs of a small pre-B25 legacy object WITHOUT an inventory digest whose download fails the SDK's check: the API stays alive", async () => {
+    const id = await seedLegacySmall("small-sdkmismatch", false);
+    const rs = await Promise.all([...Array.from({ length: 10 }, () => request("GET", `/api/files/${id}`)), ...Array.from({ length: 10 }, () => request("HEAD", `/api/files/${id}`))]);
+    // Only survival is asserted. Without a digest the bytes stream on provider-level integrity only
+    // (docs/B25_OBJECT_STORAGE.md) and the SDK's verdict arrives after the last byte: once Content-Length is
+    // satisfied a client can already hold the mismatching body (pre-existing; unchanged by Correction 10).
+    expect(rs).toHaveLength(20);
+    await new Promise((res) => setTimeout(res, 1000));
+    await aliveC10();
+  }, 30_000);
+
+  it("C10: ten concurrent GETs of the same object WITH an inventory digest (VerifyingStream): never a complete response; the API stays alive", async () => {
+    const id = await seedLegacySmall("small-sdkmismatch", true);
+    const rs = await Promise.all(Array.from({ length: 10 }, () => request("GET", `/api/files/${id}`)));
+    for (const r of rs) expect(r.ended && r.sha === smallSha).toBe(false);
+    for (const r of rs) expect(r.ended).toBe(false); // the held-back final chunk is never released
+    await new Promise((res) => setTimeout(res, 1000));
+    await aliveC10();
+  }, 30_000);
+
   it("the API log carries no uncaught stream error and the process is the one that was started", async () => {
     await alive();
     // "Unhandled request error" is the API's ordinary log line for an AppError; the signals of a crash are the

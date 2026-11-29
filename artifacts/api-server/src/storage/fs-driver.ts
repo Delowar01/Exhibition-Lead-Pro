@@ -270,6 +270,12 @@ export class FsStorageDriver implements StorageDriver {
     const rs = fh.createReadStream({ autoClose: true });
     const dec = new DecryptStream(this.key, key, opts.maxBytes ?? null);
     const out = new PassThrough();
+    // B25 Correction 10 — `out` keeps an 'error' listener for its whole life (as the gcs driver's does): a
+    // small object that fails authentication (corrupt, tampered, wrong key) is read and rejected before a
+    // consumer that awaits other I/O first — routes/files.ts awaits the file-name lookup — has subscribed,
+    // and an 'error' event with no listener terminates the process. `out` is destroyed with the error, so
+    // pipeline(), finished() and async iteration still report it when they attach.
+    out.on("error", () => undefined);
     const fail = (err: unknown) => {
       if (!out.destroyed) out.destroy(mapEnvelopeError(err));
       rs.destroy();

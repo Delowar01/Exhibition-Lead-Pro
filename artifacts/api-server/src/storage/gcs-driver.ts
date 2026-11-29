@@ -220,6 +220,17 @@ export class GcsStorageDriver implements StorageDriver {
     if (!head) throw new StorageError("STORAGE_NOT_FOUND");
     if (opts.maxBytes !== undefined && head.sizeBytes !== null && head.sizeBytes > opts.maxBytes) throw new StorageError("STORAGE_TOO_LARGE");
     const out = new PassThrough();
+    // B25 Correction 10 — `out` keeps an 'error' listener for its whole life. A consumer may subscribe only
+    // after I/O of its own (FsStorageDriver.put awaits mkdir / open before its pipeline; routes/files.ts
+    // awaits the file-name lookup), and the SDK can download, hash-check and FAIL a small object inside that
+    // window — e.g. CONTENT_DOWNLOAD_MISMATCH from its end-of-download x-goog-hash check. With no listener
+    // that 'error' event is an uncaught exception and the process exits (reproduced with migrate-storage
+    // --copy). The error is not lost: `out` is destroyed with it, and pipeline(), finished() and async
+    // iteration all report a stream that had already failed when they attach.
+    out.on("error", () => undefined);
+    const fail = (err: StorageError) => {
+      if (!out.destroyed) out.destroy(err);
+    };
     let emitted = 0;
     let attempt = 0;
     let stopRequested = false;
@@ -255,11 +266,19 @@ export class GcsStorageDriver implements StorageDriver {
       responded = false;
       const rs = this.file(key, this.readClient).createReadStream(); // no SDK auto-retry on the streamed GET (see readClient)
       current = rs;
+      // B25 Correction 10 — this attempt's outcome is handed over exactly once (a re-open, a failure, a clean
+      // end or a premature close); `settled` records that. The listeners below stay attached for the SDK
+      // stream's whole life, so an event that arrives later — an error after 'end' or after 'close', or from
+      // an attempt a re-open has replaced — is absorbed here: it never crashes and never reaches the consumer.
+      let settled = false;
+      let ended = false;
       rs.once("response", () => {
         responded = true;
         if (stopRequested) setImmediate(stopSource);
       });
       rs.on("error", (err) => {
+        if (settled) return;
+        settled = true;
         responded = true;
         // Bounded re-open on a transient provider error, only while nothing has been delivered and the
         // consumer is still there (replaces the SDK's own stream retry, which is what crashes).
@@ -268,16 +287,31 @@ export class GcsStorageDriver implements StorageDriver {
           retryTimer = setTimeout(start, READ_RETRY_DELAY_MS * attempt);
           return;
         }
-        if (!out.destroyed) out.destroy(mapGcsError(err));
+        fail(mapGcsError(err));
       });
       rs.on("data", (chunk: Buffer) => {
         emitted += chunk.length;
         if (opts.maxBytes !== undefined && emitted > opts.maxBytes) {
           requestStop();
-          if (!out.destroyed) out.destroy(new StorageError("STORAGE_TOO_LARGE"));
+          fail(new StorageError("STORAGE_TOO_LARGE"));
         }
       });
-      rs.pipe(out);
+      rs.once("end", () => {
+        ended = true;
+      });
+      // `out` ends only once the SDK stream has CLOSED after a clean 'end' (the SDK's read stream closes
+      // right after its end), never on 'end' alone: an error raised between 'end' and 'close' fails the read
+      // instead of completing it, and a stream that closes without ending is a failure, never a short object.
+      rs.once("close", () => {
+        if (settled) return;
+        settled = true;
+        if (ended && !rs.errored) {
+          if (!out.destroyed) out.end();
+          return;
+        }
+        fail(new StorageError("STORAGE_UNAVAILABLE", "provider stream closed before its end", undefined, "PREMATURE_CLOSE"));
+      });
+      rs.pipe(out, { end: false });
     };
     out.on("close", requestStop);
     start();
