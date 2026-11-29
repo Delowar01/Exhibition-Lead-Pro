@@ -172,6 +172,51 @@ async function run() {
       }
     }
     say("ALIVE after active consumers");
+  } else if (scenario === "collateral-stall") {
+    // PRE-EXISTING SDK behaviour (characterization, unchanged by any fix here): when one download fails (or is
+    // cancelled) the SDK destroys its process-wide keep-alive connection pool; a concurrent download that is
+    // mid-body on it then neither ends nor errors. Victim: 1 MiB, 8 KiB every 20 ms; the corrupted download fails
+    // while the victim is in flight.
+    const { stream: victim } = await driver.getStream(name("large-slowbody-hashed"), { maxBytes: MAX });
+    let vb = 0;
+    const outcome = new Promise<string>((resolve) => {
+      const t = setTimeout(() => resolve(`STALL received_all=${vb === LARGE.length} after=3000ms`), 3000);
+      const w = new Writable({ write(c, _e, cb) { vb += c.length; cb(); } });
+      pipeline(victim, w).then(() => { clearTimeout(t); resolve(`END bytes=${vb}`); }, (e: any) => { clearTimeout(t); resolve(`ERROR code=${e.code} bytes=${vb}`); });
+    });
+    await sleep(150);
+    say(`victim in flight: ${vb > 0 && vb < LARGE.length}`);
+    say(`failing download: ${await consume((await driver.getStream(name("small-sdkcorrupt"), { maxBytes: MAX })).stream)}`);
+    say(`victim: ${await outcome}`);
+    victim.destroy(); // the consumer must bound the stall (routes/files.ts: the client / proxy; the migration: its idle bound)
+    await sleep(200);
+    say("ALIVE after collateral stall");
+  } else if (scenario === "migrate-concurrent") {
+    // migrate-storage --copy with two rows in flight: a healthy 1 MiB object served slowly, and a corrupted object
+    // whose (delayed) failure resets the SDK's connection pool while the healthy copy is mid-body. The stalled
+    // copy must be bounded (sourceIdleMs) so the run reaches its summary instead of waiting forever.
+    const root = await mkdtemp(path.join(os.tmpdir(), "lcp-gcs-integrity-"));
+    try {
+      const target = new FsStorageDriver({ root, key: randomBytes(32) });
+      await target.init();
+      const { rows, adapter } = memoryInventory();
+      const behaviours = ["large-slowbody-hashed", "late-small-sdkcorrupt"];
+      const candidates: MigrationCandidate[] = behaviours.map((b, i) => ({ companyId: 1, kind: "export", entityType: "export_run", entityId: i + 1, reference: `/objects/exports/${TAG}-${b}`, legacyKey: `gs://fake-bucket/${name(b)}`, contentType: "text/csv" }));
+      let n = 0;
+      const tStart = Date.now();
+      const summary = await runMigration({ mode: "copy", source: driver, target, inventory: adapter, discover: async () => ({ candidates, unattributable: 0 }), limits: LIMITS, concurrency: 2, sourceIdleMs: 1500, newId: () => `00000000-0000-4000-8000-00000000000${++n}` });
+      say(`SUMMARY complete=${summary.complete} processed=${summary.processed} copied=${summary.counts.copied} failed=${summary.counts.failed} within_bound=${Date.now() - tStart < 10_000}`);
+      for (const [i, b] of behaviours.entries()) {
+        const row = [...rows.values()].find((r) => r.entityId === i + 1)!;
+        const item = summary.problems.find((p) => p.objectId === row.id);
+        say(`ROW[${b}] driver=${row.driver} outcome=${item ? `${item.status}:${item.code}` : "copied"}`);
+      }
+      const all = await files(root);
+      say(`FILES published=${all.filter((f) => !path.basename(f).startsWith(".tmp-")).length} tmp=${all.filter((f) => path.basename(f).startsWith(".tmp-")).length}`);
+      say("ALIVE after concurrent migrate-storage --copy");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   } else if (scenario === "cancel-corrupt") {
     // HEAD: the consumer closes before the provider answered (Correction 9 path) on a corrupted object
     const { stream } = await driver.getStream(name("small-sdkcorrupt"), { maxBytes: MAX });

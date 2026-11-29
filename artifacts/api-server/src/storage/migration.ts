@@ -34,7 +34,7 @@
 // codes only — never keys, paths, bucket names or file contents.
 // =============================================================================
 import { createHash, randomUUID } from "node:crypto";
-import { Writable, type Readable } from "node:stream";
+import { Transform, Writable, pipeline as streamPipeline, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { InsertStorageObject, StorageObjectRow } from "@workspace/db";
 import { StorageError, type StorageDriver } from "./contract.js";
@@ -116,6 +116,8 @@ export interface MigrationOptions {
   batchSize?: number;
   /** copy mode: read back rows already marked migrated instead of trusting their existence. */
   recheckMigrated?: boolean;
+  /** copy mode: a source transfer that delivers nothing (no byte, end or error) for this long fails its row (default SOURCE_IDLE_MS). */
+  sourceIdleMs?: number;
   newId?: () => string;
   log?: (event: string, data: Record<string, unknown>) => void;
 }
@@ -162,9 +164,47 @@ export async function digestStream(stream: Readable): Promise<{ sizeBytes: numbe
   return { sizeBytes: size, sha256: hash.digest("hex") };
 }
 
-async function readBack(driver: StorageDriver, key: string, maxBytes: number): Promise<{ sizeBytes: number; sha256: string }> {
+async function readBack(driver: StorageDriver, key: string, maxBytes: number, idleMs?: number): Promise<{ sizeBytes: number; sha256: string }> {
   const { stream } = await driver.getStream(key, { maxBytes });
-  return digestStream(stream);
+  return digestStream(idleMs === undefined ? stream : boundSourceStall(stream, idleMs));
+}
+
+/** Default bound on a silent source transfer during --copy (no byte, end or error for this long). */
+export const SOURCE_IDLE_MS = 60_000;
+
+/**
+ * A source transfer that stops delivering — neither a byte, an end nor an error for `idleMs` — fails with
+ * STORAGE_UNAVAILABLE / SOURCE_STALLED instead of being awaited forever. The provider SDK resets every
+ * connection of its process-wide keep-alive pool whenever ONE of its downloads fails or is cancelled, and a
+ * download that was mid-body on such a connection then neither ends nor errors. Unbounded, one corrupted
+ * object stalled the concurrent copies: the run never reached its summary and the command exited 0 (the
+ * "complete" code) once its database connections had gone idle, leaving a temporary file behind. Bounded,
+ * the stalled row is reported as failed (its temporary file removed) and a later run copies it. The timer is
+ * deliberately ref'd — it keeps the process alive until the stall has been reported — and is re-armed by
+ * every chunk, so a slow but steady transfer is never cut off.
+ */
+function boundSourceStall(source: Readable, idleMs: number): Readable {
+  let timer: NodeJS.Timeout | null = null;
+  const watched = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      timer?.refresh();
+      cb(null, chunk);
+    },
+  });
+  const disarm = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
+  timer = setTimeout(() => {
+    timer = null;
+    watched.destroy(new StorageError("STORAGE_UNAVAILABLE", "source transfer stalled", undefined, "SOURCE_STALLED"));
+  }, idleMs);
+  watched.once("finish", disarm); // the source has delivered everything
+  watched.once("close", disarm);
+  // attached at once: the source's errors flow into `watched` (and from there to the consumer); a failure of
+  // `watched` (the stall, or the consumer giving up) tears the source down
+  streamPipeline(source, watched, () => undefined);
+  return watched;
 }
 
 async function pool<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -315,6 +355,7 @@ async function processRow(opts: MigrationOptions, row: StorageObjectRow): Promis
   const kind = row.kind as StorageKind;
   const limit = opts.limits[kind] ?? 100 * 1024 * 1024;
   const { mode, source, target, inventory } = opts;
+  const idleMs = opts.sourceIdleMs ?? SOURCE_IDLE_MS;
   const migrated = row.driver === target.kind;
 
   try {
@@ -353,7 +394,7 @@ async function processRow(opts: MigrationOptions, row: StorageObjectRow): Promis
     if (await target.exists(row.storageKey)) {
       // A previous run copied the bytes but could not update the inventory, or
       // something else wrote this key: adopt only an exact match.
-      const [t, s] = await Promise.all([readBack(target, row.storageKey, limit), readBack(source, row.legacyKey, limit)]);
+      const [t, s] = await Promise.all([readBack(target, row.storageKey, limit), readBack(source, row.legacyKey, limit, idleMs)]);
       if (t.sha256 === s.sha256 && t.sizeBytes === s.sizeBytes && (!row.sha256 || row.sha256 === t.sha256)) {
         await inventory.update(row.id, { driver: target.kind, sha256: t.sha256, sizeBytes: t.sizeBytes, contentType });
         return { ...base, status: "already" };
@@ -363,7 +404,7 @@ async function processRow(opts: MigrationOptions, row: StorageObjectRow): Promis
     }
 
     const { stream } = await source.getStream(row.legacyKey, { maxBytes: limit });
-    const put = await target.put(row.storageKey, stream, { contentType, maxBytes: limit });
+    const put = await target.put(row.storageKey, boundSourceStall(stream, idleMs), { contentType, maxBytes: limit });
     const back = await readBack(target, row.storageKey, limit);
     const sourceSizeKnown = head.sizeBytes != null;
     const mismatch =

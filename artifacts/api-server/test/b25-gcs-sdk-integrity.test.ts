@@ -128,4 +128,22 @@ describe(`GCS SDK download validation — real driver, real SDK, loopback stand-
     expect(r.out).toContain("ALIVE after cancel of a corrupted download");
     expectClean(r);
   }, 40_000);
+
+  it("PRE-EXISTING SDK behaviour (characterization): one failed download resets the SDK's process-wide connection pool and a concurrent download that is mid-body then neither ends nor errors — its consumer has to bound it", async () => {
+    const r = await child("collateral-stall");
+    expect(r.out).toContain("victim in flight: true");
+    expect(r.out).toContain("failing download: ERROR code=STORAGE_INTEGRITY reason=PROVIDER_CHECKSUM_MISMATCH");
+    expect(r.out).toContain("victim: STALL received_all=false after=3000ms");
+    expect(r.out).toContain("ALIVE after collateral stall");
+    expectClean(r);
+  }, 40_000);
+
+  it("migrate-storage --copy with two rows in flight: the corrupted object fails (STORAGE_INTEGRITY) and the healthy copy it stalled is bounded (STORAGE_UNAVAILABLE) — the run reaches its summary, publishes nothing and leaves no temporary file", async () => {
+    const r = await child("migrate-concurrent");
+    expect(r.out).toContain("SUMMARY complete=false processed=2 copied=0 failed=2 within_bound=true");
+    expect(r.out).toContain("ROW[large-slowbody-hashed] driver=gcs outcome=failed:STORAGE_UNAVAILABLE");
+    expect(r.out).toContain("ROW[late-small-sdkcorrupt] driver=gcs outcome=failed:STORAGE_INTEGRITY");
+    expect(r.out).toContain("FILES published=0 tmp=0");
+    expectClean(r);
+  }, 40_000);
 });
