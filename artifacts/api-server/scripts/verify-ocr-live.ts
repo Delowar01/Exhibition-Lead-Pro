@@ -167,8 +167,12 @@ async function main() {
   });
   if (cu.status !== 201) throw new Error(`user create failed: ${cu.status}`);
   const adminToken = await loginToken({ email: adminEmail, password: PW });
+  // The ai_invocations rows of this run are NOT deleted: the ledger is append-only, the
+  // calls were billed, and the platform's monthly spend per provider (spending limits,
+  // Settings → AI Providers, the comparison with the provider's console) is summed from
+  // it. Deleting the company below detaches them (company_id / user_id → NULL, the
+  // schema's ON DELETE SET NULL), exactly as for any deleted tenant.
   const cleanup = async () => {
-    await db.delete(aiInvocationsTable).where(eq(aiInvocationsTable.companyId, companyId));
     await db.delete(aiUsageReservationsTable).where(eq(aiUsageReservationsTable.companyId, companyId));
     await db.delete(aiSettingsTable).where(eq(aiSettingsTable.companyId, companyId));
     await db.delete(scansTable).where(eq(scansTable.companyId, companyId));
