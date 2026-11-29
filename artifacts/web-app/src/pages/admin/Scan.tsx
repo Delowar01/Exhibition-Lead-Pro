@@ -55,6 +55,7 @@ import {
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useLocation, Link } from "wouter";
+import { safeCardImageSrc } from "@/lib/card-image";
 
 interface ScannedFields {
   firstName: string;
@@ -468,7 +469,9 @@ export default function AdminScan() {
   ): ContactInput => {
     const payload: ContactInput = {
       ...scannedData,
-      cardImageUrl: cardImage,
+      // Only a form the API accepts (an inline png / jpeg / webp image); anything
+      // else is not stored on the contact — the scan keeps the image either way.
+      cardImageUrl: safeCardImageSrc(cardImage) ?? null,
       scanId: scanId ?? undefined,
     };
     if (resolution) payload.dedupeResolution = resolution;

@@ -57,4 +57,10 @@ describe("ContactCardImage — the portal renders only the tenant's scan image o
       expect(src, file).not.toMatch(/src=\{contact\.cardImageUrl\}/);
     }
   });
+
+  it("the Scan page stores only a form the API accepts (no 400 for an odd browser MIME type)", () => {
+    const scan = readFileSync(path.resolve(import.meta.dirname, "../../pages/admin/Scan.tsx"), "utf8");
+    expect(scan).toContain("cardImageUrl: safeCardImageSrc(cardImage) ?? null,");
+    expect(safeCardImageSrc("data:application/octet-stream;base64,QUJD")).toBeUndefined();
+  });
 });
