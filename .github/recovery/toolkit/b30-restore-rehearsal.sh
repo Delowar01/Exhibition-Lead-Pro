@@ -35,7 +35,7 @@
 # =============================================================================
 set -euo pipefail
 umask 077
-readonly B30_PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"
+readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"
 readonly B30_LOCK_NAME=".b25-stage2b-copy.lock"
 readonly B30_IMAGE_LABEL="b25.stage2b.commit"
 readonly B30_IMAGE="cardscanner/migrate:b25-stage2b-${B30_PRODUCT_SHA:0:12}"

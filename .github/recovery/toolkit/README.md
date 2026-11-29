@@ -1,4 +1,4 @@
-# Lead Capture Pro — Recovery Toolkit v1.2 (Batch 31 reviewed; Route B prechecks; standard-input and psql corrections)
+# Lead Capture Pro — Recovery Toolkit v1.3 (Batch 31 reviewed; Route B prechecks; standard-input and psql corrections; A3 restore correction; re-pinned to the deployed product cd08c733)
 
 **What this is.** Four operator artefacts for the owner-controlled recovery baseline that must exist
 before the Stage 2B production copy: a recovery backup set (database dump + encrypted object-volume
@@ -12,6 +12,19 @@ call was exercised through a recording stub, database facts and the product's ve
 canned, and the real read-back helper ran against a throwaway database. That is still the state of
 the restore rehearsal. Treat the first VPS run of each script as the first integration test and read
 its output in full.
+
+**v1.3 — re-pin to the deployed product.** The deployed product is `cd08c733ee0d1bd329eea59e96707fae42723b83`
+(release waves 1–3 after `6a8dad1`; schema fingerprint `fae275efc409c5020a792a7fb0d59689`, migration 0042 applied as the
+application role). v1.3 changes constants only: `B30_PRODUCT_SHA` in `b30-backup-set.sh` and `b30-restore-rehearsal.sh`
+(and with it the migrate image tag `cardscanner/migrate:b25-stage2b-cd08c733ee0d` and the label value it must carry) and
+`B30_SCHEMA_FINGERPRINT` in `b30-backup-set.sh`. `B30_OPS_SHA` (the manifest's `ops_commit`, a record of the Stage 2B
+tooling whose lock name, image repository and label this toolkit follows) is unchanged. The A3 restore correction below
+is included unchanged. Between `6a8dad1` and `cd08c733` the product changed no storage code (`src/storage/`,
+`src/lib/objectStorage.ts`), no `scripts/migrate-storage.ts`, no `docker/Dockerfile.api`, no `docker/scripts/` and no
+`compose.vps.yml`; `docker-compose.yml` gained one AI-provider variable, `config.ts` and `package.json` AI-provider
+settings and dependencies; the schema adds the tables of 0040 and 0042. A set made with v1.2 (product `6a8dad1`) is not
+a v1.3 set: restore it with the toolkit it was made with (the restore script does not compare the manifest's product
+commit; the operator kit binds A3 to the set it recorded).
 
 **A3 correction (after the restore run of 2026-11-27).** `b30-restore-rehearsal.sh` only; the set, the
 other scripts and the set format are unchanged. That run restored the database and the archive correctly and
@@ -47,8 +60,8 @@ the API and migrate images). On the VPS, steps 3–6 have still never run.
 
 | file | role | sha256 |
 |---|---|---|
-| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `bbb86d2c6a162f04f99dedee002f5ebde74583f721db93f30e31b022e2689cd1` |
-| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `d6cb9bf9a4f2febc6ca495984078773873a2d3f190d9cabcf64d61ba5d2680ad` |
+| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `21e6fb48b91b16d55b7b21e1b6ef326f170b8a0a177080c1ddc3d02cec1c7965` |
+| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `878fa5417f03c4e8bdaf2c0aa775686a1ce6574fc8b0c441d78dfb0c1302b41b` |
 | `b30-readback.ts` | read-only decrypt / read-back helper (runs inside the rehearsal) | `b50acc0695c0ef8811a4c3fea7a7ee7216fcd63705261f8d72357e40d074a27c` |
 | `b30-keyid-owner.sh` | A1 owner-side key-id check (owner's machine only) | `91e647ef84ca454dcd20e4d3939bb2bdf247601582002e1eff21e2f024d462d0` |
 
@@ -59,11 +72,12 @@ the API and migrate images). On the VPS, steps 3–6 have still never run.
 
 VPS side (deploy user, inside the product's docker compose project):
 
-- Product checkout = the locked product commit `6a8dad1fe161dc1b31041794e5e3532e9f13327c`, clean
+- Product checkout = the locked product commit `cd08c733ee0d1bd329eea59e96707fae42723b83`, clean
   (`git status --porcelain` empty); `current-deploy.sha` in the state directory = the same commit.
-- The Stage 2B migrate image `cardscanner/migrate:b25-stage2b-6a8dad1fe161` present and labelled
-  `b25.stage2b.commit=<product commit>` (built by an owner-authorized hosted dry-run; the scripts
-  never build it). The image's GNU tar is probed before use.
+- The migrate image `cardscanner/migrate:b25-stage2b-cd08c733ee0d` present and labelled
+  `b25.stage2b.commit=<product commit>` (built on the host by an owner-authorized procedure — the Stage 2B
+  tooling of record builds it for its own product pin only; the scripts never build it). The image's GNU tar
+  is probed before use.
 - `postgres` and `api` services running; the named object volume `card-scanner-pro_objectdata`
   present; at least 512 MiB free on the backup filesystem.
 - No Stage 2B copy lock (`.b25-stage2b-copy.lock` in the deploy user's HOME); no
@@ -149,9 +163,10 @@ environment values; they print counts, names, digests of files and the non-secre
 | restore, refused input | `ERROR: …` before any container is created | 1 |
 | key-id (owner) | exactly 16 hex characters | 0 |
 
-Today's expected values: `volume_tenant_files=2`, `inventory_active_fs=2`, `inventory_active_fs_migrated=0`,
-`expected_unregistered_before_copy=4` (pre-copy). After the approved copy: `inventory_active_fs=6`,
-`inventory_active_fs_migrated=4`, expected unregistered 0.
+Values of the A2 set of 2026-11-27 (product `6a8dad1`): `volume_tenant_files=2`, `inventory_active_fs=2`,
+`inventory_active_fs_migrated=0`, `expected_unregistered_before_copy=4` (pre-copy). After the approved copy of those
+four references: four more active fs rows, each with a legacy key (`inventory_active_fs_migrated` four higher), expected
+unregistered 0. Uploads since then change `inventory_active_fs`; the counts of a later set are its own.
 
 ## 7. Retention behaviour (verified by review and by test)
 

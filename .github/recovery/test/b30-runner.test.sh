@@ -13,7 +13,11 @@
 # =============================================================================
 set -uo pipefail
 ROOT="$(git rev-parse --show-toplevel)"; REC="$ROOT/.github/recovery"; KIT="$REC/toolkit"; STUB="$REC/test/stub"
-PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"
+PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"          # v1.3: the deployed product (re-pin from 6a8dad1)
+FP_PIN="fae275efc409c5020a792a7fb0d59689"                          # its schema fingerprint (0042 applied as the application role)
+RUNNER_REF="refs/heads/ops/b30-recovery-runner-cd08c733"           # the branch this runner is served from
+OLD_RUNNER_REF="refs/heads/ops/b30-recovery-runner"                # the 6a8dad1 runner (2b316ee) — never accepted here
+A3FIX="3225ce217ca3d2871b24e900138a2db86fee3ee2"                   # the A3 restore correction this line is based on
 T="$(mktemp -d)" && [ -n "$T" ] && [ -d "$T" ] || { echo "REFUSED - no temporary directory (is TMPDIR usable?); nothing was done"; exit 3; }   # every path below derives from T
 chmod 700 "$T"
 pass=0; fail=0
@@ -31,13 +35,16 @@ WOLD="$ROOT/.github/workflows/b30-recovery-runner.yml"   # the first, unregister
 REGP=".github/workflows/b25-stage1-inspection.yml"; OLDP=".github/workflows/b30-recovery-runner.yml"
 t "workflow file present" test -f "$W"
 if python3 -c 'import yaml' 2>/dev/null; then
-  t "workflow YAML parses with 8 steps" python3 -c "import yaml,sys; d=yaml.safe_load(open('$W')); j=d['jobs']['recovery']; assert len(j['steps'])==8; assert j['if']==\"github.ref == 'refs/heads/ops/b30-recovery-runner' && github.event_name == 'workflow_dispatch'\"; on=d.get('on', d.get(True)); assert list(on['workflow_dispatch']['inputs'])==['mode','confirm_product_sha','confirm_recovery','confirm_quiet_period','confirm_paused','quiet_start','quiet_end']; assert d['concurrency']=={'group':'deploy-dev-vps','cancel-in-progress':False}; assert d['permissions']=={'contents':'read','actions':'read'}; assert on['workflow_dispatch']['inputs']['mode']['options']==['b30_recovery_check','b30_recovery_set']; n=[x.get('name','') for x in j['steps']]; assert n[1].startswith('Guard') and n[2].startswith('Validate inputs') and n[3].startswith('Validate secrets') and n[4].startswith('No other coordination run') and n[5].startswith('Install SSH key') and n[6].startswith('Recovery runner') and n[7].startswith('Remove runner-side files'), n"
+  t "workflow YAML parses with 8 steps" python3 -c "import yaml,sys; d=yaml.safe_load(open('$W')); j=d['jobs']['recovery']; assert len(j['steps'])==8; assert j['if']==\"github.ref == 'refs/heads/ops/b30-recovery-runner-cd08c733' && github.event_name == 'workflow_dispatch'\"; on=d.get('on', d.get(True)); assert list(on['workflow_dispatch']['inputs'])==['mode','confirm_product_sha','confirm_recovery','confirm_quiet_period','confirm_paused','quiet_start','quiet_end']; assert d['concurrency']=={'group':'deploy-dev-vps','cancel-in-progress':False}; assert d['permissions']=={'contents':'read','actions':'read'}; assert on['workflow_dispatch']['inputs']['mode']['options']==['b30_recovery_check','b30_recovery_set']; n=[x.get('name','') for x in j['steps']]; assert n[1].startswith('Guard') and n[2].startswith('Validate inputs') and n[3].startswith('Validate secrets') and n[4].startswith('No other coordination run') and n[5].startswith('Install SSH key') and n[6].startswith('Recovery runner') and n[7].startswith('Remove runner-side files'), n"
 else echo "note - PyYAML unavailable: YAML structure check skipped"; fi
 pin() { grep -E "^  $1: " "$W" | awk '{print $2}'; }
 tv "workflow pin = lib sha256" "$(sha256sum "$REC/b30-runner-lib.sh" | cut -c1-64)" "$(pin B30_LIB_SHA256)"
 tv "workflow pin = bootstrap sha256" "$(sha256sum "$REC/b30-host-bootstrap.sh" | cut -c1-64)" "$(pin B30_BOOTSTRAP_SHA256)"
 tv "workflow pin = toolkit SHA256SUMS sha256" "$(sha256sum "$KIT/SHA256SUMS" | cut -c1-64)" "$(pin B30_SUMS_SHA256)"
 tv "workflow product pin" "$PRODUCT_SHA" "$(pin B30_PRODUCT_SHA)"
+tv "workflow expected ref = this runner's own branch" "$RUNNER_REF" "$(pin B30_EXPECTED_REF)"
+t "the old runner ref is accepted nowhere in the workflow (only named in the comment that says so)" bash -c "! grep -vE '^\s*#' '$W' | grep -qE 'refs/heads/ops/b30-recovery-runner([^-]|\$)'"
+t "the confirm_product_sha description names the product pin" bash -c "grep -q 'type the locked product commit ($PRODUCT_SHA)' '$W'"
 tv "registered workflow id constant" "376505024" "$(pin B30_REGISTERED_WORKFLOW_ID | tr -d '"')"
 tv "workflow path constant = the registered path" "$REGP" "$(pin B30_WORKFLOW_PATH)"
 t "old (unregistered) workflow path absent from the tree and the index" bash -c "! test -e '$WOLD' && cd '$ROOT' && [ -z \"\$(git ls-files '$OLDP')\" ]"
@@ -57,7 +64,8 @@ t "strict host key checking, no ssh-keyscan command" bash -c "grep -q 'StrictHos
 t "ssh command is a constant (bash -s), stream built from %q assignments" bash -c "grep -q \"ssh vps 'bash -s' <\" '$W' && grep -q \"printf 'MODE=%q\" '$W' && grep -q \"printf 'B30_PAYLOAD_B64=%q\" '$W'"
 t "host stdout captured to a file and filtered; stderr discarded" bash -c "grep -q 'b30-summary.raw\" 2>/dev/null' '$W' && grep -q 'b30_filter_summary <' '$W'"
 t "runner removes its files always" bash -c "grep -q 'if: always()' '$W' && grep -q 'b30-stream.sh' '$W'"
-tv "bootstrap invokes the set run exactly once (no loop, no retry)" "1" "$(grep -cE '&& B30_SCRIPT_DIR="\$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED=4 bash \./b30-backup-set\.sh \)' "$REC/b30-host-bootstrap.sh")"
+tv "bootstrap invokes the set run exactly once (no loop, no retry)" "1" "$(grep -cE '&& B30_SCRIPT_DIR="\$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="\$EXP_UNREG" bash \./b30-backup-set\.sh \)' "$REC/b30-host-bootstrap.sh")"
+tv "bootstrap: the expected-unregistered value is set in exactly two places, to 4 / 0 by the phase (set mode) and to 4 (check mode)" "1 1 2" "$(grep -cxF '  case "${B30_SET_PHASE:-}" in pre-copy) EXP_UNREG=4;; post-copy) EXP_UNREG=0;; *) finish REFUSED_bad_set_phase;; esac' "$REC/b30-host-bootstrap.sh") $(grep -cxF '  B30_SET_PHASE=pre-copy; EXP_UNREG=4' "$REC/b30-host-bootstrap.sh") $(grep -cE 'EXP_UNREG=[0-9]' "$REC/b30-host-bootstrap.sh")"
 tv "bootstrap invokes CHECK_ONLY exactly once" "1" "$(grep -c 'B30_CHECK_ONLY=1 B30_SCRIPT_DIR' "$REC/b30-host-bootstrap.sh")"
 t "bootstrap never prints raw log lines (only out of fixed tokens)" bash -c "! grep -qE 'cat \"\\\$RAW\"|tail .*\"\\\$RAW\"' '$REC/b30-host-bootstrap.sh'"
 t "toolkit files + lib + bootstrap are 0644 in git terms (no executable bit required; invoked with bash)" bash -c "cd '$ROOT' && [ -z \"\$(find .github/recovery -type f -name '*.sh' -perm /111 ! -path '*/test/stub/*')\" ]"
@@ -81,12 +89,25 @@ tv "check mode refuses a confirmation" must_be_empty_in_check_mode "$(vi b30_rec
 tv "check mode refuses a window" must_be_empty_in_check_mode "$(vi b30_recovery_check '' '' '' '' "$OK_S" "$OK_E")"
 tv "set mode positive" ok "$(vi b30_recovery_set "$PRODUCT_SHA" "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
 tv "set mode missing product sha" confirmation_mismatch_product_sha "$(vi b30_recovery_set '' "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
-tv "set mode wrong product sha" confirmation_mismatch_product_sha "$(vi b30_recovery_set "${PRODUCT_SHA/6a8/7a8}" "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+tv "set mode wrong product sha" confirmation_mismatch_product_sha "$(vi b30_recovery_set "${PRODUCT_SHA/cd0/cd1}" "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+tv "set mode refuses the old product pin 6a8dad1" confirmation_mismatch_product_sha "$(vi b30_recovery_set 6a8dad1fe161dc1b31041794e5e3532e9f13327c "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
 tv "set mode wrong recovery string" confirmation_mismatch_recovery "$(vi b30_recovery_set "$PRODUCT_SHA" "CREATE_B30_RECOVERY_SET" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
 tv "set mode missing quiet-period confirmation" confirmation_mismatch_quiet_period "$(vi b30_recovery_set "$PRODUCT_SHA" "$B30_REQ_RECOVERY" "" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
 tv "set mode missing paused assertion" confirmation_mismatch_paused "$(vi b30_recovery_set "$PRODUCT_SHA" "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "paused" "$OK_S" "$OK_E")"
 tv "set mode extra text in a confirmation" confirmation_mismatch_recovery "$(vi b30_recovery_set "$PRODUCT_SHA" "$B30_REQ_RECOVERY " "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
 tv "unknown mode" unknown_mode "$(vi b30_recovery_copy "$PRODUCT_SHA" "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+# v1.3: the recovery confirmation selects the phase — two exact strings, nothing else
+vp() { MODE="$1" IN_PRODUCT_SHA="$2" IN_RECOVERY="$3" IN_QUIET="$4" IN_PAUSED="$5" IN_START="$6" IN_END="$7" B30_PRODUCT_SHA="$PRODUCT_SHA" NOW_EPOCH="$NOW" b30_validate_inputs 2>&1 | grep -oE 'b30_set_phase=[a-z-]+|b30_input_error=[a-z_]+' | head -1; }
+tv "the post-copy confirmation string is the fixed constant" "CREATE_B30_POST_COPY_RECOVERY_SET" "$B30_REQ_RECOVERY_POST"
+tv "set mode, pre-copy confirmation → phase pre-copy" "b30_set_phase=pre-copy" "$(vp b30_recovery_set "$PRODUCT_SHA" "$B30_REQ_RECOVERY" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+tv "set mode, post-copy confirmation → phase post-copy" "b30_set_phase=post-copy" "$(vp b30_recovery_set "$PRODUCT_SHA" "$B30_REQ_RECOVERY_POST" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+tv "set mode, post-copy confirmation with a trailing space refused" confirmation_mismatch_recovery "$(vi b30_recovery_set "$PRODUCT_SHA" "$B30_REQ_RECOVERY_POST " "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+tv "set mode, lower-case post-copy confirmation refused" confirmation_mismatch_recovery "$(vi b30_recovery_set "$PRODUCT_SHA" "create_b30_post_copy_recovery_set" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+tv "set mode, a phase word instead of the confirmation refused" confirmation_mismatch_recovery "$(vi b30_recovery_set "$PRODUCT_SHA" "post-copy" "$B30_REQ_QUIET" "$B30_REQ_PAUSED" "$OK_S" "$OK_E")"
+tv "set mode, post-copy still needs the window rules" window_overlaps_exclusion "$(MODE=b30_recovery_set IN_PRODUCT_SHA="$PRODUCT_SHA" IN_RECOVERY="$B30_REQ_RECOVERY_POST" IN_QUIET="$B30_REQ_QUIET" IN_PAUSED="$B30_REQ_PAUSED" IN_START=2026-11-02T10:30Z IN_END=2026-11-02T11:30Z B30_PRODUCT_SHA="$PRODUCT_SHA" NOW_EPOCH="$(date -u -d '2026-11-02 10:40:00 UTC' +%s)" b30_validate_inputs 2>&1 | grep -oE 'b30_input_error=[a-z_]+' | cut -d= -f2)"
+tv "check mode refuses the post-copy confirmation" must_be_empty_in_check_mode "$(vi b30_recovery_check '' "$B30_REQ_RECOVERY_POST" '' '' '' '')"
+tv "check mode output unchanged (no phase field)" "b30_inputs=ok b30_mode=b30_recovery_check" "$(MODE=b30_recovery_check IN_PRODUCT_SHA='' IN_RECOVERY='' IN_QUIET='' IN_PAUSED='' IN_START='' IN_END='' B30_PRODUCT_SHA="$PRODUCT_SHA" b30_validate_inputs 2>&1)"
+tv "b30_set_phase_of: pre / post / empty / other" "pre-copy post-copy 1 1" "$(b30_set_phase_of "$B30_REQ_RECOVERY") $(b30_set_phase_of "$B30_REQ_RECOVERY_POST") $(b30_set_phase_of '' >/dev/null; echo $?) $(b30_set_phase_of 'CREATE_B30_RECOVERY_SET' >/dev/null; echo $?)"
 wc_() { local o; o="$(b30_window_check "$1" "$2" "$3" 2>&1)"; local rc=$?; if [ "$rc" = 0 ]; then echo ok; else printf '%s' "$o" | grep -oE 'b30_input_error=[a-z_]+' | cut -d= -f2; fi; }
 tv "window malformed (no Z)" timestamp_malformed "$(wc_ 2026-11-02T12:00 "$OK_E" "$NOW")"
 tv "window malformed (seconds)" timestamp_malformed "$(wc_ 2026-11-02T12:00:00Z "$OK_E" "$NOW")"
@@ -104,15 +125,17 @@ tv "window written as ending at 00:00Z of the same day is refused (same-day rule
 
 echo "== C. runner library — identity, scope, pins, filter"
 export GH_REPOSITORY="owner/repo"
-gi() { GH_REF="$1" GH_SHA="$2" GH_WORKFLOW_REF="$3" EXPECTED_REF="refs/heads/ops/b30-recovery-runner" EXPECTED_WORKFLOW_PATH="$REGP" b30_guard_identity 2>&1 | grep -oE '(b30_identity=ok|b30_input_error=[a-z_]+)' | head -1; }
+gi() { GH_REF="$1" GH_SHA="$2" GH_WORKFLOW_REF="$3" EXPECTED_REF="$RUNNER_REF" EXPECTED_WORKFLOW_PATH="$REGP" b30_guard_identity 2>&1 | grep -oE '(b30_identity=ok|b30_input_error=[a-z_]+)' | head -1; }
 HEADSHA="$(git -C "$ROOT" rev-parse HEAD)"
-tv "identity ok (registered path on this branch at HEAD)" "b30_identity=ok" "$(cd "$ROOT" && gi refs/heads/ops/b30-recovery-runner "$HEADSHA" "owner/repo/$REGP@refs/heads/ops/b30-recovery-runner")"
-tv "identity refuses the OLD unregistered path" "b30_input_error=workflow_ref_mismatch" "$(cd "$ROOT" && gi refs/heads/ops/b30-recovery-runner "$HEADSHA" "owner/repo/$OLDP@refs/heads/ops/b30-recovery-runner")"
+tv "identity ok (registered path on this branch at HEAD)" "b30_identity=ok" "$(cd "$ROOT" && gi "$RUNNER_REF" "$HEADSHA" "owner/repo/$REGP@$RUNNER_REF")"
+tv "identity refuses the OLD unregistered path" "b30_input_error=workflow_ref_mismatch" "$(cd "$ROOT" && gi "$RUNNER_REF" "$HEADSHA" "owner/repo/$OLDP@$RUNNER_REF")"
+tv "identity refuses the 6a8dad1 runner's branch (ops/b30-recovery-runner)" "b30_input_error=wrong_branch" "$(cd "$ROOT" && gi "$OLD_RUNNER_REF" "$HEADSHA" "owner/repo/$REGP@$OLD_RUNNER_REF")"
+tv "identity refuses a workflow_ref at the 6a8dad1 runner's branch" "b30_input_error=workflow_ref_mismatch" "$(cd "$ROOT" && gi "$RUNNER_REF" "$HEADSHA" "owner/repo/$REGP@$OLD_RUNNER_REF")"
 tv "identity refuses the registered path on the Stage 2B branch ref" "b30_input_error=wrong_branch" "$(cd "$ROOT" && gi refs/heads/ops/b25-stage2b-migration-tooling "$HEADSHA" "owner/repo/$REGP@refs/heads/ops/b25-stage2b-migration-tooling")"
-tv "identity refuses a workflow_ref that names the registered path at another ref" "b30_input_error=workflow_ref_mismatch" "$(cd "$ROOT" && gi refs/heads/ops/b30-recovery-runner "$HEADSHA" "owner/repo/$REGP@refs/heads/ops/b25-stage2b-migration-tooling")"
-tv "identity wrong branch" "b30_input_error=wrong_branch" "$(cd "$ROOT" && gi refs/heads/develop "$HEADSHA" "owner/repo/$REGP@refs/heads/ops/b30-recovery-runner")"
-tv "identity head mismatch" "b30_input_error=head_mismatch" "$(cd "$ROOT" && gi refs/heads/ops/b30-recovery-runner 1111111111111111111111111111111111111111 "owner/repo/$REGP@refs/heads/ops/b30-recovery-runner")"
-tv "identity workflow ref mismatch" "b30_input_error=workflow_ref_mismatch" "$(cd "$ROOT" && gi refs/heads/ops/b30-recovery-runner "$HEADSHA" "owner/repo/.github/workflows/other.yml@refs/heads/ops/b30-recovery-runner")"
+tv "identity refuses a workflow_ref that names the registered path at another ref" "b30_input_error=workflow_ref_mismatch" "$(cd "$ROOT" && gi "$RUNNER_REF" "$HEADSHA" "owner/repo/$REGP@refs/heads/ops/b25-stage2b-migration-tooling")"
+tv "identity wrong branch" "b30_input_error=wrong_branch" "$(cd "$ROOT" && gi refs/heads/develop "$HEADSHA" "owner/repo/$REGP@$RUNNER_REF")"
+tv "identity head mismatch" "b30_input_error=head_mismatch" "$(cd "$ROOT" && gi "$RUNNER_REF" 1111111111111111111111111111111111111111 "owner/repo/$REGP@$RUNNER_REF")"
+tv "identity workflow ref mismatch" "b30_input_error=workflow_ref_mismatch" "$(cd "$ROOT" && gi "$RUNNER_REF" "$HEADSHA" "owner/repo/.github/workflows/other.yml@$RUNNER_REF")"
 # scope: throwaway repository with a base commit and recovery files
 G="$T/g"; mkdir -p "$G"; ( cd "$G" && git init -q && git config user.email t@example.invalid && git config user.name t && mkdir -p src .github/recovery/toolkit .github/workflows && echo p > src/product.ts && git add -A && git commit -qm base )
 BASE="$(git -C "$G" rev-parse HEAD)"
@@ -168,10 +191,12 @@ PAYLOAD="$(mkpayload)"
 # gives the remote shell. BOOT_OVERRIDE: another bootstrap file (negative control with the runner of 2026-11-22).
 run_host() {
   local mode="$1" qs="$2" qe="$3"; shift 3
-  local pins="${PIN_OVERRIDE:-$SUMS_SHA}" payload="${PAYLOAD_OVERRIDE:-$PAYLOAD}"
-  { printf 'MODE=%q\n' "$mode"; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$pins"; printf 'QUIET_START=%q\n' "$qs"; printf 'QUIET_END=%q\n' "$qe"; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$payload"; cat "${BOOT_OVERRIDE:-$REC/b30-host-bootstrap.sh}"; } > "$T/stream.sh"
+  local pins="${PIN_OVERRIDE:-$SUMS_SHA}" payload="${PAYLOAD_OVERRIDE:-$PAYLOAD}" phase
+  # v1.3: the phase the workflow streams — empty in check mode, pre-copy by default in set mode; PHASE_SET overrides
+  if [ "${PHASE_SET+x}" = x ]; then phase="$PHASE_SET"; elif [ "$mode" = b30_recovery_set ]; then phase=pre-copy; else phase=""; fi
+  { printf 'MODE=%q\n' "$mode"; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$pins"; printf 'QUIET_START=%q\n' "$qs"; printf 'QUIET_END=%q\n' "$qe"; printf 'B30_SET_PHASE=%q\n' "$phase"; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$payload"; cat "${BOOT_OVERRIDE:-$REC/b30-host-bootstrap.sh}"; } > "$T/stream.sh"
   : > "$T/stub.log"
-  local -a hostenv=(env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="30c4ecbd867cd2cd59abcb58581ecb04" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" "$@")
+  local -a hostenv=(env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" "$@")
   if [ "${TRANSPORT:-file}" = pipe ]; then cat "$T/stream.sh" | "${hostenv[@]}" bash -s > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"
   else "${hostenv[@]}" bash -s < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
   RAWOUT="$(cat "$T/host.out")"
@@ -256,7 +281,7 @@ tv "D10 class" incomplete_set "$(val B30_FAILURE_CLASS)"; t "D10 incomplete set 
 echo "-- D11 Stage 2B copy lock present"
 : > "$HM/.b25-stage2b-copy.lock"; run_host b30_recovery_check "" ""; tv "D11 class" lock "$(val B30_FAILURE_CLASS)"; rm -f "$HM/.b25-stage2b-copy.lock"
 echo "-- D12 migrate container running"
-run_host b30_recovery_check "" "" B31_PS_IMAGES="cardscanner/migrate:b25-stage2b-6a8dad1fe161"; tv "D12 class" migrate_container "$(val B30_FAILURE_CLASS)"
+run_host b30_recovery_check "" "" B31_PS_IMAGES="cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12}"; tv "D12 class" migrate_container "$(val B30_FAILURE_CLASS)"
 echo "-- D13 docker missing on the host"
 mkdir -p "$T/nodocker"; for b in bash sh git tar gzip gunzip zcat sha256sum find ls cat grep awk sed cut tr head tail wc stat date mktemp chmod mkdir rm cp ln df basename dirname od id base64 sort env printf true false flock touch seq; do p=""; for d in /usr/bin /bin /usr/local/bin; do [ -x "$d/$b" ] && { p="$d/$b"; break; }; done; [ -n "$p" ] || p="$(type -P $b 2>/dev/null || true)"; [ -n "$p" ] && ln -s "$p" "$T/nodocker/$b" 2>/dev/null; done   # the system binary itself, never a wrapper earlier in PATH
 run_host b30_recovery_check "" "" PATH="$T/nodocker"
@@ -305,8 +330,9 @@ t "D19 the shape checks that refused the contaminated answers are unchanged" d19
 code() { grep -v '^[[:space:]]*#' "$1"; }
 tv "D19 attached client calls in the runner's own files: bootstrap 0; set script 1, and that one is pgq's compose exec -T" "0 1 1" "$(code "$BOOT" | grep -cE '(compose|docker)[^|]* exec( |$)') $(code "$SETSH" | grep -cE '(compose|docker)[^|]* exec( |$)') $(code "$SETSH" | grep -cE '^pgq\(\) \{ compose exec -T postgres ')"
 tv "D19 no -i / --interactive / --attach on any client call in the bootstrap or the set script" 0 "$(cat <(code "$BOOT") <(code "$SETSH") | grep -cE '(docker|compose)[^|]* (run|exec)[^|]* (-i|-it|-ti|--interactive|--attach)( |$)')"
-tv "D19 restore rehearsal, read-back helper and key-id script byte-identical to the toolkit of the pinned runner" "f9aad8d3efee23eefdbaa6f5bdaabced786182abd732329e0d2f7899068f9efc b50acc0695c0ef8811a4c3fea7a7ee7216fcd63705261f8d72357e40d074a27c 91e647ef84ca454dcd20e4d3939bb2bdf247601582002e1eff21e2f024d462d0" "$(sha256sum "$KIT/b30-restore-rehearsal.sh" "$KIT/b30-readback.ts" "$KIT/b30-keyid-owner.sh" | cut -c1-64 | tr '\n' ' ' | sed 's/ $//')"
-tv "D19 runner library byte-identical to the pinned runner's" "d8a2cfeb4c78bec09266ae1005f5813b4446fefb013d35f925de8d1ad4a00127" "$(sha256sum "$REC/b30-runner-lib.sh" | cut -c1-64)"
+tv "D19 read-back helper and key-id script byte-identical to those of 2b316ee and 3225ce2" "b50acc0695c0ef8811a4c3fea7a7ee7216fcd63705261f8d72357e40d074a27c 91e647ef84ca454dcd20e4d3939bb2bdf247601582002e1eff21e2f024d462d0" "$(sha256sum "$KIT/b30-readback.ts" "$KIT/b30-keyid-owner.sh" | cut -c1-64 | tr '\n' ' ' | sed 's/ $//')"
+# (the restore rehearsal = the A3 correction with the product pin changed, and the library = 2b316ee's plus the phase
+#  selection: proven line by line in section R)
 
 echo "-- D20 stream through a pipe (what sshd gives the remote shell): check and set reach their result logic"
 TRANSPORT=pipe; run_host b30_recovery_check "" ""
@@ -344,6 +370,10 @@ if git -C "$ROOT" cat-file -e "$OLD:.github/recovery/b30-host-bootstrap.sh" 2>/d
   mkdir -p "$T/old/kit"; git -C "$ROOT" show "$OLD:.github/recovery/b30-host-bootstrap.sh" > "$T/old/bootstrap.sh"
   for f in $(git -C "$ROOT" ls-tree --name-only "$OLD" .github/recovery/toolkit/); do git -C "$ROOT" show "$OLD:$f" > "$T/old/kit/$(basename "$f")"; done
   BOOT_OVERRIDE="$T/old/bootstrap.sh"; PAYLOAD_OVERRIDE="$(mkpayload "$T/old/kit")"; PIN_OVERRIDE="$(sha256sum "$T/old/kit/SHA256SUMS" | cut -c1-64)"
+  # v1.3: that runner is pinned to product 6a8dad1 — it runs against a 6a8dad1 app worktree, state and fingerprint
+  SAVE_PRODUCT="$PRODUCT_SHA"; SAVE_FP="$FP_PIN"; SAVE_APP="$APP"; SAVE_ST="$ST"
+  PRODUCT_SHA=6a8dad1fe161dc1b31041794e5e3532e9f13327c; FP_PIN=30c4ecbd867cd2cd59abcb58581ecb04; APP="$T/app-6a8dad1"; ST="$T/state-6a8dad1"
+  ( cd "$ROOT" && git worktree add -q --detach "$APP" "$PRODUCT_SHA" ); mkdir -p "$ST"; chmod 700 "$ST"; echo "$PRODUCT_SHA" > "$ST/current-deploy.sha"
   run_host b30_recovery_check "" ""; tv "D23 old runner, check mode: unaffected (no client call of check mode reads standard input)" "CHECK_OK 0" "$(val B30_RUNNER_RESULT) $RC"
   for tr in file pipe; do TRANSPORT="$tr"; nextsec; run_host b30_recovery_set "2026-11-1$([ "$tr" = file ] && echo 3 || echo 4)T12:00Z" "2026-11-1$([ "$tr" = file ] && echo 3 || echo 4)T13:00Z"
     tv "D23 old runner, set mode ($tr): no result line, last line B30_SET_PHASE=pre-copy, exit 0 — the run of 2026-11-22" "0 B30_SET_PHASE=pre-copy 0" "$(nresult) $(tail -1 "$T/host.out") $RC"
@@ -352,15 +382,18 @@ if git -C "$ROOT" cat-file -e "$OLD:.github/recovery/b30-host-bootstrap.sh" 2>/d
     dropinc; find "$HT" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
   done
   unset BOOT_OVERRIDE PAYLOAD_OVERRIDE PIN_OVERRIDE TRANSPORT
+  git -C "$ROOT" worktree remove --force "$APP" >/dev/null 2>&1; rm -rf "$ST"
+  PRODUCT_SHA="$SAVE_PRODUCT"; FP_PIN="$SAVE_FP"; APP="$SAVE_APP"; ST="$SAVE_ST"
+  tv "D23 the v1.3 pins are back in force after the negative control" "$PRODUCT_SHA $FP_PIN" "$(pin B30_PRODUCT_SHA) fae275efc409c5020a792a7fb0d59689"
 else echo "note - commit $OLD not available in this checkout: negative control skipped"; fi
 
 echo "-- D24 a stream that arrives incomplete runs nothing (no partial session)"
 ns0="$(ls -d "$BK"/recovery-sets/b30-2* | wc -l | tr -d ' ')"; nd0="$(ls "$BK"/leadcapture-*.sql.gz | wc -l | tr -d ' ')"; nl0="$(ls "$LOGS" | wc -l | tr -d ' ')"
 run_cut() { # <bytes kept after the start of the bootstrap text> <transport> → RC, host.out; the stream of a set-mode session, cut short
   local keep="$1" tr="$2" pre
-  { printf 'MODE=%q\n' b30_recovery_set; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$SUMS_SHA"; printf 'QUIET_START=%q\n' 2026-11-19T12:00Z; printf 'QUIET_END=%q\n' 2026-11-19T13:00Z; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$PAYLOAD"; } > "$T/pre.sh"
+  { printf 'MODE=%q\n' b30_recovery_set; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$SUMS_SHA"; printf 'QUIET_START=%q\n' 2026-11-19T12:00Z; printf 'QUIET_END=%q\n' 2026-11-19T13:00Z; printf 'B30_SET_PHASE=%q\n' pre-copy; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$PAYLOAD"; } > "$T/pre.sh"
   pre="$(wc -c < "$T/pre.sh" | tr -d ' ')"; cat "$T/pre.sh" "$REC/b30-host-bootstrap.sh" | head -c "$((pre + keep))" > "$T/stream.sh"; : > "$T/stub.log"
-  local -a hostenv=(env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="30c4ecbd867cd2cd59abcb58581ecb04" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA")
+  local -a hostenv=(env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA")
   if [ "$tr" = pipe ]; then cat "$T/stream.sh" | "${hostenv[@]}" bash -s > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"; else "${hostenv[@]}" bash -s < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
 }
 BSZ="$(wc -c < "$REC/b30-host-bootstrap.sh" | tr -d ' ')"
@@ -376,6 +409,24 @@ nextsec; run_cut "$BSZ" pipe; tv "D24 control: the same stream complete runs a n
 
 echo "-- D25 no mutation of the fixture volume by D19–D24"
 tv "D25 volume digest unchanged" "$VOL0" "$(voldigest)"
+
+echo "-- D26 v1.3: a POST-COPY set (the phase streamed by the runner selects expected unregistered 0)"
+nextsec; ns0="$(ls -d "$BK"/recovery-sets/b30-2* | wc -l | tr -d ' ')"
+TRANSPORT=pipe; PHASE_SET=post-copy; run_host b30_recovery_set 2026-11-21T12:00Z 2026-11-21T13:00Z; unset PHASE_SET TRANSPORT
+tv "D26 result / marker / set exit / exit / result lines / host temp dir" "SET_VERIFIED VERIFIED 0 0 1 0" "$(val B30_RUNNER_RESULT) $(val B30_SET_MARKER) $(val B30_SET_EXIT) $RC $(nresult) $(hosttmp)"
+tv "D26 summary: keep / expected unregistered / phase" "1000 0 post-copy" "$(val B30_KEEP) $(val B30_EXPECTED_UNREGISTERED) $(val B30_SET_PHASE)"
+D26SET="$(ls -dt "$BK"/recovery-sets/b30-2* | head -1)"; D26MAN="$(ls "$D26SET"/recovery-*.txt | head -1)"
+tv "D26 one more set; its manifest records post-copy, expected 0" "$((ns0 + 1)) post-copy 0" "$(ls -d "$BK"/recovery-sets/b30-2* | wc -l | tr -d ' ') $(grep -E '^set_phase=' "$D26MAN" | cut -d= -f2) $(grep -E '^expected_unregistered_before_copy=' "$D26MAN" | cut -d= -f2)"
+t "D26 the host log records the phase and both toolkit runs ran with expected_unregistered=0" bash -c "f=\$(ls -t '$LOGS'/b30-b30_recovery_set-*.log | head -1); grep -q 'set_phase=post-copy\$' \"\$f\" && [ \"\$(grep -c 'preconditions OK (.* set_phase=post-copy expected_unregistered=0 ' \"\$f\")\" = 2 ]"
+t "D26 every summary line allow-listed" test "$FRC" = 0
+echo "-- D27 v1.3: phase refusals (before anything reaches docker)"
+for c in "b30_recovery_set|post|REFUSED_bad_set_phase" "b30_recovery_set|PRE-COPY|REFUSED_bad_set_phase" "b30_recovery_set||REFUSED_bad_set_phase" "b30_recovery_set|post-copy x|REFUSED_bad_set_phase" "b30_recovery_check|pre-copy|REFUSED_set_phase_in_check_mode" "b30_recovery_check|post-copy|REFUSED_set_phase_in_check_mode"; do
+  IFS='|' read -r m ph want <<<"$c"; ws=""; we=""; [ "$m" = b30_recovery_set ] && { ws=2026-11-22T12:00Z; we=2026-11-22T13:00Z; }
+  ns0="$(ls -d "$BK"/recovery-sets/b30-2* | wc -l | tr -d ' ')"; PHASE_SET="$ph"; run_host "$m" "$ws" "$we"; unset PHASE_SET
+  tv "D27 $m with phase '$ph': result / exit / client calls / new sets / host temp dir" "$want 1 0 0 0" "$(val B30_RUNNER_RESULT) $RC $(wc -l < "$T/stub.log" | tr -d ' ') $(( $(ls -d "$BK"/recovery-sets/b30-2* | wc -l | tr -d ' ') - ns0 )) $(hosttmp)"
+done
+echo "-- D28 no mutation of the fixture volume by D26–D27"
+tv "D28 volume digest unchanged" "$VOL0" "$(voldigest)"
 
 echo "== E. registry / shared-id guard — the REAL workflow step under a recording gh stub (GET only; no network)"
 RS="$T/registry.sh"
@@ -486,12 +537,14 @@ case "\$(cat "$T/ssh.mode")" in
   no_host)   cat >/dev/null; exit 255 ;;
 esac
 : > "$T/stub.log"
-cat | env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="30c4ecbd867cd2cd59abcb58581ecb04" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" "\${extra[@]}" bash -s
+cat | env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" "\${extra[@]}" bash -s
 EOS
 chmod 755 "$SSHS/ssh"
-# run_step <mode> <start> <end> → SOUT (everything the step prints, i.e. what the GitHub log would hold), SRC
-run_step() { rm -rf "$T/rt"; mkdir -p "$T/rt"
-  SOUT="$(cd "$ROOT" && env -i PATH="$SSHS:$PATH" HOME="$T" RUNNER_TEMP="$T/rt" MODE="$1" IN_START="$2" IN_END="$3" VPS_DEPLOY_PATH="$APP" B30_PRODUCT_SHA="$PRODUCT_SHA" B30_SUMS_SHA256="$(pin B30_SUMS_SHA256)" bash "$HS" 2>&1)"; SRC=$?; }
+# run_step <mode> <start> <end> [confirm_recovery] → SOUT (everything the step prints, i.e. what the GitHub log would hold), SRC
+# confirm_recovery defaults to the pre-copy string in set mode and to empty in check mode (as a dispatch gives them)
+run_step() { rm -rf "$T/rt"; mkdir -p "$T/rt"; local rec
+  if [ "$#" -ge 4 ]; then rec="$4"; elif [ "$1" = b30_recovery_set ]; then rec="$B30_REQ_RECOVERY"; else rec=""; fi
+  SOUT="$(cd "$ROOT" && env -i PATH="$SSHS:$PATH" HOME="$T" RUNNER_TEMP="$T/rt" MODE="$1" IN_RECOVERY="$rec" IN_START="$2" IN_END="$3" VPS_DEPLOY_PATH="$APP" B30_PRODUCT_SHA="$PRODUCT_SHA" B30_SUMS_SHA256="$(pin B30_SUMS_SHA256)" bash "$HS" 2>&1)"; SRC=$?; }
 sline() { printf '%s\n' "$SOUT" | grep -cx -- "$1"; }
 run_step b30_recovery_check "" ""
 tv "F1 check mode: step passes, result line printed" "0 1" "$SRC $(sline 'B30_RUNNER_RESULT=CHECK_OK')"
@@ -510,7 +563,87 @@ tv "F5 a host line outside the allow-list: step FAILS and prints nothing of the 
 echo no_host > "$T/ssh.mode"; run_step b30_recovery_check "" ""
 tv "F6 no host session at all (ssh exit 255): step FAILS" "1" "$SRC"
 : > "$T/ssh.mode"; run_step b30_recovery_copy "" ""; tv "F7 unknown mode refused before any session" "1 0" "$SRC $([ -e "$T/rt/b30-stream.sh" ] && echo 1 || echo 0)"
+nextsec; run_step b30_recovery_set 2026-11-23T12:00Z 2026-11-23T13:00Z "$B30_REQ_RECOVERY_POST"
+tv "F9 v1.3 post-copy confirmation: step passes; SET_VERIFIED, phase post-copy, expected 0 in the log" "0 1 1 1" "$SRC $(sline 'B30_RUNNER_RESULT=SET_VERIFIED') $(sline 'B30_SET_PHASE=post-copy') $(sline 'B30_EXPECTED_UNREGISTERED=0')"
+tv "F9 the stream carried the phase as one %q assignment" "1" "$(grep -cx 'B30_SET_PHASE=post-copy' "$T/rt/b30-stream.sh" 2>/dev/null || echo 0)"
+nextsec; run_step b30_recovery_set 2026-11-24T12:00Z 2026-11-24T13:00Z
+tv "F10 pre-copy confirmation: phase pre-copy, expected 4 in the log; stream carries pre-copy" "0 1 1 1" "$SRC $(sline 'B30_SET_PHASE=pre-copy') $(sline 'B30_EXPECTED_UNREGISTERED=4') $(grep -cx 'B30_SET_PHASE=pre-copy' "$T/rt/b30-stream.sh")"
+run_step b30_recovery_set 2026-11-25T12:00Z 2026-11-25T13:00Z "CREATE_B30_RECOVERY_SET"
+tv "F11 a set dispatch with another recovery string: refused before any session (no stream written)" "1 0 1" "$SRC $([ -e "$T/rt/b30-stream.sh" ] && echo 1 || echo 0) $(sline '::error::recovery confirmation is neither of the two exact strings')"
+run_step b30_recovery_check "" "" "$B30_REQ_RECOVERY"
+tv "F12 check mode with a recovery confirmation: refused before any session" "1 0" "$SRC $([ -e "$T/rt/b30-stream.sh" ] && echo 1 || echo 0)"
+run_step b30_recovery_check "" ""
+tv "F13 check mode streams an empty phase and the summary is the check-mode summary" "0 1 1" "$SRC $(grep -cx "B30_SET_PHASE=''" "$T/rt/b30-stream.sh") $(sline 'B30_SET_PHASE=pre-copy')"
 tv "F8 fixture volume unchanged" "$VOL0" "$(voldigest)"
+
+echo "== R. v1.3 re-pin: the exact scope of the change against the A3 correction ($A3FIX) it is based on"
+if git -C "$ROOT" cat-file -e "$A3FIX^{commit}" 2>/dev/null; then
+  old() { git -C "$ROOT" show "$A3FIX:$1"; }
+  chg() { diff <(old "$1") "$ROOT/$1" | grep -E '^[<>] ' ; }                       # changed lines only, < old  > new
+  tv "R1 restore rehearsal: exactly one line changed, the product pin 6a8dad1 → cd08c733" \
+     '< readonly B30_PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"|> readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"' \
+     "$(chg .github/recovery/toolkit/b30-restore-rehearsal.sh | paste -sd'|' -)"
+  tv "R2 backup set: the product pin and the fingerprint changed, two header comment lines added, nothing else" \
+     '> # Toolkit v1.3 = v1.2 + the A3 restore correction, re-pinned to the deployed product cd08c733 (schema fingerprint|> # fae275ef). In this script only the product commit and the schema fingerprint constants changed.|< readonly B30_PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"|> readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"|< readonly B30_SCHEMA_FINGERPRINT="30c4ecbd867cd2cd59abcb58581ecb04"|> readonly B30_SCHEMA_FINGERPRINT="fae275efc409c5020a792a7fb0d59689"' \
+     "$(chg .github/recovery/toolkit/b30-backup-set.sh | paste -sd'|' -)"
+  t "R3 read-back helper and key-id script byte-identical to the A3 correction" bash -c "cd '$ROOT' && git diff --quiet $A3FIX -- .github/recovery/toolkit/b30-readback.ts .github/recovery/toolkit/b30-keyid-owner.sh .github/recovery/test/stub/docker"
+  tv "R4 B30_OPS_SHA (the manifest's ops_commit) unchanged" "$(old .github/recovery/toolkit/b30-backup-set.sh | grep -E '^readonly B30_OPS_SHA=')" "$(grep -E '^readonly B30_OPS_SHA=' "$KIT/b30-backup-set.sh")"
+  tv "R5 the migrate image tag both scripts derive from the pin" "cardscanner/migrate:b25-stage2b-cd08c733ee0d cardscanner/migrate:b25-stage2b-cd08c733ee0d" "$(for f in b30-backup-set.sh b30-restore-rehearsal.sh; do ( eval "$(grep -E '^readonly B30_PRODUCT_SHA=' "$KIT/$f")"; eval "$(grep -E '^readonly B30_IMAGE=' "$KIT/$f")"; printf '%s ' "$B30_IMAGE" ); done | sed 's/ $//')"
+  tv "R6 the image label name is unchanged in both scripts" "2" "$(grep -cxF 'readonly B30_IMAGE_LABEL="b25.stage2b.commit"' "$KIT/b30-backup-set.sh" "$KIT/b30-restore-rehearsal.sh" | awk -F: '{s+=$2} END{print s}')"
+  # the library: every rule but the phase selection is byte-identical (window values, guards, filter)
+  fnb() { awk -v f="$1" 'index($0, f "() {") == 1 { print; if ($0 ~ /}[[:space:]]*$/) exit; p = 1; next } p { print } p && /^}/ { exit }'; }
+  r7() { local x y; x="$(old .github/recovery/b30-runner-lib.sh | fnb "$1")"; y="$(fnb "$1" < "$REC/b30-runner-lib.sh")"; [ -n "$x" ] && [ "$x" = "$y" ]; }
+  for fn in b30_refuse b30_epoch b30_window_check b30_guard_identity b30_guard_scope b30_guard_pins b30_filter_summary; do
+    t "R7 runner library: $fn byte-identical" r7 "$fn"
+  done
+  for v in B30_MODE_CHECK B30_MODE_SET B30_REQ_RECOVERY B30_REQ_QUIET B30_REQ_PAUSED B30_TS_RE B30_MAX_WINDOW_MIN B30_MIN_REMAINING_MIN B30_EXCLUSIONS; do
+    tv "R8 runner library constant $v unchanged" "$(old .github/recovery/b30-runner-lib.sh | grep -E "^$v=")" "$(grep -E "^$v=" "$REC/b30-runner-lib.sh")"
+  done
+  # the library and the bootstrap: changed code lines (comments and blank lines left out) are the phase selection only
+  cat > "$T/r9.want" <<'WANT'
+> B30_REQ_RECOVERY_POST="CREATE_B30_POST_COPY_RECOVERY_SET"   # v1.3: a POST-COPY set (only after a verified Stage 2B copy)
+> b30_set_phase_of() {
+>   case "${1-}" in
+>     "$B30_REQ_RECOVERY") printf 'pre-copy\n' ;;
+>     "$B30_REQ_RECOVERY_POST") printf 'post-copy\n' ;;
+>     *) b30_refuse confirmation_mismatch_recovery; return 1 ;;
+>   esac
+> }
+< [ "$IN_RECOVERY" = "$B30_REQ_RECOVERY" ] || { b30_refuse confirmation_mismatch_recovery; return 1; }
+< printf 'b30_inputs=ok b30_mode=%s\n' "$MODE"
+< local v
+> local v phase
+> phase="$(b30_set_phase_of "$IN_RECOVERY")" || { b30_refuse confirmation_mismatch_recovery; return 1; }
+> printf 'b30_inputs=ok b30_mode=%s b30_set_phase=%s\n' "$MODE" "$phase"
+WANT
+  # normalised: the lines of the old/new function bodies compared without their leading blanks, sorted
+  codechg() { chg "$1" | grep -vE '^[<>] *#|^[<>] *$' | sed -E 's/^([<>]) +([^ ])/\1 \2/' | LC_ALL=C sort; }
+  tv "R9 runner library: removed / added code lines are exactly the phase selection" "$(sed -E 's/^([<>]) +([^ ])/\1 \2/' "$T/r9.want" | LC_ALL=C sort | sha256sum | cut -c1-16)" "$(codechg .github/recovery/b30-runner-lib.sh | sha256sum | cut -c1-16)"
+  cat > "$T/r10.want" <<'WANT'
+< ( cd "$KIT" && B30_CHECK_ONLY=1 B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED=4 bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; check_rc=$?
+< ( cd "$KIT" && B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED=4 bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; set_rc=$?
+< echo "mode=$MODE stamp=$STAMP product_pin=$B30_PRODUCT_SHA" >> "$RAW"
+< out "B30_KEEP=1000"; out "B30_EXPECTED_UNREGISTERED=4"; out "B30_SET_PHASE=pre-copy"
+> ( cd "$KIT" && B30_CHECK_ONLY=1 B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="$EXP_UNREG" bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; check_rc=$?
+> ( cd "$KIT" && B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="$EXP_UNREG" bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; set_rc=$?
+> echo "mode=$MODE stamp=$STAMP product_pin=$B30_PRODUCT_SHA set_phase=$B30_SET_PHASE" >> "$RAW"
+> out "B30_KEEP=1000"; out "B30_EXPECTED_UNREGISTERED=$EXP_UNREG"; out "B30_SET_PHASE=$B30_SET_PHASE"
+> case "${B30_SET_PHASE:-}" in pre-copy) EXP_UNREG=4;; post-copy) EXP_UNREG=0;; *) finish REFUSED_bad_set_phase;; esac
+> [ -z "${B30_SET_PHASE:-}" ] || finish REFUSED_set_phase_in_check_mode
+> B30_SET_PHASE=pre-copy; EXP_UNREG=4
+WANT
+  tv "R10 bootstrap: removed / added code lines are exactly the phase handling" "$(sed -E 's/^([<>]) +([^ ])/\1 \2/' "$T/r10.want" | LC_ALL=C sort | sha256sum | cut -c1-16)" "$(codechg .github/recovery/b30-host-bootstrap.sh | sha256sum | cut -c1-16)"
+  # the workflow: every step but the host session is unchanged; the host session step changes only by the phase
+  t "R11 workflow: guard, inputs, secrets, registry, SSH-setup and cleanup steps byte-identical to the A3 correction's" python3 -c "
+import yaml,subprocess,sys
+a=yaml.safe_load(subprocess.run(['git','-C','$ROOT','show','$A3FIX:.github/workflows/b25-stage1-inspection.yml'],capture_output=True,text=True,check=True).stdout)['jobs']['recovery']['steps']
+b=yaml.safe_load(open('$W'))['jobs']['recovery']['steps']
+assert len(a)==len(b)==8
+for i in (0,1,2,3,4,5,7): assert a[i]==b[i], i
+"
+  t "R12 merge structure: HEAD descends from the A3 correction and from the product pin" bash -c "cd '$ROOT' && git merge-base --is-ancestor $A3FIX HEAD && git merge-base --is-ancestor $PRODUCT_SHA HEAD"
+  t "R13 the branch differs from the product pin in exactly ALLOWED_FILES (the workflow's scope guard on this checkout)" bash -c "cd '$ROOT' && . '$REC/b30-runner-lib.sh' && b30_guard_scope $PRODUCT_SHA .github/recovery/ALLOWED_FILES | grep -q '^b30_scope=ok b30_changed_files=14\$'"
+else echo "note - commit $A3FIX not available in this checkout: section R skipped"; fi
 
 echo "== RESULT pass=$pass fail=$fail (stub suite; real Docker client / compose exec / PostgreSQL: b30-runner.integration.test.sh; hosted dispatch NOT verified)"
 [ "$fail" = 0 ]

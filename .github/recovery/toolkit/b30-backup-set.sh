@@ -3,6 +3,8 @@
 # B30 — RECOVERY BACKUP SET (operator artefact; NOT product code). Toolkit v1.2 = v1.1 (Route B: v1 + the fail-closed
 # stale-artifact / orphan-sidecar / retention-candidate / incomplete-set prechecks) + standard input detached + quiet
 # psql in pgq (the two corrections after the set run of 2026-11-22). The production backup script is unchanged.
+# Toolkit v1.3 = v1.2 + the A3 restore correction, re-pinned to the deployed product cd08c733 (schema fingerprint
+# fae275ef). In this script only the product commit and the schema fingerprint constants changed.
 # Runs on the VPS as the deploy user ONLY after the owner's separate A2 authorization and inside a
 # declared quiet period (no uploads / branding changes / exports / deletions). Produces one NEW set
 # directory under the backup tree with:
@@ -32,9 +34,9 @@ umask 077
 # the script was started under: docker compose exec keeps standard input attached (also with -T), in pgq and in the dump
 # call of the repository's backup script. Under the recovery runner that stream is the host bootstrap itself.
 exec </dev/null
-readonly B30_PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"
+readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"
 readonly B30_OPS_SHA="443fa16468e58eef1e4061cb02932b22eacc6698"
-readonly B30_SCHEMA_FINGERPRINT="30c4ecbd867cd2cd59abcb58581ecb04"
+readonly B30_SCHEMA_FINGERPRINT="fae275efc409c5020a792a7fb0d59689"
 readonly B30_VOLUME="card-scanner-pro_objectdata"
 readonly B30_LOCK_NAME=".b25-stage2b-copy.lock"
 readonly B30_IMAGE_LABEL="b25.stage2b.commit"

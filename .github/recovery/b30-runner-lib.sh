@@ -9,6 +9,7 @@
 B30_MODE_CHECK="b30_recovery_check"
 B30_MODE_SET="b30_recovery_set"
 B30_REQ_RECOVERY="CREATE_B30_PRE_COPY_RECOVERY_SET"
+B30_REQ_RECOVERY_POST="CREATE_B30_POST_COPY_RECOVERY_SET"   # v1.3: a POST-COPY set (only after a verified Stage 2B copy)
 B30_REQ_QUIET="B30 QUIET PERIOD ACTIVE"
 B30_REQ_PAUSED="UPLOADS BRANDING EXPORTS DELETIONS PAUSED"
 B30_TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$'
@@ -17,9 +18,23 @@ B30_MIN_REMAINING_MIN=10        # the host session must start with at least this
 # UTC exclusion windows as minutes of day [from:to): nightly dump 03:15 + backup-check 03:45 -> 03:00-04:00;
 # backup-health-alert scheduled 04:30 UTC, observed running until ~10:30 -> 04:15-10:45. The application does not
 # enforce any quiet period; these rules only keep the hosted session away from the known scheduled jobs.
+# Re-checked for v1.3 (unchanged): the schedule is still 04:30 UTC, but that run has since been observed starting
+# ~12:45-15:07 UTC, outside this rule. Such a run is refused at dispatch by the workflow's registry step while it is
+# queued, in progress or waiting; one that is queued after the dispatch is not (operator: dispatch a set only after
+# that day's backup-health run has completed).
 B30_EXCLUSIONS="180:240 255:645"
 
 b30_refuse() { printf 'b30_input_error=%s\n' "$1"; return 1; }
+
+# b30_set_phase_of <confirm_recovery>: the typed confirmation selects the set phase (v1.3) — exact strings only.
+# pre-copy = expected unregistered 4 (before the Stage 2B copy); post-copy = 0 (after a verified copy).
+b30_set_phase_of() {
+  case "${1-}" in
+    "$B30_REQ_RECOVERY") printf 'pre-copy\n' ;;
+    "$B30_REQ_RECOVERY_POST") printf 'post-copy\n' ;;
+    *) b30_refuse confirmation_mismatch_recovery; return 1 ;;
+  esac
+}
 
 # <YYYY-MM-DDTHH:MMZ> -> epoch seconds (the string is shape-checked by the caller)
 b30_epoch() { date -u -d "${1:0:10} ${1:11:5}:00 UTC" +%s 2>/dev/null; }
@@ -48,9 +63,9 @@ b30_window_check() {
 # b30_validate_inputs: env MODE IN_PRODUCT_SHA IN_RECOVERY IN_QUIET IN_PAUSED IN_START IN_END B30_PRODUCT_SHA [NOW_EPOCH]
 #   check mode: every confirmation and both timestamps must be EMPTY (product-data read-only session; the host writes only
 #               its own 700 temp dir and the 600 host-side log)
-#   set mode:   exact typed confirmations + an ACTIVE approved quiet-period window
+#   set mode:   exact typed confirmations + an ACTIVE approved quiet-period window; confirm_recovery selects the phase
 b30_validate_inputs() {
-  local v
+  local v phase
   case "${MODE:-}" in "$B30_MODE_CHECK"|"$B30_MODE_SET") ;; *) b30_refuse unknown_mode; return 1;; esac
   for v in IN_PRODUCT_SHA IN_RECOVERY IN_QUIET IN_PAUSED IN_START IN_END B30_PRODUCT_SHA; do
     [ "${!v+x}" = x ] || { b30_refuse missing_input_variable; return 1; }
@@ -61,11 +76,11 @@ b30_validate_inputs() {
   fi
   [[ "$B30_PRODUCT_SHA" =~ ^[0-9a-f]{40}$ ]] || { b30_refuse product_pin_malformed; return 1; }
   [ "$IN_PRODUCT_SHA" = "$B30_PRODUCT_SHA" ] || { b30_refuse confirmation_mismatch_product_sha; return 1; }
-  [ "$IN_RECOVERY" = "$B30_REQ_RECOVERY" ] || { b30_refuse confirmation_mismatch_recovery; return 1; }
+  phase="$(b30_set_phase_of "$IN_RECOVERY")" || { b30_refuse confirmation_mismatch_recovery; return 1; }
   [ "$IN_QUIET" = "$B30_REQ_QUIET" ] || { b30_refuse confirmation_mismatch_quiet_period; return 1; }
   [ "$IN_PAUSED" = "$B30_REQ_PAUSED" ] || { b30_refuse confirmation_mismatch_paused; return 1; }
   b30_window_check "$IN_START" "$IN_END" "${NOW_EPOCH:-$(date -u +%s)}" || return 1
-  printf 'b30_inputs=ok b30_mode=%s\n' "$MODE"
+  printf 'b30_inputs=ok b30_mode=%s b30_set_phase=%s\n' "$MODE" "$phase"
 }
 
 # b30_guard_identity: env GH_REF GH_SHA GH_WORKFLOW_REF GH_REPOSITORY EXPECTED_REF EXPECTED_WORKFLOW_PATH (HEAD from git)

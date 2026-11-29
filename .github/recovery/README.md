@@ -1,10 +1,20 @@
-# B30 recovery runner (ops/b30-recovery-runner)
+# B30 recovery runner (ops/b30-recovery-runner-cd08c733)
 
-Hosted, owner-authorized execution of the reviewed recovery toolkit **v1.2** through a branch-specific GitHub Actions
+Hosted, owner-authorized execution of the reviewed recovery toolkit **v1.3** through a branch-specific GitHub Actions
 workflow served at the repository's **registered** workflow path `.github/workflows/b25-stage1-inspection.yml`
-(workflow id **376505024**). This branch = the locked product commit `6a8dad1fe161dc1b31041794e5e3532e9f13327c` +
+(workflow id **376505024**). This branch = the locked product commit `cd08c733ee0d1bd329eea59e96707fae42723b83` +
 exactly the files listed in `ALLOWED_FILES`. Nothing here changes the product, the database, the Stage 2B tooling, the
 deployment or the production backup script.
+
+**v1.3 (re-pin to the deployed product).** The runner of `ops/b30-recovery-runner` (`2b316ee`, product `6a8dad1`) with
+the A3 restore correction (`3225ce2`), merged with the deployed product `cd08c733` and re-pinned to it: product commit
+`cd08c733`, schema fingerprint `fae275ef`, migrate image `cardscanner/migrate:b25-stage2b-cd08c733ee0d` (label
+`b25.stage2b.commit` = the product commit), served from its own branch `ops/b30-recovery-runner-cd08c733` (the workflow
+runs only for that ref); `ops/b30-recovery-runner` stays at `2b316ee` as the record of the 6a8dad1 runner. One functional
+addition: `confirm_recovery` selects the set phase — `CREATE_B30_PRE_COPY_RECOVERY_SET` (expected unregistered 4, as
+before) or `CREATE_B30_POST_COPY_RECOVERY_SET` (0, only after a verified Stage 2B copy). The runner maps the exact string
+to a constant (`B30_SET_PHASE=pre-copy|post-copy`), the host bootstrap re-validates it and passes 4 or 0 to both toolkit
+invocations; check mode is unchanged (every confirmation empty, pre-copy). Every guard below is unchanged.
 
 ## Why the registered path (registration facts)
 GitHub registers a workflow — assigns the id that the dispatch API and the Actions UI resolve — only when the file
@@ -13,7 +23,7 @@ does **not** register it: the first version of this runner, at `.github/workflow
 and stayed unregistered (GET of that path returned 404). Workflow 376505024 was registered on 2026-10-06 by a
 push-triggered run of the Stage 1 inspection branch, and the Stage 2A / Stage 2B ops branches serve their own files at
 that path (dispatched by id with their ref). This branch does the same: dispatch = workflow 376505024 with
-`ref = ops/b30-recovery-runner`; GitHub runs the file of the dispatched ref, so the Stage 2B branch's file at the same
+`ref = ops/b30-recovery-runner-cd08c733`; GitHub runs the file of the dispatched ref, so the Stage 2B branch's file at the same
 path is untouched. Registered path + matching branch file establish code-level dispatch readiness only — a hosted
 dispatch is proven only by a separately authorized run.
 
@@ -21,23 +31,31 @@ dispatch is proven only by a separately authorized run.
 | mode | effect on the VPS | inputs | success marker |
 |---|---|---|---|
 | `b30_recovery_check` | PRODUCT-DATA READ-ONLY: the toolkit's `B30_CHECK_ONLY=1` exactly once; no backup, no pruning, no product / database / object write. Tooling artifacts only: a 700 temp dir holding the pinned toolkit (removed when the session ends) and a 600 host-side log under `<backup dir>/recovery-sets/runner-logs/` (retained as evidence) | every other input EMPTY | `B30_RUNNER_RESULT=CHECK_OK` |
-| `b30_recovery_set` | ONE pre-copy recovery set (`KEEP=1000`, `B30_EXPECTED_UNREGISTERED=4`): CHECK_ONLY once, then `b30-backup-set.sh` once; one set per approved window; no retry; an incomplete set is preserved | `confirm_product_sha` = the product commit, `confirm_recovery` = `CREATE_B30_PRE_COPY_RECOVERY_SET`, `confirm_quiet_period` = `B30 QUIET PERIOD ACTIVE`, `confirm_paused` = `UPLOADS BRANDING EXPORTS DELETIONS PAUSED`, `quiet_start` / `quiet_end` = the owner-approved UTC window `YYYY-MM-DDTHH:MMZ` | `B30_RUNNER_RESULT=SET_VERIFIED` |
+| `b30_recovery_set` | ONE recovery set (`KEEP=1000`; `B30_EXPECTED_UNREGISTERED=4` pre-copy or `0` post-copy): CHECK_ONLY once, then `b30-backup-set.sh` once; one set per approved window; no retry; an incomplete set is preserved | `confirm_product_sha` = the product commit, `confirm_recovery` = `CREATE_B30_PRE_COPY_RECOVERY_SET` (pre-copy) or `CREATE_B30_POST_COPY_RECOVERY_SET` (post-copy, only after a verified Stage 2B copy), `confirm_quiet_period` = `B30 QUIET PERIOD ACTIVE`, `confirm_paused` = `UPLOADS BRANDING EXPORTS DELETIONS PAUSED`, `quiet_start` / `quiet_end` = the owner-approved UTC window `YYYY-MM-DDTHH:MMZ` | `B30_RUNNER_RESULT=SET_VERIFIED` |
 
 Every dispatch of either mode requires its own explicit owner authorization. The application does **not** enforce the
 quiet period and the typed confirmations are **not** a technical upload prevention: they are the owner's attestation
 that uploads, branding changes, exports and deletions are paused. Window rules (runner side): same UTC day, start <
 end, ≤ 240 minutes, active at dispatch with ≥ 10 minutes left, and no overlap with 03:00–04:00 UTC (nightly dump +
-check) or 04:15–10:45 UTC (backup-health probe).
+check) or 04:15–10:45 UTC (backup-health probe). Re-checked for v1.3, unchanged: backup-health is still scheduled at
+04:30 UTC, but GitHub has since been observed starting it ~12:45–15:07 UTC, which this static rule does not cover. The
+registry step refuses a dispatch while a backup-health run is queued, in progress or waiting; a run queued after the
+dispatch is not prevented. An overlap cannot change the set (the probe is read-only) but can make the probe fail on the
+set run's temporary dump file (a false backup-health alert). Operator rule: dispatch a set only after that day's
+backup-health run has completed. The phase is the owner's attestation, like the quiet period: the set run cannot see
+whether a Stage 2B copy has happened; the A3 of the set shows it (`COMPLETE` for post-copy, `EXPECTED_INCOMPLETE` for
+pre-copy, anything else fails).
 
 ## Guards (in order, all before any SSH session)
 1. Pins: `b30-runner-lib.sh`, `b30-host-bootstrap.sh` and `toolkit/SHA256SUMS` must hash to the workflow constants;
    the toolkit's SHA256SUMS must verify.
 2. Identity: `github.ref` = this branch, checkout HEAD = `github.sha`, `github.workflow_ref` =
-   `<repository>/.github/workflows/b25-stage1-inspection.yml@refs/heads/ops/b30-recovery-runner` — any other branch,
-   commit or workflow path fails (the old unregistered path included).
+   `<repository>/.github/workflows/b25-stage1-inspection.yml@refs/heads/ops/b30-recovery-runner-cd08c733` — any other
+   branch (`ops/b30-recovery-runner` included), commit or workflow path fails (the old unregistered path included).
 3. Scope: HEAD descends from the product commit and the files differing from it are exactly `ALLOWED_FILES`; only
    `.github/recovery/` and the registered workflow path may differ.
-4. Inputs: exact typed comparison on the runner; the check mode refuses any non-empty confirmation or window.
+4. Inputs: exact typed comparison on the runner; the check mode refuses any non-empty confirmation or window; in set
+   mode `confirm_recovery` must be one of the two exact strings, which selects the phase.
 5. Secrets shape (names only; values never printed).
 6. Registry / shared id: every ACTIVE registered workflow must be classified — an allow-listed id at its expected
    path, `backup-health-alert`, or SELF = id 376505024 at the registered path (exactly once; the id or the path paired
@@ -49,7 +67,7 @@ check) or 04:15–10:45 UTC (backup-health probe).
 7. Strict pinned host-key SSH.
 
 ## Host session
-The runner streams `MODE`, the pins, the window and the base64 toolkit tar as `printf %q` assignments followed by
+The runner streams `MODE`, the pins, the window, the set phase and the base64 toolkit tar as `printf %q` assignments followed by
 `b30-host-bootstrap.sh` into `ssh vps 'bash -s'` (a constant command; no input text is ever executed). On the host the
 bootstrap decodes the toolkit into a 700 temp dir (removed at the end), verifies the pinned SHA256SUMS and refuses extra
 entries, writes every toolkit line to a 600 log under `<backup dir>/recovery-sets/runner-logs/` (kept on success and

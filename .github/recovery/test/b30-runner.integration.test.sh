@@ -35,7 +35,7 @@
 # =============================================================================
 set -uo pipefail
 ROOT="$(git rev-parse --show-toplevel)"; REC="$ROOT/.github/recovery"; KIT="$REC/toolkit"
-PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"
+PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"   # v1.3: the deployed product
 PROJECT="card-scanner-pro"; VOLNAME="${PROJECT}_objectdata"; MIG_TAG="cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12}"
 NODE_IMG="${B30_IT_NODE_IMAGE:-node:24-bookworm-slim}"
 refuse() { echo "REFUSED - $*"; exit 3; }
@@ -152,8 +152,10 @@ tar -cf "$T/payload.tar" --owner=0 --group=0 --numeric-owner -C "$KIT" . && PAYL
 # The stream is the workflow's: %q assignments, then the bootstrap; `bash -s` reads it from standard input.
 # transport pipe = standard input is a pipe (what sshd gives a remote command); file = a regular file.
 run_host() {
-  local mode="$1" qs="$2" qe="$3" tr="$4"; shift 4
-  { printf 'MODE=%q\n' "$mode"; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$SUMS_SHA"; printf 'QUIET_START=%q\n' "$qs"; printf 'QUIET_END=%q\n' "$qe"; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$PAYLOAD"; cat "$REC/b30-host-bootstrap.sh"; } > "$T/stream.sh"; chmod 644 "$T/stream.sh"
+  local mode="$1" qs="$2" qe="$3" tr="$4" phase; shift 4
+  # v1.3: the phase as the workflow streams it — empty in check mode, pre-copy by default in set mode; PHASE_SET overrides
+  if [ "${PHASE_SET+x}" = x ]; then phase="$PHASE_SET"; elif [ "$mode" = b30_recovery_set ]; then phase=pre-copy; else phase=""; fi
+  { printf 'MODE=%q\n' "$mode"; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$SUMS_SHA"; printf 'QUIET_START=%q\n' "$qs"; printf 'QUIET_END=%q\n' "$qe"; printf 'B30_SET_PHASE=%q\n' "$phase"; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$PAYLOAD"; cat "$REC/b30-host-bootstrap.sh"; } > "$T/stream.sh"; chmod 644 "$T/stream.sh"
   local -a pre=(); [ -n "$RUN_AS" ] && pre=(setpriv --reuid "$RUN_AS" --regid "$(id -g "$RUN_AS")" --init-groups)
   local -a envv=(env -i "PATH=$PATH" "HOME=$HM" "BACKUP_DIR=$BK" "STATE_DIR=$ST" "TMPDIR=$HT" "DOCKER_HOST=$DOCKER_HOST" "$@")
   if [ "$tr" = pipe ]; then cat "$T/stream.sh" | "${pre[@]}" "${envv[@]}" bash -s > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"
@@ -294,6 +296,17 @@ left_detached="$(head -c "$SENT" /dev/zero | tr '\0' x | { compose exec -T postg
 t "I8b a real compose exec -T takes bytes from an attached stream ($left_attached of $SENT left for the next reader)" test "$left_attached" -lt "$SENT"
 tv "I8b with </dev/null the same call leaves the stream untouched" "$SENT" "$left_detached"
 
+echo "== I11. v1.3: a POST-COPY set with the real client (the phase streamed by the runner selects expected unregistered 0)"
+ns="$(sets)"; nd="$(dumps)"
+PHASE_SET=post-copy; run_host b30_recovery_set 2026-11-06T14:00Z 2026-11-06T15:00Z pipe; unset PHASE_SET; show
+tv "I11 result / marker / exit (as I2)" "$EXPECT_RESULT $EXPECT_MARKER $EXPECT_RC" "$(val B30_RUNNER_RESULT) $(val B30_SET_MARKER) $RC"
+tv "I11 summary: expected unregistered / phase; every line allow-listed; host temp dir removed" "0 post-copy 0 0" "$(val B30_EXPECTED_UNREGISTERED) $(val B30_SET_PHASE) $FRC $(hosttmp)"
+SETP="$(ls -dt "$BK"/recovery-sets/b30-2* 2>/dev/null | head -1)"; MANP="$(ls "$SETP"/recovery-*.txt 2>/dev/null | head -1)"
+tv "I11 one more set and dump; manifest phase / expected" "$((ns + 1)) $((nd + 1)) post-copy 0" "$(sets) $(dumps) $(grep -E '^set_phase=' "$MANP" | cut -d= -f2) $(grep -E '^expected_unregistered_before_copy=' "$MANP" | cut -d= -f2)"
+PHASE_SET=postcopy; run_host b30_recovery_set 2026-11-07T14:00Z 2026-11-07T15:00Z pipe; unset PHASE_SET
+tv "I11 a malformed phase is refused before anything runs: result / exit / no further set or dump" "REFUSED_bad_set_phase 1 $((ns + 1)) $((nd + 1))" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps)"
+tv "I11 volume and database unchanged" "$VOL0 $DB0" "$(voldigest) $(dbdigest)"
+
 echo "== I10. the workflow's own SSH-setup and host-session steps over a REAL SSH session to a local sshd"
 W="$ROOT/.github/workflows/b25-stage1-inspection.yml"
 if [ -n "$RUN_AS" ] && command -v sshd >/dev/null 2>&1 && command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
@@ -321,8 +334,8 @@ if [ -n "$RUN_AS" ] && command -v sshd >/dev/null 2>&1 && command -v ssh >/dev/n
     printf '#!/bin/bash\nexec %q -F %q -o IdentityFile=%q -o UserKnownHostsFile=%q "$@"\n' "$REALSSH" "$RH/.ssh/config" "$RH/.ssh/deploy_key" "$RH/.ssh/known_hosts" > "$SW/ssh"; chmod 755 "$SW/ssh"
     if [ "$(env -i PATH="$SW:$PATH" HOME="$RH" ssh vps 'echo reachable' 2>/dev/null </dev/null)" = reachable ]; then
       # run_step <mode> <start> <end> → SOUT (everything the step prints = what the GitHub log would hold), SRC
-      run_step() { rm -rf "$T/rt"; mkdir -p "$T/rt"
-        SOUT="$(cd "$ROOT" && env -i PATH="$SW:$PATH" HOME="$RH" RUNNER_TEMP="$T/rt" MODE="$1" IN_START="$2" IN_END="$3" VPS_DEPLOY_PATH="$APP" B30_PRODUCT_SHA="$PRODUCT_SHA" B30_SUMS_SHA256="$SUMS_SHA" bash "$T/step-host.sh" 2>&1)"; SRC=$?; }
+      run_step() { rm -rf "$T/rt"; mkdir -p "$T/rt"; local rec=""; [ "$1" = b30_recovery_set ] && rec="${4:-CREATE_B30_PRE_COPY_RECOVERY_SET}"
+        SOUT="$(cd "$ROOT" && env -i PATH="$SW:$PATH" HOME="$RH" RUNNER_TEMP="$T/rt" MODE="$1" IN_RECOVERY="$rec" IN_START="$2" IN_END="$3" VPS_DEPLOY_PATH="$APP" B30_PRODUCT_SHA="$PRODUCT_SHA" B30_SUMS_SHA256="$SUMS_SHA" bash "$T/step-host.sh" 2>&1)"; SRC=$?; }
       sline() { printf '%s\n' "$SOUT" | grep -cx -- "$1"; }
       sshow() { printf '%s\n' "$SOUT" | sed -E 's/^/     | /; s/b30-[0-9]{8}-[0-9]{6}/b30-<stamp>/'; }
       run_step b30_recovery_check "" ""; sshow

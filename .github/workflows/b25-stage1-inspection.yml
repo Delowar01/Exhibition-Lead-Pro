@@ -1,5 +1,10 @@
 # =============================================================================
-# B30 RECOVERY RUNNER (ops/b30-recovery-runner) — hosted execution of the REVIEWED recovery toolkit (v1.2)
+# B30 RECOVERY RUNNER (ops/b30-recovery-runner-cd08c733) — hosted execution of the REVIEWED recovery toolkit (v1.3)
+#
+# v1.3 = the runner of ops/b30-recovery-runner (2b316ee) + the A3 restore correction (3225ce2), re-pinned to the deployed
+# product cd08c733 (schema fingerprint fae275ef; migrate image cardscanner/migrate:b25-stage2b-cd08c733ee0d, label
+# b25.stage2b.commit = the product commit), served from its own branch; the typed recovery confirmation now selects a
+# PRE-COPY or a POST-COPY set. ops/b30-recovery-runner itself stays at 2b316ee.
 #
 # REGISTRATION (verified repository behaviour): GitHub registers a workflow only when its file exists on the default
 # branch or has produced a run. Merely pushing a workflow_dispatch-only file to a new non-default branch does NOT
@@ -22,12 +27,15 @@
 #                       database or object write. It does write TOOLING artifacts on the host: a 700 temporary directory
 #                       holding the pinned toolkit (removed when the session ends) and a 600 host-side log under
 #                       <backup dir>/recovery-sets/runner-logs/ (retained as evidence).
-#   b30_recovery_set    ONE PRE-COPY recovery set (confirm_product_sha = the product commit, confirm_recovery =
-#                       CREATE_B30_PRE_COPY_RECOVERY_SET, confirm_quiet_period = B30 QUIET PERIOD ACTIVE, confirm_paused =
+#   b30_recovery_set    ONE recovery set (confirm_product_sha = the product commit, confirm_recovery =
+#                       CREATE_B30_PRE_COPY_RECOVERY_SET (pre-copy set) or CREATE_B30_POST_COPY_RECOVERY_SET (post-copy set,
+#                       only after a verified Stage 2B copy), confirm_quiet_period = B30 QUIET PERIOD ACTIVE, confirm_paused =
 #                       UPLOADS BRANDING EXPORTS DELETIONS PAUSED, quiet_start/quiet_end = the owner-approved UTC window,
 #                       active now, ≤ 240 min, outside 03:00-04:00 and 04:15-10:45 UTC): CHECK_ONLY once, then
-#                       b30-backup-set.sh once with KEEP=1000 and B30_EXPECTED_UNREGISTERED=4 → B30_RUNNER_RESULT=SET_VERIFIED.
-#                       One set per approved window; no retry; an incomplete set is preserved, never deleted.
+#                       b30-backup-set.sh once with KEEP=1000 and B30_EXPECTED_UNREGISTERED=4 (pre-copy) or 0 (post-copy)
+#                       → B30_RUNNER_RESULT=SET_VERIFIED. One set per approved window; no retry; an incomplete set is
+#                       preserved, never deleted. The phase is the owner's attestation, like the quiet period: the set run
+#                       cannot see whether a copy has happened; A3 of the set proves it (COMPLETE vs EXPECTED_INCOMPLETE).
 #   The application does NOT enforce the quiet period and the typed confirmations are NOT a technical upload
 #   prevention; they are the owner's attestation that uploads, branding changes, exports and deletions are paused.
 # =============================================================================
@@ -42,11 +50,11 @@ on:
         type: choice
         options: [b30_recovery_check, b30_recovery_set]
       confirm_product_sha:
-        description: "b30_recovery_set only — type the locked product commit (6a8dad1fe161dc1b31041794e5e3532e9f13327c); EMPTY for the check mode"
+        description: "b30_recovery_set only — type the locked product commit (cd08c733ee0d1bd329eea59e96707fae42723b83); EMPTY for the check mode"
         required: false
         default: ""
       confirm_recovery:
-        description: "b30_recovery_set only — type exactly: CREATE_B30_PRE_COPY_RECOVERY_SET; EMPTY for the check mode"
+        description: "b30_recovery_set only — type exactly: CREATE_B30_PRE_COPY_RECOVERY_SET (pre-copy set) or CREATE_B30_POST_COPY_RECOVERY_SET (post-copy set, only after a verified Stage 2B copy); EMPTY for the check mode"
         required: false
         default: ""
       confirm_quiet_period:
@@ -76,20 +84,20 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  B30_PRODUCT_SHA: 6a8dad1fe161dc1b31041794e5e3532e9f13327c
-  B30_EXPECTED_REF: refs/heads/ops/b30-recovery-runner
+  B30_PRODUCT_SHA: cd08c733ee0d1bd329eea59e96707fae42723b83
+  B30_EXPECTED_REF: refs/heads/ops/b30-recovery-runner-cd08c733
   # the registered workflow this branch serves (the id GitHub assigned to this path; shared with the Stage 2A / 2B branches)
   B30_REGISTERED_WORKFLOW_ID: "376505024"
   B30_WORKFLOW_PATH: .github/workflows/b25-stage1-inspection.yml
   # pins: the runner library, the host bootstrap and the toolkit's SHA256SUMS (which in turn pins the five toolkit files)
-  B30_LIB_SHA256: d8a2cfeb4c78bec09266ae1005f5813b4446fefb013d35f925de8d1ad4a00127
-  B30_BOOTSTRAP_SHA256: b0fc1e3d6919cbaf35f837909401c47bef0058aa82268f241fe82dadc3a7545f
-  B30_SUMS_SHA256: 67e04a7e4c4de82f9e3ce8de57034e8674db9f7f456019612212b8d25feb392c
+  B30_LIB_SHA256: 18cb41853a0c71ce962f31bac59f25f48c037a1a36ef61818464f7f9663c615f
+  B30_BOOTSTRAP_SHA256: 7f0074f07872947e48a59ae659e6d9edd79c4d78db5d8573ca610cb9e7bb7ec3
+  B30_SUMS_SHA256: 9209e74cbe7de535af0d421b22de81a2e1346b05b79d7005154a1bc366092bb1
 
 jobs:
   recovery:
     name: "B30 recovery — ${{ inputs.mode }}"
-    if: github.ref == 'refs/heads/ops/b30-recovery-runner' && github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/ops/b30-recovery-runner-cd08c733' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -268,6 +276,7 @@ jobs:
       - name: Recovery runner — host session (pinned toolkit streamed; raw output stays on the host; allow-listed summary only)
         env:
           MODE: ${{ inputs.mode }}
+          IN_RECOVERY: ${{ inputs.confirm_recovery }}
           IN_START: ${{ inputs.quiet_start }}
           IN_END: ${{ inputs.quiet_end }}
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
@@ -279,8 +288,10 @@ jobs:
           case "$MODE" in b30_recovery_check|b30_recovery_set) ;; *) echo "::error::unknown mode"; exit 1;; esac
           if [ "$MODE" = b30_recovery_set ]; then
             [[ "$IN_START" =~ $B30_TS_RE ]] && [[ "$IN_END" =~ $B30_TS_RE ]] || { echo "::error::window values malformed"; exit 1; }
+            PHASE="$(b30_set_phase_of "$IN_RECOVERY")" || { echo "::error::recovery confirmation is neither of the two exact strings"; exit 1; }
           else
-            [ -z "$IN_START$IN_END" ] || { echo "::error::window values must be empty in check mode"; exit 1; }
+            [ -z "$IN_START$IN_END$IN_RECOVERY" ] || { echo "::error::window and confirmation values must be empty in check mode"; exit 1; }
+            PHASE=""
           fi
           [[ "$VPS_DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::deploy path has an unexpected shape"; exit 1; }
           tar -cf "$RUNNER_TEMP/b30-toolkit.tar" --owner=0 --group=0 --numeric-owner -C .github/recovery/toolkit .
@@ -290,6 +301,7 @@ jobs:
             printf 'B30_SUMS_SHA256=%q\n' "$B30_SUMS_SHA256"
             printf 'QUIET_START=%q\n' "$IN_START"
             printf 'QUIET_END=%q\n' "$IN_END"
+            printf 'B30_SET_PHASE=%q\n' "$PHASE"
             printf 'DEPLOY_PATH=%q\n' "$VPS_DEPLOY_PATH"
             printf 'B30_PAYLOAD_B64=%q\n' "$(base64 -w0 "$RUNNER_TEMP/b30-toolkit.tar")"
             cat .github/recovery/b30-host-bootstrap.sh

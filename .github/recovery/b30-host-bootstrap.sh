@@ -10,7 +10,9 @@
 #                             pruning, no product / database / object write; the host gets only this 700 temp dir,
 #                             removed at exit, and the 600 evidence log);
 #        b30_recovery_set   = CHECK_ONLY once, then b30-backup-set.sh exactly once (KEEP=1000,
-#                             B30_EXPECTED_UNREGISTERED=4), one set per approved window, no retry.
+#                             B30_EXPECTED_UNREGISTERED=4 for B30_SET_PHASE=pre-copy, 0 for post-copy), one set per
+#                             approved window, no retry. v1.3: the phase arrives as a streamed constant chosen on the
+#                             runner from the typed confirmation; it is re-validated here (check mode: empty, pre-copy).
 # STANDARD INPUT: this file is read by `bash -s` from the SSH session's standard input. Read one command at a time, a
 # child that inherits that stream and reads it (docker compose exec keeps standard input attached, also with -T) takes
 # the rest of this file: the shell then ends with exit 0 and no result line. Therefore (1) the whole body is one
@@ -47,8 +49,11 @@ TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$'
 if [ "$MODE" = b30_recovery_set ]; then
   [[ "${QUIET_START:-}" =~ $TS_RE ]] && [[ "${QUIET_END:-}" =~ $TS_RE ]] || finish REFUSED_bad_window
   [[ "${QUIET_START}" < "${QUIET_END}" ]] || finish REFUSED_bad_window
+  case "${B30_SET_PHASE:-}" in pre-copy) EXP_UNREG=4;; post-copy) EXP_UNREG=0;; *) finish REFUSED_bad_set_phase;; esac
 else
   [ -z "${QUIET_START:-}${QUIET_END:-}" ] || finish REFUSED_window_in_check_mode
+  [ -z "${B30_SET_PHASE:-}" ] || finish REFUSED_set_phase_in_check_mode
+  B30_SET_PHASE=pre-copy; EXP_UNREG=4
 fi
 [ -n "${B30_PAYLOAD_B64:-}" ] || finish REFUSED_no_payload
 [ -d "$BACKUP_DIR" ] && [ -w "$BACKUP_DIR" ] || finish REFUSED_backup_dir
@@ -73,7 +78,7 @@ out "B30_TOOLKIT_FILES=$actual_n"
 LOGDIR="$BACKUP_DIR/recovery-sets/runner-logs"
 { mkdir -p "$LOGDIR" && chmod 700 "$LOGDIR"; } || finish REFUSED_logdir
 RAW="$LOGDIR/b30-$MODE-$STAMP.log"; : > "$RAW"; chmod 600 "$RAW"
-echo "mode=$MODE stamp=$STAMP product_pin=$B30_PRODUCT_SHA" >> "$RAW"
+echo "mode=$MODE stamp=$STAMP product_pin=$B30_PRODUCT_SHA set_phase=$B30_SET_PHASE" >> "$RAW"
 
 # ---- set mode: exactly one set per approved window --------------------------------------------------------------------
 if [ "$MODE" = b30_recovery_set ]; then
@@ -135,12 +140,12 @@ summarize_set() {
 }
 
 # ---- 1. the reviewed CHECK_ONLY function, exactly once ---------------------------------------------------------------
-( cd "$KIT" && B30_CHECK_ONLY=1 B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED=4 bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; check_rc=$?
+( cd "$KIT" && B30_CHECK_ONLY=1 B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="$EXP_UNREG" bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; check_rc=$?
 out "B30_CHECK_EXIT=$check_rc"
 if [ "$check_rc" = 0 ] && grep -q 'B30_CHECK_ONLY=1 — nothing created' "$RAW" && grep -q 'preconditions OK (' "$RAW"; then
   out "B30_PRECONDITIONS=ok"
   n="$(num_first "$RAW" existing_dumps)"; [ -n "$n" ] && out "B30_EXISTING_DUMPS=$n"
-  out "B30_KEEP=1000"; out "B30_EXPECTED_UNREGISTERED=4"; out "B30_SET_PHASE=pre-copy"
+  out "B30_KEEP=1000"; out "B30_EXPECTED_UNREGISTERED=$EXP_UNREG"; out "B30_SET_PHASE=$B30_SET_PHASE"
 else
   out "B30_PRECONDITIONS=failed"; out "B30_FAILURE_CLASS=$(classify_error "$RAW")"; out "B30_RAW_LOG=retained"
   finish CHECK_FAILED
@@ -148,7 +153,7 @@ fi
 if [ "$MODE" = b30_recovery_check ]; then out "B30_RAW_LOG=retained"; finish CHECK_OK; fi
 
 # ---- 2. the set run, exactly once, no retry -------------------------------------------------------------------------
-( cd "$KIT" && B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED=4 bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; set_rc=$?
+( cd "$KIT" && B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="$EXP_UNREG" bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; set_rc=$?
 out "B30_SET_EXIT=$set_rc"
 summarize_set "$RAW"
 out "B30_RAW_LOG=retained"
