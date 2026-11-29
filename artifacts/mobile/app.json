@@ -15,6 +15,7 @@
     },
     "android": {
       "package": "com.elitemarcom.cardscannerpro",
+      "allowBackup": false,
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/icon.png",
         "backgroundColor": "#FF6B00"
@@ -39,6 +40,7 @@
     },
     "plugins": [
       "./plugins/withNativeLtr",
+      "./plugins/withNoAppDataBackup",
       "expo-router",
       [
         "expo-font",
@@ -59,7 +61,12 @@
           "cameraPermission": "Allow Card Scanner Pro to use the camera to scan business cards, badges, and QR codes."
         }
       ],
-      "expo-secure-store",
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": false
+        }
+      ],
       [
         "expo-contacts",
         {
