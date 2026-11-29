@@ -90,6 +90,9 @@ function isTransientReadError(err: unknown): boolean {
 
 export function mapGcsError(err: unknown): StorageError {
   if (err instanceof StorageError) return err;
+  // The SDK's end-of-download validation (crc32c / md5 against the provider's x-goog-hash) failed: the bytes
+  // received are not the stored object. An integrity failure, not an outage — never reported as retryable.
+  if ((err as { code?: unknown } | null)?.code === "CONTENT_DOWNLOAD_MISMATCH") return new StorageError("STORAGE_INTEGRITY", undefined, err, "PROVIDER_CHECKSUM_MISMATCH");
   const status = gcsStatus(err);
   if (status === 404) return new StorageError("STORAGE_NOT_FOUND", undefined, err);
   return new StorageError("STORAGE_UNAVAILABLE", undefined, err);
@@ -220,6 +223,17 @@ export class GcsStorageDriver implements StorageDriver {
     if (!head) throw new StorageError("STORAGE_NOT_FOUND");
     if (opts.maxBytes !== undefined && head.sizeBytes !== null && head.sizeBytes > opts.maxBytes) throw new StorageError("STORAGE_TOO_LARGE");
     const out = new PassThrough();
+    // The returned stream can fail BEFORE its consumer has attached: FsStorageDriver.put (the migration copy)
+    // awaits its directory and temp-file system calls, routes/files.ts awaits its file-name lookup, between
+    // getStream() and their pipeline(). Until then the only 'error' listener on `out` is the internal one of
+    // rs.pipe(out), which unpipes and RE-EMITS an error no one else listens to — an uncaught exception that
+    // terminates the process (an SDK end-of-download checksum failure, CONTENT_DOWNLOAD_MISMATCH, on an object
+    // small enough to arrive in full meanwhile is enough). The error is never lost: `out` is destroyed with it
+    // (out.errored) and every consumer — pipeline(), finished(), async iteration — receives it whenever it
+    // attaches; this listener only keeps it from becoming the process's. It changes nothing else: no end, no
+    // destroy, no re-open timing. A failed validation never ends `out` (the SDK ends its stream only after the
+    // validation passed), so nothing downstream can publish or complete a corrupted download.
+    out.on("error", () => undefined);
     let emitted = 0;
     let attempt = 0;
     let stopRequested = false;
