@@ -9,15 +9,17 @@
 #   S2  deploy-vps.sh: line 1 is the shebang and the guard is the FIRST command
 #       after it (nothing but the guard's own marker comment before it)
 #   S3  the guard block appears exactly once; its identity hash (block without the
-#       VPS_OP_PROJECT= line) is 0fcab6f9…; the project/kind line is exactly lcp/build;
-#       `set -euo pipefail` comes after the block
+#       VPS_OP_PROJECT= line) is 0fcab6f9…; line 3 is BYTE-EXACTLY
+#       `VPS_OP_PROJECT=lcp VPS_OP_KIND=build` and the only VPS_OP_PROJECT= line in the
+#       file (the hash excludes that line — review F-21); `set -euo pipefail` comes after
 #   S4  no VPS_OP_BYPASS anywhere in scope except inside that identity-hashed block
 #   S5  no VPS_OP_* variable in workflows or kit scripts except VPS_OP_BUILD_WAIT=900;
 #       in product scripts only the guard's own names, inside the block
 #   S6  every vps-op call in workflows / kit scripts coordinates project lcp only
 #   S7  the deploy workflow wraps the whole remote command in `vps-op lcp build`,
 #       proves the lock (`vps-op verify lcp build`) before the checkout, streams
-#       nothing (no `bash -s`), and its job timeout covers the waits (≥ 40 min)
+#       nothing (no `bash -s`), keeps the session alive, maps 75/64/70, and its job timeout
+#       covers the waits (≥ 50 min)
 #   S8  backup-postgres.sh takes no vps-op lock (a fail-fast project lock could skip
 #       the nightly backup while a deploy runs)
 # Scope: .github/workflows, docker (except docker/scripts/test), ops, scripts, and
@@ -46,6 +48,12 @@ begin_line="$(grep -nxF -- "$BEGIN_MARK" "$DEPLOY" | head -1 | cut -d: -f1)"
 [ "$begin_line" = 2 ] && [ "$first_cmd" = "3: VPS_OP_PROJECT=lcp VPS_OP_KIND=build" ] \
   && ok "S2 the guard is the first command after the shebang (marker line 2, VPS_OP_PROJECT=lcp VPS_OP_KIND=build line 3)" \
   || bad "S2 the guard is the first command after the shebang" "marker line '${begin_line:-none}', first command '$first_cmd'"
+# F-21: the identity hash EXCLUDES the VPS_OP_PROJECT= line, so that line is pinned byte-exactly (no CR, no trailing
+# space, kind build — light/read or a heredoc there would weaken or neutralise the guard) and must be the only one.
+np="$(grep -c '^VPS_OP_PROJECT=' "$DEPLOY")"; l3="$(sed -n 3p "$DEPLOY")"
+[ "$np" = 1 ] && [ "$l3" = 'VPS_OP_PROJECT=lcp VPS_OP_KIND=build' ] && [ "$(sed -n 3p "$DEPLOY" | od -An -c | tr -s ' ' | tr -d '\n')" = "$(printf 'VPS_OP_PROJECT=lcp VPS_OP_KIND=build\n' | od -An -c | tr -s ' ' | tr -d '\n')" ] \
+  && ok "S3 line 3 is byte-exactly 'VPS_OP_PROJECT=lcp VPS_OP_KIND=build' and the only VPS_OP_PROJECT= line" \
+  || bad "S3 the project/kind line" "VPS_OP_PROJECT= lines=$np, line 3='$l3'"
 nb="$(grep -cxF -- "$BEGIN_MARK" "$DEPLOY")"; ne="$(grep -cxF -- "$END_MARK" "$DEPLOY")"
 [ "$nb" = 1 ] && [ "$ne" = 1 ] && ok "S3 exactly one guard block" || bad "S3 exactly one guard block" "begin=$nb end=$ne"
 sum="$(sed -n "/^$(printf '%s' "$BEGIN_MARK" | sed 's/[][\.*^$/]/\\&/g')\$/,/^$(printf '%s' "$END_MARK" | sed 's/[][\.*^$/]/\\&/g')\$/p" "$DEPLOY" | grep -v '^VPS_OP_PROJECT=' | sha256sum | cut -c1-64)"
@@ -89,7 +97,9 @@ v="$(grep -boF '/usr/local/sbin/vps-op verify lcp build' <<<"$step" | head -1 | 
 [ "$remote_ok" = 1 ] && ok "S7 deploy workflow: whole remote command under vps-op lcp build; verify before the checkout" || bad "S7 deploy workflow remote command shape"
 grep -qE '(^|[^-])bash -s' <<<"$step" && bad "S7 deploy workflow streams a script (bash -s)" || ok "S7 deploy workflow streams nothing (no bash -s)"
 to="$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["jobs"]["deploy"]["timeout-minutes"])' "$WF" 2>/dev/null || echo 0)"
-[ "${to:-0}" -ge 40 ] && ok "S7 deploy job timeout $to min ≥ 40 (600 s host + 900 s build wait + deploy + rollback)" || bad "S7 deploy job timeout" "$to"
+[ "${to:-0}" -ge 50 ] && ok "S7 deploy job timeout $to min ≥ 50 (600 s host + 900 s build wait [+ 900 s admission] + deploy + rollback)" || bad "S7 deploy job timeout" "$to"
+grep -q 'ServerAliveInterval=30' <<<"$step" && grep -q 'ServerAliveCountMax=6' <<<"$step" && ok "S7 deploy SSH keeps the session alive during silent waits (ServerAliveInterval/CountMax)" || bad "S7 ServerAlive options"
+grep -qE '^ *64\) ' <<<"$step" && grep -qE '^ *70\) ' <<<"$step" && ok "S7 exit 64 and 70 map to explicit hard failures" || bad "S7 exit 64 / 70 mapping"
 grep -qE '^ *75\) ' <<<"$step" && grep -q 'retry later' <<<"$step" && ok "S7 exit 75 maps to a 'retry later' failure" || bad "S7 exit 75 mapping"
 
 # S8

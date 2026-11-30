@@ -23,6 +23,11 @@ mut() {  # <label> <file relative to the copy> <sed expression>
 D=docker/scripts/deploy-vps.sh; W=.github/workflows/deploy-dev-vps.yml
 mut "M1 a byte changed inside the guard block"         $D 's/exit 64; fi/exit 65; fi/'
 mut "M2 project/kind changed to light"                  $D 's/^VPS_OP_PROJECT=lcp VPS_OP_KIND=build$/VPS_OP_PROJECT=lcp VPS_OP_KIND=light/'
+mut "M2b kind read (unbounded re-entry even on v3)"      $D 's/^VPS_OP_PROJECT=lcp VPS_OP_KIND=build$/VPS_OP_PROJECT=lcp VPS_OP_KIND=read/'
+mut "M2c line 3 turned into a heredoc (guard neutralised; hash, bash -n and first-command still pass)" $D "3s/.*/: <<'# --- end vps-op guard v2 ---'/"
+mut "M2d trailing carriage return on line 3"            $D '3s/$/\r/'
+mut "M2e trailing space on line 3"                      $D '3s/$/ /'
+mut "M2f a second VPS_OP_PROJECT= line later in the file" $D 's/^set -euo pipefail$/set -euo pipefail\nVPS_OP_PROJECT=lcp VPS_OP_KIND=build/'
 mut "M3 a command before the guard"                     $D '1a echo early'
 mut "M4 set -euo pipefail moved before the guard"       $D '1a set -euo pipefail'
 mut "M5 VPS_OP_BYPASS set in the workflow"              $W 's#VPS_OP_BUILD_WAIT=900 /usr/local#VPS_OP_BYPASS=1 VPS_OP_BUILD_WAIT=900 /usr/local#'
@@ -31,7 +36,9 @@ mut "M7 another build wait value"                       $W 's#VPS_OP_BUILD_WAIT=
 mut "M8 outer wrapper light instead of build"           $W 's#vps-op lcp build -- bash -c#vps-op lcp light -- bash -c#'
 mut "M9 lock proof removed"                             $W 's#/usr/local/sbin/vps-op verify lcp build || #true || #'
 mut "M10 another project coordinated"                   $W 's#/usr/local/sbin/vps-op lcp build#/usr/local/sbin/vps-op cs build#'
-mut "M11 job timeout back to 30"                        $W 's/timeout-minutes: 45/timeout-minutes: 30/'
+mut "M11 job timeout back to 30"                        $W 's/timeout-minutes: 55/timeout-minutes: 30/'
+mut "M11b job timeout 45 (below the worst case)"          $W 's/timeout-minutes: 55/timeout-minutes: 45/'
+mut "M11c ServerAliveCountMax removed"                    $W '/ServerAliveCountMax=6/d'
 mut "M12 VPS_OP_BYPASS outside the block in deploy-vps.sh" $D 's/^set -euo pipefail$/set -euo pipefail\nexport VPS_OP_BYPASS=1/'
 mut "M13 backup script takes a vps-op lock"             docker/scripts/backup-postgres.sh 's#^set -euo pipefail$#set -euo pipefail\n/usr/local/sbin/vps-op lcp light -- true#'
 mut "M14 a syntax error in a product script"            docker/scripts/backup-check.sh 's/^set -euo pipefail$/set -euo pipefail; if then/'

@@ -77,15 +77,17 @@ jobs:
     # Never auto-deploy anything except the develop ref.
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
-    # 45 min, not 30: the shared-VPS coordinator may wait up to 600 s for the
-    # host lock (host maintenance; the coordinator's default) and up to 900 s
-    # for the build lock / admission / protected period (the CI build wait)
-    # before anything runs; a deploy takes 3-4.5 min (hosted runs 24-26) and a
-    # failed one adds the 150 s health wait plus a rollback rebuild and a second
-    # health wait (~7 min). ≈ 39 min worst case. The job must never be killed
-    # mid-deploy: a kill hangs up the SSH session and vps-op then stops the
-    # running deployment.
-    timeout-minutes: 45
+    # 55 min, not 30. Before anything runs, the shared-VPS coordinator may
+    # wait up to 600 s for the host lock (host maintenance; the coordinator's
+    # default) and up to 900 s for the build lock, then for admission and the
+    # protected period (the CI build wait; if admission has its own budget of
+    # the same size, another 900 s). A deploy takes 3-4.5 min (hosted runs
+    # 24-26); a failed one adds the 150 s health wait, a rollback rebuild and a
+    # second health wait (~7 min). Worst case ≈ 10 + 15 + 15 + 4.5 + 7 ≈ 51.5
+    # min. deploy-vps.sh survives a lost session (SIGPIPE ignored, host log),
+    # so a job timeout no longer cuts a deploy in half — but it would hide
+    # the result, hence the margin.
+    timeout-minutes: 55
     steps:
       - name: Install SSH key and pinned host key
         env:
@@ -129,14 +131,15 @@ jobs:
               -o IdentitiesOnly=yes \
               -o BatchMode=yes \
               -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=6 \
               "$VPS_USER@$VPS_HOST" \
               "VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"set -euo pipefail; /usr/local/sbin/vps-op verify lcp build || { echo 'vps-op: the build lock of this command is not provable — nothing changed' >&2; exit 64; }; cd '$VPS_DEPLOY_PATH'; git fetch --quiet origin develop; git -c advice.detachedHead=false checkout --quiet --detach '$GITHUB_SHA'; DEPLOY_PATH='$VPS_DEPLOY_PATH' bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop\"" \
               </dev/null || rc=$?
           case "$rc" in
             0)   echo "deployed $GITHUB_SHA";;
-            75)  echo "::error::VPS busy (exit 75): another LCP operation, the host-wide build lock, build admission (memory, pressure, scanner, a running backup) or the 04:15-05:15 UTC protected period. NOTHING was changed — retry later."; exit 75;;
+            75)  echo "::error::VPS busy (exit 75): another LCP operation, the host-wide build lock, build admission (memory, pressure, scanner, a running backup) or the protected period (no LCP deploy starts 04:00-05:15 UTC: 04:15-05:15 plus the 15-min estimate). NOTHING was changed — retry later."; exit 75;;
             64)  echo "::error::vps-op refused the invocation (exit 64: identity, nesting, bypass, stream or an unprovable lock). Nothing was changed. Fix the invocation; do not retry blindly."; exit 64;;
             70)  echo "::error::vps-op lock file missing (exit 70): infrastructure problem on the VPS. Nothing was changed. Stop and report it."; exit 70;;
             255) echo "::error::SSH connection failed (exit 255)."; exit 255;;
-            *)   echo "::error::deployment failed (exit $rc). deploy-vps.sh attempted its automatic rollback; see the log above."; exit "$rc";;
+            *)   echo "::error::deployment failed (exit $rc). deploy-vps.sh went its failure path (back to the previous known-good commit); see the log above and $VPS_DEPLOY_PATH/../env/deploy.log on the VPS."; exit "$rc";;
           esac
