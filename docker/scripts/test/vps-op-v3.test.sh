@@ -46,9 +46,15 @@ export STUB_CALLS="$T/calls.log" STUB_APP="$T/app" REAL_GIT="$(command -v git)"
 cat > "$T/bin/docker" <<'STUB'
 #!/bin/bash
 echo "docker $*" >> "$STUB_CALLS"
+head="$("$REAL_GIT" -C "$STUB_APP" rev-parse HEAD 2>/dev/null)"
 case "$*" in
   *" config --format json") cat "$STUB_CONFIG_JSON";;
-  *" config --services"*) printf 'api\npostgres\nweb\n';;
+  *" config --services"*) printf 'api\npostgres\nweb\n'; [ "${STUB_EXTRA_SERVICE:-0}" = 1 ] && echo redis; exit 0;;
+  *" build api"*) [ -n "${STUB_HANG_BUILD_SHA:-}" ] && [ "$head" = "$STUB_HANG_BUILD_SHA" ] && exec sleep 3017
+                  [ -n "${STUB_BUILD_SLEEP:-}" ] && sleep "$STUB_BUILD_SLEEP"; exit 0;;
+  *" build web"*) [ -n "${STUB_FAIL_WEB_SHA:-}" ] && [ "$head" = "$STUB_FAIL_WEB_SHA" ] && exit 1
+                  [ -n "${STUB_BUILD_SLEEP:-}" ] && sleep "$STUB_BUILD_SLEEP"; exit 0;;
+  *" up -d --no-deps api web"*) [ -n "${STUB_HANG_UP_SHA:-}" ] && [ "$head" = "$STUB_HANG_UP_SHA" ] && exec sleep 3017; exit 0;;
   *" build "*) [ -n "${STUB_BUILD_SLEEP:-}" ] && sleep "$STUB_BUILD_SLEEP"; exit 0;;
   *"test -O /data/objects"*) [ "${STUB_OWNER_FAIL:-0}" = 1 ] && exit 1; exit 0;;
   *" run --rm"*|*" up "*|*" logs "*) exit 0;;
@@ -144,10 +150,47 @@ tv "G15 health fails inside the build lock: automatic rollback to C1, exit 1, ma
 tv "G15 one coordinated operation for deploy + rollback (one start, end rc=1), 4 builds" "1 1 4" "$(grep -c 'start project=lcp kind=build' "$T/journal") $(grep -c 'end project=lcp kind=build .*rc=1' "$T/journal") $(grep -c ' build ' "$STUB_CALLS")"
 t  "G15 locks free after the failed deploy" locks_free
 reset; dep STUB_OWNER_FAIL=1
-tv "G17 image user does not own /data/objects (uid change without migration): exit 1 before any compose up, marker kept" "1 0 $C1" "$RC $(grep -c ' up ' "$STUB_CALLS") $(marker)"
+tv "G17 image user does not own /data/objects (uid change without migration): exit 1, the new images never started, back to C1" "1 $C1 $C1 1" "$RC $(head_now) $(marker) $(grep -c "rollback to $C1 is healthy" <<<"$OUT")"
+t  "G17 no 'up' before the ownership check failed (every 'up' belongs to the rollback)" bash -c 'o="$(grep -n "test -O /data/objects" "$1" | head -1 | cut -d: -f1)"; u="$(grep -n " up " "$1" | head -1 | cut -d: -f1)"; [ -n "$o" ] && [ -n "$u" ] && [ "$o" -lt "$u" ]' _ "$STUB_CALLS"
 t  "G17 locks free afterwards" locks_free
 reset; dep
-tv "G16 no stdout/stderr line from the coordinator or the guard before the deploy banner" "[deploy] fetching origin/develop" "$(head -1 <<<"$OUT")"
+t  "G16 no stdout/stderr line from the coordinator or the guard before the deploy's own first line" bash -c '[[ "$(head -1 <<<"$1")" =~ ^\[deploy\]\ [0-9T:-]+Z\ start\ $2\ \(develop\)$ ]]' _ "$OUT" "$C2"
+
+echo "== F. bounded steps and one failure path (review F-09), inside the build lock"
+TO=(DEPLOY_TIMEOUT_BUILD_API=2s DEPLOY_TIMEOUT_BUILD_WEB=2s DEPLOY_TIMEOUT_RUN=2s DEPLOY_TIMEOUT_UP=2s DEPLOY_TIMEOUT_KILL_AFTER=1s)
+reset; s0=$(date +%s); dep "${TO[@]}" STUB_HANG_BUILD_SHA="$C2"; s1=$(date +%s)
+tv "F1 a hung api build is TERMinated by its bound and rolled back: exit 1, HEAD / marker back to C1" "1 $C1 $C1" "$RC $(head_now) $(marker)"
+t  "F1 reported as a timeout, rollback healthy" bash -c 'grep -q "build api TIMED OUT" <<<"$1" && grep -q "rollback to $2 is healthy" <<<"$1"' _ "$OUT" "$C1"
+t  "F1 the lock hold was bounded (< 30 s here, not the 3017 s hang)" test $((s1 - s0)) -lt 30
+t  "F1 locks free, no stray build process" bash -c 'for f in "$1"/vps-*.lock; do flock -n -x "$f" true || exit 1; done; ! pgrep -xf "sleep 3017" >/dev/null' _ "$T/lock"
+reset; dep STUB_FAIL_WEB_SHA="$C2"
+tv "F2 web build fails AFTER the api image was rebuilt: rollback rebuilds the previous images (:latest = running again)" "1 $C1 4" "$RC $(head_now) $(grep -c ' build ' "$STUB_CALLS")"
+reset; dep "${TO[@]}" STUB_HANG_UP_SHA="$C2"
+tv "F3 a hung 'up api web' (stack touched) is bounded and rolled back" "1 $C1 $C1 1" "$RC $(head_now) $(marker) $(grep -c 'api/web up TIMED OUT' <<<"$OUT")"
+reset; dep STUB_EXTRA_SERVICE=1
+tv "F4 failure before any build (service guard): only HEAD restored, no build, no up" "1 $C1 0 0" "$RC $(head_now) $(grep -c ' build ' "$STUB_CALLS") $(grep -c ' up ' "$STUB_CALLS")"
+reset; dep STUB_FAIL_WEB_SHA="$C2" NO_AUTO_ROLLBACK=1
+tv "F5 NO_AUTO_ROLLBACK=1 keeps the old behaviour (nothing undone, exit 1)" "1 $C2 $C1" "$RC $(head_now) $(marker)"
+
+echo "== P. a lost SSH session does not cut the deploy in half (review F-12)"
+printf 'SESSION_SECRET=SENTINEL-not-for-logs-7f3a\n' >> "$T/env/.env"
+drop() {  # deploy with stdout/stderr into a reader that goes away after 120 bytes (the dead SSH channel)
+  ( cd "$T/app" && env "$@" PATH="$T/bin:$PATH" DEPLOY_PATH="$T/app" STATE_DIR="$T/env" HEALTH_TIMEOUT_S=5 STUB_BUILD_SLEEP=1 \
+      bash docker/scripts/deploy-vps.sh "$C2" develop </dev/null 2>&1; echo $? > "$T/drop.rc" ) | head -c 120 > "$T/drop.seen"
+  sleep 1
+}
+reset; rm -f "$T/env/deploy.log"*; drop
+tv "P1 channel gone after 120 bytes: the deploy still completed (marker C2, exit 0)" "$C2 0" "$(marker) $(cat "$T/drop.rc")"
+t  "P1 the host log holds the whole run, through 'deployed … successfully'" grep -q "deployed $C2 successfully" "$T/env/deploy.log"
+tv "P1 the host log is private (600) and holds no env file content" "600 0" "$(stat -c %a "$T/env/deploy.log") $(grep -c 'SENTINEL-not-for-logs' "$T/env/deploy.log")"
+reset; drop BAD_SHA="$C2"
+tv "P2 channel gone + unhealthy deploy: the rollback still ran to the end (HEAD C1, exit 1)" "$C1 1" "$(head_now) $(cat "$T/drop.rc")"
+t  "P2 the host log shows the completed rollback" grep -q "rollback to $C1 is healthy" "$T/env/deploy.log"
+reset; head -c 5300000 /dev/zero > "$T/env/deploy.log"; dep
+tv "P3 the host log is rotated above 5 MiB (one previous file kept)" "1 1" "$([ -f "$T/env/deploy.log.1" ] && echo 1) $([ "$(stat -c %s "$T/env/deploy.log")" -lt 100000 ] && echo 1)"
+reset; ln -sf /etc/hostname "$T/env/deploy.log"; dep
+tv "P4 a symlinked log path is never written through (deploy still runs, target untouched)" "0 1" "$RC $([ "$(cat /etc/hostname | wc -c)" -lt 1000 ] && echo 1)"
+rm -f "$T/env/deploy.log"
 
 echo "== W. the workflow's own run block (stub ssh runs the remote command locally)"
 RUNBLOCK="$(python3 -c 'import sys,yaml; d=yaml.safe_load(open(sys.argv[1])); print([s for s in d["jobs"]["deploy"]["steps"] if s.get("name","").startswith("Deploy exact commit")][0]["run"])' "$WF")"
@@ -169,7 +212,7 @@ tv "W6 lock file missing: 70 → hard failure, nothing changed" "70 1 $C1" "$RC 
 reset; wf VPS_OP_DOUBLE_USER=nobody
 tv "W7 identity refused: 64 → hard failure, nothing changed" "64 1 $C1" "$RC $(grep -c 'do not retry blindly' <<<"$OUT") $(head_now)"
 reset; wf BAD_SHA="$C2"
-tv "W8 unhealthy deploy: the job fails with the deploy's own status, rollback done" "1 $C1 1" "$RC $(head_now) $(grep -c 'attempted its automatic rollback' <<<"$OUT")"
+tv "W8 unhealthy deploy: the job fails with the deploy's own status, rollback done" "1 $C1 1" "$RC $(head_now) $(grep -c 'went its failure path' <<<"$OUT")"
 
 echo "== X. the contract's example 2 (outer 'light', deploy-vps.sh upgrades to build) — for comparison"
 EX2="VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp light -- bash -c \"set -euo pipefail; cd '$T/app'; git fetch --quiet origin develop; git -c advice.detachedHead=false checkout --quiet --detach '$C2'; DEPLOY_PATH='$T/app' bash docker/scripts/deploy-vps.sh '$C2' develop\""

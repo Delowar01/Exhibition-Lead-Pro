@@ -41,6 +41,44 @@ ENV_FILE="$STATE_DIR/.env"
 HEALTH_URL="http://127.0.0.1:18080"
 HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-150}"
 
+# ── Survive a lost SSH session (review F-12) ────────────────────────────────
+# CI runs this over a non-PTY SSH session. When that session drops (job
+# timeout, cancelled run, idle network), nothing signals this script, but its
+# next write to the dead channel would kill it with SIGPIPE — possibly in the
+# middle of `compose up`, or before the automatic rollback. So SIGPIPE is
+# ignored for the whole run, and the output also goes to a private host log
+# written by `tee -p`, which keeps writing the file when its stdout is gone.
+# The body then always completes its own success or rollback path. The log
+# holds this script's output only (the same text the CI log shows: SHAs,
+# build output, compose status) — never the env file. Mode 600 under the
+# state directory; rotated at 5 MiB (one previous file kept).
+DEPLOY_LOG="$STATE_DIR/deploy.log"
+trap '' PIPE
+if [ -d "$STATE_DIR" ] && [ ! -L "$DEPLOY_LOG" ]; then
+  if [ -f "$DEPLOY_LOG" ] && [ "$(stat -c %s "$DEPLOY_LOG")" -gt 5242880 ]; then mv -f "$DEPLOY_LOG" "$DEPLOY_LOG.1"; fi
+  ( umask 077; : >> "$DEPLOY_LOG" ) && chmod 600 "$DEPLOY_LOG"
+  exec > >(tee -p -a "$DEPLOY_LOG") 2>&1
+  TEE_PID=$!
+  # Let tee drain before the coordinator ends the operation.
+  trap 'exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true' EXIT
+fi
+echo "[deploy] $(date -u +%FT%TZ) start $SHA ($BRANCH)"
+
+# ── Bounded steps (review F-09) ─────────────────────────────────────────────
+# Under vps-op the whole run holds the HOST-WIDE build lock, and running
+# builds are never terminated by the coordinator: a hung step would block
+# every project's builds. Each compose step is bounded with `timeout`
+# (TERM, then KILL 60 s later); a timeout is a step failure and goes the
+# failure path below (back to the previous known-good commit). Bounds are
+# about 3× the longest expected step: a whole hosted deploy takes 3–4.5 min
+# (runs 24–26), dominated by the two builds; a cold-cache api build
+# (lockfile change, full pnpm install) is the slowest case.
+T_BUILD_API="${DEPLOY_TIMEOUT_BUILD_API:-15m}"
+T_BUILD_WEB="${DEPLOY_TIMEOUT_BUILD_WEB:-10m}"
+T_RUN="${DEPLOY_TIMEOUT_RUN:-3m}"
+T_UP="${DEPLOY_TIMEOUT_UP:-5m}"
+T_KILL="${DEPLOY_TIMEOUT_KILL_AFTER:-60s}"
+
 log()  { echo "[deploy] $*"; }
 fail() { echo "[deploy] ERROR: $*" >&2; exit 1; }
 
@@ -49,10 +87,13 @@ fail() { echo "[deploy] ERROR: $*" >&2; exit 1; }
 # in the docker group, every compose call goes through it; otherwise unchanged.
 LCP_COMPOSE_WRAPPER="${LCP_COMPOSE_WRAPPER:-/usr/local/sbin/lcp-compose}"
 if [ -x "$LCP_COMPOSE_WRAPPER" ] && ! id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
-  compose() { sudo -n "$LCP_COMPOSE_WRAPPER" "$@"; }
+  COMPOSE=(sudo -n "$LCP_COMPOSE_WRAPPER")
 else
-  compose() { docker compose -f docker-compose.yml -f compose.vps.yml "$@"; }
+  COMPOSE=(docker compose -f docker-compose.yml -f compose.vps.yml)
 fi
+compose() { "${COMPOSE[@]}" "$@"; }
+# bcompose <bound> <compose args…>: the compose step, bounded; 124 = timed out.
+bcompose() { local b="$1"; shift; timeout --kill-after="$T_KILL" "$b" "${COMPOSE[@]}" "$@"; }
 
 # ── 1. Preconditions ─────────────────────────────────────────────────────────
 [ -d "$APP_DIR/.git" ] || fail "$APP_DIR is not a git checkout"
@@ -88,51 +129,17 @@ PREV_GOOD=""
 log "checking out $SHA (previous known-good: ${PREV_GOOD:-none})"
 git -c advice.detachedHead=false checkout --quiet --detach "$SHA"
 
-# ── 3. Compose safety guard: only api + postgres + web may resolve ──────────
-# postgres is the bundled development database (profile local-db, internal
-# network only, data in the named pgdata volume — never deleted by this
-# script). Redis and every other optional service must not resolve.
-cd docker
-services="$(compose config --services | sort | tr '\n' ' ' | sed 's/ $//')"
-[ "$services" = "api postgres web" ] \
-  || fail "compose would start unexpected services: '$services' (expected 'api postgres web' — check COMPOSE_PROFILES=local-db in $ENV_FILE)"
-
-# ── 4. Build + start (api and web only, never postgres/redis) ───────────────
-# Sequential builds: the VPS has 2 vCPUs and hosts another live website, so
-# never build both images in parallel (no CPU/RAM spike).
-export COMPOSE_PARALLEL_LIMIT=1
-log "building api image for $SHA"
-compose build api
-log "building web image for $SHA"
-compose build web
-# Fail fast on GCS credential readability BEFORE touching the running stack:
-# a one-off api container (fully merged config: ro bind mount + group_add,
-# no dependencies, entrypoint overridden) must be able to read the key as the
-# non-root app user. Prints nothing about the credential itself.
-log "verifying GCS credential is readable inside the api container"
-compose run --rm --no-deps --entrypoint "" api \
-  sh -c 'test -r "$GOOGLE_APPLICATION_CREDENTIALS"' \
-  || fail "GCS credential not readable by the api container — check owner leadpro:leadpro, mode 640, and GCS_CREDENTIAL_GID (leadpro's numeric primary gid) in $ENV_FILE"
-# Fail fast on object-volume ownership BEFORE touching the running stack: the
-# new image's app user must own and be able to write the object root. A uid
-# change of the image (Dockerfile.api APP_UID / APP_GID) therefore stops here —
-# with the running api untouched — until the one-time ownership migration of
-# the volume (docker/scripts/migrate-object-ownership.sh) has been performed.
-log "verifying the object volume is owned and writable by the api image's app user"
-compose run --rm --no-deps --entrypoint "" api \
-  sh -c 'test -d /data/objects && test -O /data/objects && test -w /data/objects' \
-  || fail "object root /data/objects is not owned/writable by the api image's app user — run the ownership migration first (docker/scripts/migrate-object-ownership.sh)"
-
-# Explicit safe startup order: bring postgres up FIRST and block until its
-# healthcheck passes (--wait exits non-zero on failure, aborting the deploy).
-# An already-running healthy postgres is a no-op — app deployments never
-# rebuild/recreate the postgres container and never touch the pgdata volume.
-log "ensuring postgres is up and healthy"
-compose up -d --wait --wait-timeout 120 postgres
-log "starting api + web"
-compose up -d --no-deps api web
-
-# ── 5. Health checks through the loopback gateway ───────────────────────────
+# ── Failure path (one place for every failure after the checkout) ──────────
+# STAGE says how far the run got: "checkout" (only HEAD moved), "images"
+# (at least one image was rebuilt: the :latest tags may point at the new
+# commit), "stack" (containers were (re)started). Before the stack was
+# touched the running containers are still the previous ones. In every case
+# the host is brought back to the previous known-good commit: HEAD only for
+# "checkout"; otherwise the existing rollback (rebuild the previous images,
+# restart api/web, health) — so HEAD = current-deploy.sha and the :latest tags
+# match the running containers again. NO_AUTO_ROLLBACK=1 keeps the old
+# behaviour (nothing undone, for inspection). Always exits non-zero.
+STAGE=checkout
 check_health() {
   curl -fsS --max-time 5 "$HEALTH_URL/healthz"      >/dev/null \
   && curl -fsS --max-time 5 "$HEALTH_URL/api/healthz" >/dev/null \
@@ -149,6 +156,99 @@ wait_healthy() {
   return 0
 }
 
+step_failed() {  # <description> <exit status>
+  if [ "$2" = 124 ] || [ "$2" = 137 ]; then echo "[deploy] ERROR: $1 TIMED OUT (bounded step, status $2)" >&2
+  else echo "[deploy] ERROR: $1 failed (status $2)" >&2; fi
+}
+
+deploy_failed() {  # <reason>
+  trap - ERR
+  echo "[deploy] ERROR: deployment of $SHA FAILED at stage '$STAGE': $1" >&2
+  if [ "$STAGE" = stack ]; then
+    compose ps --format 'table {{.Name}}\t{{.Status}}\t{{.Ports}}' >&2 || true
+    compose logs --tail 25 api web >&2 || true
+  fi
+  if [ "${NO_AUTO_ROLLBACK:-0}" = "1" ]; then
+    echo "[deploy] NO_AUTO_ROLLBACK=1 — nothing undone (HEAD stays at $SHA) — manual intervention required" >&2
+    exit 1
+  fi
+  if [ -z "$PREV_GOOD" ] || [ "$PREV_GOOD" = "$SHA" ]; then
+    echo "[deploy] no previous known-good commit recorded — manual intervention required" >&2
+    echo "[deploy] manual rollback: bash docker/scripts/deploy-vps.sh <known-good-sha> $BRANCH" >&2
+    exit 1
+  fi
+  cd "$APP_DIR"
+  git -c advice.detachedHead=false checkout --quiet --detach "$PREV_GOOD"
+  if [ "$STAGE" = checkout ]; then
+    echo "[deploy] nothing was built or started: checkout restored to $PREV_GOOD (running stack unchanged) — deployment of $SHA still FAILED" >&2
+    exit 1
+  fi
+  echo "[deploy] attempting rollback to previous known-good $PREV_GOOD" >&2
+  cd docker
+  # Rollback rebuilds/restarts ONLY the application (api/web) at the previous
+  # SHA. The same postgres container and pgdata volume are kept — database
+  # contents are never reset, restored, or rolled back automatically.
+  local rc=0
+  bcompose "$T_BUILD_API" build api >&2 || { rc=$?; step_failed "rollback: build api" "$rc"; }
+  [ "$rc" = 0 ] && { bcompose "$T_BUILD_WEB" build web >&2 || { rc=$?; step_failed "rollback: build web" "$rc"; }; }
+  [ "$rc" = 0 ] && { bcompose "$T_UP" up -d --wait --wait-timeout 120 postgres >&2 || { rc=$?; step_failed "rollback: postgres up" "$rc"; }; }
+  [ "$rc" = 0 ] && { bcompose "$T_UP" up -d --no-deps api web >&2 || { rc=$?; step_failed "rollback: api/web up" "$rc"; }; }
+  if [ "$rc" = 0 ] && wait_healthy; then
+    echo "[deploy] rollback to $PREV_GOOD is healthy — deployment of $SHA still FAILED" >&2
+  else
+    echo "[deploy] rollback to $PREV_GOOD ALSO failed or unhealthy — manual intervention required" >&2
+  fi
+  exit 1
+}
+
+# ── 3. Compose safety guard: only api + postgres + web may resolve ──────────
+# postgres is the bundled development database (profile local-db, internal
+# network only, data in the named pgdata volume — never deleted by this
+# script). Redis and every other optional service must not resolve.
+cd docker
+services="$(compose config --services | sort | tr '\n' ' ' | sed 's/ $//')" || deploy_failed "compose config failed"
+[ "$services" = "api postgres web" ] \
+  || deploy_failed "compose would start unexpected services: '$services' (expected 'api postgres web' — check COMPOSE_PROFILES=local-db in $ENV_FILE)"
+
+# ── 4. Build + start (api and web only, never postgres/redis) ───────────────
+# Sequential builds: the VPS has 2 vCPUs and hosts another live website, so
+# never build both images in parallel (no CPU/RAM spike).
+export COMPOSE_PARALLEL_LIMIT=1
+rc=0
+STAGE=images
+log "building api image for $SHA"
+bcompose "$T_BUILD_API" build api || { rc=$?; step_failed "build api" "$rc"; deploy_failed "api image build"; }
+log "building web image for $SHA"
+bcompose "$T_BUILD_WEB" build web || { rc=$?; step_failed "build web" "$rc"; deploy_failed "web image build"; }
+# Fail fast on GCS credential readability BEFORE touching the running stack:
+# a one-off api container (fully merged config: ro bind mount + group_add,
+# no dependencies, entrypoint overridden) must be able to read the key as the
+# non-root app user. Prints nothing about the credential itself.
+log "verifying GCS credential is readable inside the api container"
+bcompose "$T_RUN" run --rm --no-deps --entrypoint "" api \
+  sh -c 'test -r "$GOOGLE_APPLICATION_CREDENTIALS"' \
+  || { rc=$?; step_failed "GCS credential check" "$rc"; deploy_failed "GCS credential not readable by the api container — check owner leadpro:leadpro, mode 640, and GCS_CREDENTIAL_GID (leadpro's numeric primary gid) in $ENV_FILE"; }
+# Fail fast on object-volume ownership BEFORE touching the running stack: the
+# new image's app user must own and be able to write the object root. A uid
+# change of the image (Dockerfile.api APP_UID / APP_GID) therefore stops here —
+# with the running api untouched — until the one-time ownership migration of
+# the volume (docker/scripts/migrate-object-ownership.sh) has been performed.
+log "verifying the object volume is owned and writable by the api image's app user"
+bcompose "$T_RUN" run --rm --no-deps --entrypoint "" api \
+  sh -c 'test -d /data/objects && test -O /data/objects && test -w /data/objects' \
+  || { rc=$?; step_failed "object volume ownership check" "$rc"; deploy_failed "object root /data/objects is not owned/writable by the api image's app user — run the ownership migration first (docker/scripts/migrate-object-ownership.sh)"; }
+
+# Explicit safe startup order: bring postgres up FIRST and block until its
+# healthcheck passes (--wait exits non-zero on failure, aborting the deploy).
+# An already-running healthy postgres is a no-op — app deployments never
+# rebuild/recreate the postgres container and never touch the pgdata volume.
+STAGE=stack
+log "ensuring postgres is up and healthy"
+bcompose "$T_UP" up -d --wait --wait-timeout 120 postgres || { rc=$?; step_failed "postgres up" "$rc"; deploy_failed "postgres did not become healthy"; }
+log "starting api + web"
+bcompose "$T_UP" up -d --no-deps api web || { rc=$?; step_failed "api/web up" "$rc"; deploy_failed "api/web did not start"; }
+
+# ── 5. Health checks through the loopback gateway ───────────────────────────
 if wait_healthy; then
   mkdir -p "$STATE_DIR"
   [ -n "$PREV_GOOD" ] && echo "$PREV_GOOD" > "$STATE_DIR/previous-deploy.sha"
@@ -161,28 +261,4 @@ fi
 
 # ── 6. Failure path: report, attempt one rollback, still exit non-zero ──────
 echo "[deploy] ERROR: health checks FAILED for $SHA" >&2
-compose ps --format 'table {{.Name}}\t{{.Status}}\t{{.Ports}}' >&2 || true
-compose logs --tail 25 api web >&2 || true
-
-if [ -n "$PREV_GOOD" ] && [ "$PREV_GOOD" != "$SHA" ] && [ "${NO_AUTO_ROLLBACK:-0}" != "1" ]; then
-  echo "[deploy] attempting rollback to previous known-good $PREV_GOOD" >&2
-  cd "$APP_DIR"
-  git -c advice.detachedHead=false checkout --quiet --detach "$PREV_GOOD"
-  cd docker
-  # Rollback rebuilds/restarts ONLY the application (api/web) at the previous
-  # SHA. The same postgres container and pgdata volume are kept — database
-  # contents are never reset, restored, or rolled back automatically.
-  compose build api >&2
-  compose build web >&2
-  compose up -d --wait --wait-timeout 120 postgres >&2
-  compose up -d --no-deps api web >&2
-  if wait_healthy; then
-    echo "[deploy] rollback to $PREV_GOOD is healthy — deployment of $SHA still FAILED" >&2
-  else
-    echo "[deploy] rollback to $PREV_GOOD ALSO unhealthy — manual intervention required" >&2
-  fi
-else
-  echo "[deploy] no previous known-good commit recorded — manual intervention required" >&2
-  echo "[deploy] manual rollback: bash docker/scripts/deploy-vps.sh <known-good-sha> $BRANCH" >&2
-fi
-exit 1
+deploy_failed "health checks failed"
