@@ -176,16 +176,18 @@ describe("B25 C10 — late and out-of-band SDK stream events (fake SDK stream, i
     const rs = streams[0];
     const ended = once(rs, "end");
     rs.emit("response", {});
-    rs.end(Buffer.from("abcd"));
+    rs.write(Buffer.from("ab"));
+    rs.end(Buffer.from("cd"));
     await ended;
     await settle();
-    expect(o.bytes).toBe(4);
+    expect(o.bytes).toBe(2); // B25 Correction 11: the final chunk is held back until a clean close
     expect(o.ended).toBe(false); // 'end' alone never completes the read
     rs.destroy(mismatch());
     await settle();
     expect(o.error?.code).toBe("STORAGE_UNAVAILABLE");
     expect(o.error?.causeInfo?.code).toBe("CONTENT_DOWNLOAD_MISMATCH");
     expect(o.ended).toBe(false);
+    expect(o.bytes).toBe(2); // ...and dropped with the failure
   });
 
   it("an error emitted on the SDK stream between its 'end' and its auto-close also fails the read", async () => {
@@ -200,17 +202,19 @@ describe("B25 C10 — late and out-of-band SDK stream events (fake SDK stream, i
     expect(o.ended).toBe(false);
   });
 
-  it("a clean read ends the output only once the SDK stream has closed", async () => {
+  it("a clean read ends the output (and releases its final chunk) only once the SDK stream has closed", async () => {
     const { out, streams } = await open(() => new PassThrough({ autoDestroy: false }));
     const o = observe(out);
     const rs = streams[0];
     rs.emit("response", {});
-    rs.end(Buffer.from("abcd"));
+    rs.write(Buffer.from("ab"));
+    rs.end(Buffer.from("cd"));
     await settle();
-    expect(o.bytes).toBe(4);
+    expect(o.bytes).toBe(2); // B25 Correction 11: "cd" is held back until the clean close
     expect(o.ended).toBe(false);
     rs.destroy();
     await settle();
+    expect(o.bytes).toBe(4);
     expect(o.ended).toBe(true);
     expect(o.error).toBeNull();
   });

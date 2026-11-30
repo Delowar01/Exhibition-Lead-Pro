@@ -997,7 +997,9 @@ export async function locateCopies(row: StorageObjectRow): Promise<LocatedCopy[]
  * natively written GCS object) is verified against the inventory size / digest
  * while it streams; the filesystem driver authenticates its own envelope. A
  * row with no stored digest (pre-B25 legacy object not yet copied + verified)
- * streams on provider-level integrity only.
+ * streams on provider-level integrity only; the GCS driver withholds its final
+ * chunk until the SDK's own end-of-download check has passed (B25 Correction 11),
+ * so a provider-reported mismatch truncates the transfer instead of completing it.
  */
 function verifiedStream(row: StorageObjectRow, copy: LocatedCopy, source: Readable): Readable {
   const expected = { sizeBytes: row.sizeBytes, sha256: row.sha256 };

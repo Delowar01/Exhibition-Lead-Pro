@@ -279,6 +279,25 @@ async function run() {
     say(`target objects=${t.files().length} tmp_files=${JSON.stringify(t.tmpFiles())}`);
     t.remove();
     say("ALIVE after a copy run with a download mismatch");
+  } else if (scenario === "sdk-hash-ok-immediate-consumer" || scenario === "sdk-mismatch-immediate-consumer") {
+    // B25 C11 — a consumer attached at once (no I/O of its own first), like routes/files.ts once its file-name
+    // lookup is done. The SDK passes every byte through before its end-of-download x-goog-hash check decides; the
+    // driver releases the final chunk only after the SDK stream closed cleanly, so a mismatching body can never
+    // reach the consumer complete — only truncated, ending in the SDK's error — while a matching one is exact.
+    const s = await open(scenario === "sdk-hash-ok-immediate-consumer" ? "small-sdkhash" : "small-sdkmismatch");
+    const k = sink();
+    let ended = false;
+    s.stream.once("end", () => (ended = true));
+    let verdict: string;
+    try {
+      await pipeline(s.stream, k.w);
+      verdict = "completed";
+    } catch (e) {
+      verdict = `rejected ${errLine(e)}`;
+    }
+    const d = k.done();
+    say(`immediate consumer ${verdict} bytes=${d.n} complete=${d.n === SMALL.length} sha_match=${d.sha === smallSha} ended=${ended}`);
+    say("ALIVE after an immediate consumer");
   } else if (scenario === "fs-corrupt-late-consumer") {
     // B25 C10 — the filesystem driver's read stream has the same window: a small object that fails
     // authentication (here: one ciphertext byte flipped on the volume) is rejected before a consumer that

@@ -12,7 +12,8 @@
 //   • a copy that grows beyond the expected size is refused immediately.
 // Rows without a stored digest (pre-B25 legacy objects not yet copied and
 // verified) are streamed on provider-level integrity only — documented in
-// docs/B25_OBJECT_STORAGE.md.
+// docs/B25_OBJECT_STORAGE.md; the GCS driver applies the same hold-back to the
+// SDK's own end-of-download check (B25 Correction 11, storage/gcs-driver.ts).
 // =============================================================================
 import { createHash } from "node:crypto";
 import { Transform, type TransformCallback } from "node:stream";

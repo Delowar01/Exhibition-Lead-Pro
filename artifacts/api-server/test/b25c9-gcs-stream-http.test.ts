@@ -284,13 +284,15 @@ run(`B25 C9 — HTTP route proof: GET/HEAD /api/files/:id through a real API wir
     await aliveC10();
   }, 30_000);
 
-  it("C10: ten concurrent GETs + ten HEADs of a small pre-B25 legacy object WITHOUT an inventory digest whose download fails the SDK's check: the API stays alive", async () => {
+  it("C10/C11: ten concurrent GETs + ten HEADs of a small pre-B25 legacy object WITHOUT an inventory digest whose download fails the SDK's check: never a complete response; the API stays alive", async () => {
     const id = await seedLegacySmall("small-sdkmismatch", false);
     const rs = await Promise.all([...Array.from({ length: 10 }, () => request("GET", `/api/files/${id}`)), ...Array.from({ length: 10 }, () => request("HEAD", `/api/files/${id}`))]);
-    // Only survival is asserted. Without a digest the bytes stream on provider-level integrity only
-    // (docs/B25_OBJECT_STORAGE.md) and the SDK's verdict arrives after the last byte: once Content-Length is
-    // satisfied a client can already hold the mismatching body (pre-existing; unchanged by Correction 10).
     expect(rs).toHaveLength(20);
+    // Without a digest the bytes stream on provider-level integrity only (docs/B25_OBJECT_STORAGE.md): the SDK's
+    // verdict arrives after the last byte. B25 Correction 11 — the driver releases its final chunk only after the
+    // SDK stream closed cleanly, so a mismatch can never satisfy Content-Length: every GET is truncated (before
+    // C11, 8 of 10 ended normally with all 16384 wrong bytes).
+    for (const r of rs.slice(0, 10)) expect(r.ended && r.bytes === SMALL).toBe(false);
     await new Promise((res) => setTimeout(res, 1000));
     await aliveC10();
   }, 30_000);

@@ -106,7 +106,7 @@ export class GcsStorageDriver implements StorageDriver {
    * nobody owns and the process terminates (reproduced with the eb2edb0 driver and with the deferred-
    * close fix alike: a single 500 on a media read is enough). Without SDK auto-retry a 5xx reaches the
    * driver as an ordinary stream error; getStream re-opens the stream itself, bounded and only while no
-   * byte has been delivered (READ_ATTEMPTS), so transient provider errors keep the former resilience.
+   * byte has been received (READ_ATTEMPTS), so transient provider errors keep the former resilience.
    * Metadata, uploads, deletes and the readiness probe keep the SDK's retries (non-stream request
    * paths). The read client reuses the primary client's credentials and endpoint; it is not a second
    * credential or configuration source.
@@ -272,6 +272,15 @@ export class GcsStorageDriver implements StorageDriver {
       // an attempt a re-open has replaced — is absorbed here: it never crashes and never reaches the consumer.
       let settled = false;
       let ended = false;
+      // B25 Correction 11 — the most recent chunk is HELD BACK and released only when this attempt settles
+      // cleanly (the 'close' handler below), mirroring VerifyingStream (storage/verify.ts). The SDK's own
+      // integrity check (x-goog-hash → CONTENT_DOWNLOAD_MISMATCH) runs only after the last byte has passed
+      // through it; a driver that forwarded every chunk at once had by then handed its consumer the whole,
+      // wrong body, and for a row without an inventory digest (no VerifyingStream in front) a route that sets
+      // Content-Length completed a 200 with those bytes. Held back, a provider failure can only truncate the
+      // transfer: the held chunk is dropped on any error, premature close or limit breach. Memory stays
+      // bounded to one chunk plus `out`'s own buffer; `out`'s backpressure pauses the SDK stream as pipe() did.
+      let held: Buffer | null = null;
       rs.once("response", () => {
         responded = true;
         if (stopRequested) setImmediate(stopSource);
@@ -280,20 +289,31 @@ export class GcsStorageDriver implements StorageDriver {
         if (settled) return;
         settled = true;
         responded = true;
-        // Bounded re-open on a transient provider error, only while nothing has been delivered and the
-        // consumer is still there (replaces the SDK's own stream retry, which is what crashes).
+        held = null;
+        // Bounded re-open on a transient provider error, only while nothing has been received (so nothing
+        // has been released to the consumer either) and the consumer is still there (replaces the SDK's own
+        // stream retry, which is what crashes).
         if (emitted === 0 && !stopRequested && !out.destroyed && attempt < READ_ATTEMPTS && isTransientReadError(err)) {
-          rs.unpipe(out);
           retryTimer = setTimeout(start, READ_RETRY_DELAY_MS * attempt);
           return;
         }
         fail(mapGcsError(err));
       });
       rs.on("data", (chunk: Buffer) => {
+        // a settled attempt (failed, re-opened, completed) or a consumer that is gone receives nothing more
+        if (settled || out.destroyed) return;
         emitted += chunk.length;
         if (opts.maxBytes !== undefined && emitted > opts.maxBytes) {
+          held = null;
           requestStop();
           fail(new StorageError("STORAGE_TOO_LARGE"));
+          return;
+        }
+        const previous = held;
+        held = chunk;
+        if (previous && !out.write(previous)) {
+          rs.pause();
+          out.once("drain", () => rs.resume());
         }
       });
       rs.once("end", () => {
@@ -302,16 +322,21 @@ export class GcsStorageDriver implements StorageDriver {
       // `out` ends only once the SDK stream has CLOSED after a clean 'end' (the SDK's read stream closes
       // right after its end), never on 'end' alone: an error raised between 'end' and 'close' fails the read
       // instead of completing it, and a stream that closes without ending is a failure, never a short object.
+      // The held-back final chunk is released here and nowhere else (B25 Correction 11).
       rs.once("close", () => {
         if (settled) return;
         settled = true;
+        const last = held;
+        held = null;
         if (ended && !rs.errored) {
-          if (!out.destroyed) out.end();
+          if (!out.destroyed) {
+            if (last) out.write(last);
+            out.end();
+          }
           return;
         }
         fail(new StorageError("STORAGE_UNAVAILABLE", "provider stream closed before its end", undefined, "PREMATURE_CLOSE"));
       });
-      rs.pipe(out, { end: false });
     };
     out.on("close", requestStop);
     start();

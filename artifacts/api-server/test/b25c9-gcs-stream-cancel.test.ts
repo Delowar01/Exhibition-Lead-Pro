@@ -127,8 +127,13 @@ describe(`B25 C9 — GCS read stream closed before the provider responds (child 
     // surfaces no error (observed on Node 22 / 24.13 / 24.21 with the eb2edb0 driver and with the fix). The
     // driver holds no socket meanwhile (only the stdio pipes are active). Bounding the stall is the consumer's
     // job: routes/files.ts tears the stream down when the response closes (client abort / proxy read timeout).
+    // B25 Correction 11: the driver holds back the most recent chunk until the SDK stream closes cleanly, and a
+    // stalled stream never does — the consumer observes the stall with that final chunk still withheld (the
+    // stand-in's 4 KiB usually arrive as one chunk: bytes=0).
     const r = await child("midfail");
-    expect(r.out).toMatch(/^STALL bytes=4096 after=3000ms destroyed=false$/m);
+    const stall = /^STALL bytes=(\d+) after=3000ms destroyed=false$/m.exec(r.out);
+    expect(stall, r.out).not.toBeNull();
+    expect(Number(stall![1])).toBeLessThan(4096);
     expect(r.out).toContain('active resources while stalled: ["PipeWrap","PipeWrap"]');
     expect(r.out).toContain("source[midfail]: media_attempts=[200] aborted=1 completed=0");
     expect(r.out).toContain('active resources after destroy: ["PipeWrap","PipeWrap"]');

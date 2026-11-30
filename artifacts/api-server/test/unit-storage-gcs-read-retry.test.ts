@@ -138,12 +138,15 @@ describe("B25 C9 — read re-open with a fake client and fake timers", () => {
     const out = await open();
     const o = observe(out);
     streams[0].emit("response", {});
+    // two chunks: the first is released, the second is held back (B25 Correction 11)
     streams[0].write(Buffer.from("ab"));
+    streams[0].write(Buffer.from("cd"));
     await ticks();
     expect(o.bytes).toBe(2);
     streams[0].emit("error", transient(503));
     await ticks();
     expect(o.error?.code).toBe("STORAGE_UNAVAILABLE");
+    expect(o.bytes).toBe(2); // the held-back chunk is dropped with the failure
     vi.advanceTimersByTime(10_000);
     expect(streams).toHaveLength(1);
   });
