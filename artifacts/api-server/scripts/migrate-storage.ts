@@ -2,7 +2,7 @@
 // Batch 25 — legacy Google Cloud Storage → filesystem object migration command.
 //
 //   pnpm --filter @workspace/api-server run migrate-storage -- --dry-run
-//   pnpm --filter @workspace/api-server run migrate-storage -- --copy [--concurrency 4] [--batch 200] [--recheck] [--source-idle-seconds 60]
+//   pnpm --filter @workspace/api-server run migrate-storage -- --copy [--concurrency 4] [--batch 200] [--recheck] [--source-idle-seconds 60] [--retry-budget-seconds 1800]
 //   pnpm --filter @workspace/api-server run migrate-storage -- --verify
 //   ... [--out <summary.json>]
 //
@@ -25,7 +25,8 @@
 // A run that stops without settling (its event loop drained) exits 1, never 0.
 // --copy bounds every source transfer: one that delivers nothing for
 // --source-idle-seconds (default 60) fails its attempt; rows that stalled while
-// other copies were in flight are copied again, alone, at the end of the run.
+// other copies were in flight are copied again, alone, at the end of the run,
+// within --retry-budget-seconds (default 1800; 0 = no retry pass).
 //
 // Required environment: DATABASE_URL, OBJECT_STORAGE_DRIVER=fs,
 // OBJECT_STORAGE_FS_ROOT, OBJECT_STORAGE_ENCRYPTION_KEY (target) and, for
@@ -39,13 +40,13 @@ import { pool } from "@workspace/db";
 import { config } from "../src/config.js";
 import { logger } from "../src/lib/logger.js";
 import { OBJECT_LIMITS } from "../src/services/storage.service.js";
-import { SOURCE_IDLE_MS, runMigration, type MigrationMode } from "../src/storage/migration.js";
+import { RETRY_BUDGET_MS, SOURCE_IDLE_MS, runMigration, type MigrationMode } from "../src/storage/migration.js";
 import { guardUnsettledExit, openMigrationDrivers, reportMigrationFailure } from "../src/storage/migration-cli.js";
 import { dbInventoryAdapter, discoverLegacyReferences } from "../src/storage/migration-db.js";
 
 function usage(msg?: string): never {
   if (msg) console.error(`error: ${msg}`);
-  console.error("usage: migrate-storage --dry-run | --copy | --verify [--concurrency N] [--batch N] [--recheck] [--source-idle-seconds N] [--out file.json]");
+  console.error("usage: migrate-storage --dry-run | --copy | --verify [--concurrency N] [--batch N] [--recheck] [--source-idle-seconds N] [--retry-budget-seconds N] [--out file.json]");
   console.error("  --dry-run  read-only: discover, attribute, group duplicates and plan (no inventory or object writes)");
   console.error("  --copy     the only mutating mode: register, copy, verify, flip rows to the target driver");
   console.error("  --verify   read-only: prove migrated objects match the inventory; report unregistered / unmigrated rows");
@@ -62,6 +63,7 @@ async function main(): Promise<number> {
       batch: { type: "string" },
       recheck: { type: "boolean", default: false },
       "source-idle-seconds": { type: "string" },
+      "retry-budget-seconds": { type: "string" },
       out: { type: "string" },
     },
     strict: true,
@@ -75,6 +77,8 @@ async function main(): Promise<number> {
   if (!Number.isInteger(batch) || batch < 1 || batch > 5000) usage("--batch must be 1..5000");
   const idleSeconds = values["source-idle-seconds"] !== undefined ? Number(values["source-idle-seconds"]) : SOURCE_IDLE_MS / 1000;
   if (!Number.isInteger(idleSeconds) || idleSeconds < 5 || idleSeconds > 3600) usage("--source-idle-seconds must be 5..3600");
+  const retryBudgetSeconds = values["retry-budget-seconds"] !== undefined ? Number(values["retry-budget-seconds"]) : RETRY_BUDGET_MS / 1000;
+  if (!Number.isInteger(retryBudgetSeconds) || retryBudgetSeconds < 0 || retryBudgetSeconds > 86400) usage("--retry-budget-seconds must be 0..86400");
 
   if (config.objectStorage.driver !== "fs") usage(`the migration target must be the filesystem driver (OBJECT_STORAGE_DRIVER=fs); current driver: ${config.objectStorage.driver}`);
   if (config.objectStorage.legacyDelete) usage("OBJECT_STORAGE_LEGACY_DELETE must be off while migrating");
@@ -96,6 +100,7 @@ async function main(): Promise<number> {
     batchSize: batch,
     recheckMigrated: values.recheck,
     sourceIdleMs: idleSeconds * 1000,
+    retryBudgetMs: retryBudgetSeconds * 1000,
     log: (event, data) => {
       if (event === "migration.item") {
         if (data.status !== "already" && data.status !== "verified") logger.info(data, event);

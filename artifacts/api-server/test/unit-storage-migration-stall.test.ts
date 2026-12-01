@@ -21,7 +21,7 @@ import type { InsertStorageObject, StorageObjectRow } from "@workspace/db";
 import { StorageError, readAll, type ObjectHead, type ObjectStream, type PutOptions, type PutResult, type StorageDriver } from "../src/storage/contract.js";
 import { FsStorageDriver } from "../src/storage/fs-driver.js";
 import { tenantKey, type StorageKind } from "../src/storage/keys.js";
-import { SOURCE_IDLE_MS, runMigration, type InventoryAdapter, type MigrationCandidate, type MigrationSummary } from "../src/storage/migration.js";
+import { RETRY_BUDGET_MS, SOURCE_IDLE_MS, runMigration, type InventoryAdapter, type MigrationCandidate, type MigrationSummary } from "../src/storage/migration.js";
 
 const LIMITS: Record<StorageKind, number> = { document: 1 << 20, export: 1 << 20, report: 1 << 20, scan_image: 1 << 20, branding_logo: 1 << 20 };
 const IDLE = 1000;
@@ -46,6 +46,21 @@ const slowSteady = () => {
   };
   setTimeout(tick, 40);
   return s;
+};
+
+/** 1 MiB in 64 KiB chunks, honouring backpressure: far more than the stream buffers hold, so it ends only if read. */
+const LARGE_TOTAL = 1024 * 1024;
+const largeBackpressured = () => {
+  let sent = 0;
+  return new Readable({
+    read() {
+      while (sent < LARGE_TOTAL) {
+        sent += 64 * 1024;
+        if (!this.push(Buffer.alloc(64 * 1024, 7))) return;
+      }
+      this.push(null);
+    },
+  });
 };
 
 /** Legacy source whose streams the test shapes per key and attempt; records every stream it handed out. */
@@ -80,6 +95,7 @@ const shapes: Record<string, (attempt: number) => Readable> = {
   "gs://b/stalled-mid-body": stalledMidBody,
   "gs://b/silent": () => new PassThrough(), // nothing at all, ever (no response)
   "gs://b/slow-steady": slowSteady,
+  "gs://b/large": largeBackpressured,
   // the collateral case: stalled while other copies were in flight, healthy when copied again alone
   "gs://b/stalled-once": (attempt) => (attempt === 1 ? stalledMidBody() : Readable.from([HEALTHY])),
   // the source's own failure (e.g. the SDK's checksum failure) still reaches the copy unchanged through the bound
@@ -153,13 +169,14 @@ describe("migrate-storage --copy — stalled source transfers are bounded, detac
   it("all shapes in flight together: healthy, slow-but-steady and stalled-once rows are copied; stalled and silent rows fail with TRANSFER_STALLED after one retry; a source error keeps its code and reason; summary, no temporary file", async () => {
     const source = new ShapedSource(shapes);
     const { rows, adapter } = inventory();
-    const keys = Object.keys(shapes);
+    const keys = Object.keys(shapes).filter((k) => k !== "gs://b/large");
     const started = Date.now();
     const summary = await runMigration({ mode: "copy", source, target, inventory: adapter, discover: async () => ({ candidates: keys.map((k, i) => candidate(k, i + 1)), unattributable: 0 }), limits: LIMITS, concurrency: keys.length, sourceIdleMs: IDLE, newId });
     expect(Date.now() - started).toBeLessThan(IDLE * 3 + 5000); // one concurrent pass + two lone retries of one idle period each
     expect(summary.complete).toBe(false);
     expect(summary.processed).toBe(6);
     expect(summary.retried).toBe(3); // stalled-mid-body, silent, stalled-once
+    expect(summary.retrySkipped).toBe(0); // the derived budget (3 rows × 1 s) covers one lone retry each
     expect(summary.counts.copied).toBe(3);
     expect(summary.counts.failed).toBe(3);
     expect(summary.problems).toHaveLength(3); // each row counted once, with its final outcome
@@ -185,7 +202,7 @@ describe("migrate-storage --copy — stalled source transfers are bounded, detac
     expect(back.equals(HEALTHY)).toBe(true);
   }, 30_000);
 
-  it("a target that refuses the write before reading anything: the source is drained to its end (not torn down, not left open), the row fails with the target's code", async () => {
+  it("a target that refuses the write before reading anything: the source — 1 MiB, far beyond the stream buffers — is drained to its end (not torn down, not left open), the row fails with the target's code", async () => {
     class RefusingTarget extends FsStorageDriver {
       override async put(_key: string, _src: Readable | Buffer, _opts: PutOptions & { allowOverwrite?: boolean }): Promise<PutResult> {
         throw new StorageError("STORAGE_CONFLICT");
@@ -194,12 +211,15 @@ describe("migrate-storage --copy — stalled source transfers are bounded, detac
     const refusing = new RefusingTarget({ root, key: randomBytes(32) });
     const source = new ShapedSource(shapes);
     const { rows, adapter } = inventory();
-    const summary = await runMigration({ mode: "copy", source, target: refusing, inventory: adapter, discover: async () => ({ candidates: [candidate("gs://b/slow-steady", 1)], unattributable: 0 }), limits: LIMITS, sourceIdleMs: IDLE, newId });
-    expect(outcomeOf(summary, rows)("gs://b/slow-steady").result).toBe("failed:STORAGE_CONFLICT:-");
-    const handed = source.handed.get("gs://b/slow-steady")![0];
+    const summary = await runMigration({ mode: "copy", source, target: refusing, inventory: adapter, discover: async () => ({ candidates: [candidate("gs://b/large", 1)], unattributable: 0 }), limits: { ...LIMITS, export: 2 << 20 }, sourceIdleMs: IDLE, newId });
+    expect(outcomeOf(summary, rows)("gs://b/large").result).toBe("failed:STORAGE_CONFLICT:-");
+    const handed = source.handed.get("gs://b/large")![0];
     const t = Date.now();
-    while (!handed.readableEnded && Date.now() - t < 3000) await new Promise((r) => setTimeout(r, 10));
+    // well inside the 1 s idle bound: without the release the source sits paused at its buffers until the bound
+    // detaches it, never ended
+    while (!handed.readableEnded && Date.now() - t < 600) await new Promise((r) => setTimeout(r, 10));
     expect(handed.readableEnded).toBe(true); // drained to its end: the provider connection is released cleanly
+    expect(handed.destroyed).toBe(true); // ended normally (auto-destroy after end), not torn down mid-transfer
   }, 30_000);
 
   it("the source read-back of the adopt path (a target object already exists) is bounded the same way, and the row is never adopted on an unproven source", async () => {
@@ -217,6 +237,34 @@ describe("migrate-storage --copy — stalled source transfers are bounded, detac
     expect(rows.get(id)!.driver).toBe("gcs");
   }, 30_000);
 
+  it("the lone retry pass is bounded: within a 1.5 s budget two of three stalled rows are retried, the third keeps its TRANSFER_STALLED failure without a retry, and the run reaches its summary", async () => {
+    const stalledShapes: Record<string, (attempt: number) => Readable> = { "gs://b/stall-a": stalledMidBody, "gs://b/stall-b": stalledMidBody, "gs://b/stall-c": () => new PassThrough() };
+    const source = new ShapedSource(stalledShapes);
+    const { rows, adapter } = inventory();
+    const keys = Object.keys(stalledShapes);
+    const started = Date.now();
+    const summary = await runMigration({ mode: "copy", source, target, inventory: adapter, discover: async () => ({ candidates: keys.map((k, i) => candidate(k, i + 1)), unattributable: 0 }), limits: LIMITS, concurrency: 3, sourceIdleMs: IDLE, retryBudgetMs: 1500, newId });
+    const elapsed = Date.now() - started;
+    expect(summary.retried).toBe(2); // retries start at ~0 s and ~1 s into the pass; the third would start at ~2 s
+    expect(summary.retrySkipped).toBe(1);
+    expect(summary.counts.failed).toBe(3);
+    expect(summary.problems.map((p) => `${p.status}:${p.code}:${p.reason}`)).toEqual(Array(3).fill("failed:STORAGE_UNAVAILABLE:TRANSFER_STALLED"));
+    const outcome = outcomeOf(summary, rows);
+    for (const k of keys) expect(outcome(k).driver).toBe("gcs");
+    expect(source.handed.get("gs://b/stall-c")).toHaveLength(1); // the last row by id was not retried
+    expect(elapsed).toBeLessThan(IDLE + 1500 + IDLE + 2000); // first pass + budget + at most one retry in flight
+  }, 30_000);
+
+  it("a retry budget of 0 disables the lone retry pass: stalled rows fail at once with TRANSFER_STALLED", async () => {
+    const source = new ShapedSource({ "gs://b/stall-a": stalledMidBody });
+    const { adapter } = inventory();
+    const summary = await runMigration({ mode: "copy", source, target, inventory: adapter, discover: async () => ({ candidates: [candidate("gs://b/stall-a", 1)], unattributable: 0 }), limits: LIMITS, sourceIdleMs: IDLE, retryBudgetMs: 0, newId });
+    expect(summary.retried).toBe(0);
+    expect(summary.retrySkipped).toBe(1);
+    expect(summary.problems.map((p) => p.reason)).toEqual(["TRANSFER_STALLED"]);
+    expect(source.handed.get("gs://b/stall-a")).toHaveLength(1);
+  }, 30_000);
+
   it("the bound is validated: an integer from 1 s to 1 h (default 60 s, re-armed by every chunk)", async () => {
     expect(SOURCE_IDLE_MS).toBe(60_000);
     const { adapter } = inventory();
@@ -225,5 +273,15 @@ describe("migrate-storage --copy — stalled source transfers are bounded, detac
     }
     const ok = await runMigration({ mode: "copy", source: new ShapedSource(shapes), target, inventory: adapter, discover: async () => ({ candidates: [], unattributable: 0 }), limits: LIMITS, sourceIdleMs: 1000 });
     expect(ok.retried).toBe(0);
+  });
+
+  it("the retry budget is validated: an integer from 0 to 24 h (default 30 min)", async () => {
+    expect(RETRY_BUDGET_MS).toBe(30 * 60_000);
+    const { adapter } = inventory();
+    for (const bad of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 24 * 3_600_000 + 1]) {
+      await expect(runMigration({ mode: "copy", source: new ShapedSource(shapes), target, inventory: adapter, discover: async () => ({ candidates: [], unattributable: 0 }), limits: LIMITS, retryBudgetMs: bad })).rejects.toThrow(/retryBudgetMs/);
+    }
+    const ok = await runMigration({ mode: "copy", source: new ShapedSource(shapes), target, inventory: adapter, discover: async () => ({ candidates: [], unattributable: 0 }), limits: LIMITS, retryBudgetMs: 0 });
+    expect(ok.retrySkipped).toBe(0);
   });
 });

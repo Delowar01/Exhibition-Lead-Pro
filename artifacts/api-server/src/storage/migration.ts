@@ -123,6 +123,12 @@ export interface MigrationOptions {
    * (default SOURCE_IDLE_MS; an integer from SOURCE_IDLE_MIN_MS to SOURCE_IDLE_MAX_MS).
    */
   sourceIdleMs?: number;
+  /**
+   * copy mode: cap on the whole lone retry pass of stalled rows (default RETRY_BUDGET_MS; an integer from 0 to
+   * RETRY_BUDGET_MAX_MS; 0 = no retry). The budget used is min(this, stalled rows × the idle bound); a retry is
+   * started only while it lasts, and every row not retried keeps its TRANSFER_STALLED failure.
+   */
+  retryBudgetMs?: number;
   newId?: () => string;
   log?: (event: string, data: Record<string, unknown>) => void;
 }
@@ -150,6 +156,8 @@ export interface MigrationSummary {
   problems: MigrationItem[];
   /** copy mode: rows whose transfer stalled in the concurrent pass and were copied again, alone, at the end of the run. */
   retried: number;
+  /** copy mode: stalled rows the retry budget left un-retried (counted as failed / TRANSFER_STALLED). */
+  retrySkipped: number;
 }
 
 function emptyCounts(): Record<MigrationItemStatus, number> {
@@ -180,6 +188,9 @@ async function readBack(driver: StorageDriver, key: string, maxBytes: number, id
 export const SOURCE_IDLE_MS = 60_000;
 export const SOURCE_IDLE_MIN_MS = 1_000;
 export const SOURCE_IDLE_MAX_MS = 3_600_000;
+/** Default cap on the lone retry pass of --copy, and its upper limit. */
+export const RETRY_BUDGET_MS = 30 * 60_000;
+export const RETRY_BUDGET_MAX_MS = 24 * 60 * 60_000;
 
 interface BoundedSource {
   stream: Readable;
@@ -315,6 +326,9 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
   if (opts.sourceIdleMs !== undefined && !(Number.isInteger(opts.sourceIdleMs) && opts.sourceIdleMs >= SOURCE_IDLE_MIN_MS && opts.sourceIdleMs <= SOURCE_IDLE_MAX_MS)) {
     throw new Error(`sourceIdleMs must be an integer from ${SOURCE_IDLE_MIN_MS} to ${SOURCE_IDLE_MAX_MS}`);
   }
+  if (opts.retryBudgetMs !== undefined && !(Number.isInteger(opts.retryBudgetMs) && opts.retryBudgetMs >= 0 && opts.retryBudgetMs <= RETRY_BUDGET_MAX_MS)) {
+    throw new Error(`retryBudgetMs must be an integer from 0 to ${RETRY_BUDGET_MAX_MS}`);
+  }
 
   // 1. Discovery (pure) + duplicate grouping.
   const { candidates, unattributable } = await opts.discover();
@@ -361,8 +375,10 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
   };
   // copy: a transfer that stalled is usually collateral damage — another download's failure made the provider SDK
   // reset its shared connection pool while this one was mid-body. Such rows are copied again at the end, one at a
-  // time (nothing else in flight, so nothing can stall them), and only that outcome is counted.
-  const stalled: StorageObjectRow[] = [];
+  // time (nothing else in flight, so nothing can stall them), and only that outcome is counted. The pass is bounded:
+  // a retry starts only within min(retryBudgetMs, stalled rows × idle bound) — a systemic stall (every body stopping)
+  // cannot stretch the run row by row — and a row it does not reach keeps its TRANSFER_STALLED failure.
+  const stalled: Array<{ row: StorageObjectRow; first: MigrationItem }> = [];
   for (;;) {
     const rows = await opts.inventory.listPending(after, batchSize);
     if (rows.length === 0) break;
@@ -371,11 +387,20 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
       const item = await processRow(opts, row);
       processed += 1;
       log("migration.item", { ...item });
-      if (mode === "copy" && item.reason === "TRANSFER_STALLED") stalled.push(row);
+      if (mode === "copy" && item.reason === "TRANSFER_STALLED") stalled.push({ row, first: item });
       else record(item);
     });
   }
-  for (const row of stalled.sort((a, b) => (a.id < b.id ? -1 : 1))) {
+  const retryBudget = Math.min(opts.retryBudgetMs ?? RETRY_BUDGET_MS, stalled.length * (opts.sourceIdleMs ?? SOURCE_IDLE_MS));
+  const retryDeadline = Date.now() + retryBudget;
+  let retried = 0;
+  for (const { row, first } of stalled.sort((a, b) => (a.row.id < b.row.id ? -1 : 1))) {
+    if (Date.now() >= retryDeadline) {
+      log("migration.item", { ...first, retry: "budget_exhausted" });
+      record(first);
+      continue;
+    }
+    retried += 1;
     const item = await processRow(opts, row);
     log("migration.item", { ...item, retry: true });
     record(item);
@@ -398,7 +423,8 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
     duplicateGroups: grouped.duplicates,
     complete,
     problems,
-    retried: stalled.length,
+    retried,
+    retrySkipped: stalled.length - retried,
   };
   log("migration.summary", { ...summary, problems: problems.length, duplicateGroups: grouped.duplicates.length });
   return summary;
