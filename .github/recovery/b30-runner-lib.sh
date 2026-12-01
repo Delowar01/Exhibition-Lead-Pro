@@ -14,7 +14,10 @@ B30_REQ_QUIET="B30 QUIET PERIOD ACTIVE"
 B30_REQ_PAUSED="UPLOADS BRANDING EXPORTS DELETIONS PAUSED"
 B30_TS_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$'
 B30_MAX_WINDOW_MIN=240          # an approved quiet period is short; the set run takes minutes
-B30_MIN_REMAINING_MIN=10        # the host session must start with at least this much window left
+B30_MIN_REMAINING_MIN=50        # the host session must start with at least this much window left (v1.4: was 10)
+# v1.4: the host coordinator (vps-op v3) may hold a set back before it starts — host lock up to 600 s, build lock up to
+# VPS_OP_BUILD_WAIT=900 s, admission up to 900 s more (the contract's worst case, 40 minutes); 50 minutes left at dispatch
+# keep the start of the set inside the approved window by construction (no clock is read on the host).
 # UTC exclusion windows as minutes of day [from:to): nightly dump 03:15 + backup-check 03:45 -> 03:00-04:00;
 # backup-health-alert scheduled 04:30 UTC, observed running until ~10:30 -> 04:15-10:45. The application does not
 # enforce any quiet period; these rules only keep the hosted session away from the known scheduled jobs.

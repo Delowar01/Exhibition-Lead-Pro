@@ -94,7 +94,7 @@ env:
   B30_REGISTERED_WORKFLOW_ID: "376505024"
   B30_WORKFLOW_PATH: .github/workflows/b25-stage1-inspection.yml
   # pins: the runner library, the host bootstrap and the toolkit's SHA256SUMS (which in turn pins the five toolkit files)
-  B30_LIB_SHA256: 18cb41853a0c71ce962f31bac59f25f48c037a1a36ef61818464f7f9663c615f
+  B30_LIB_SHA256: e8343afcd2e909f818324a1c875bdb68679645ead203367cf133b9a119d9d67e
   B30_BOOTSTRAP_SHA256: bbd1f748de15bf3cc4528411e0d9bbc72e91c2e4c6009dccb379a32770b6670a
   B30_SUMS_SHA256: 0372828a76d4dc2ab0d3de34f5c4b5d28886b27b37baa2a6b1ba64111a479d7b
 
@@ -103,7 +103,9 @@ jobs:
     name: "B30 recovery — ${{ inputs.mode }}"
     if: github.ref == 'refs/heads/ops/b30-recovery-runner-cd08c733' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # v1.4: the coordinator's worst-case waits before a set starts (host lock 600 s, build lock 900 s, admission 900 s)
+    # plus the set itself and the steps before it; a job limit that cut a running set would end it INCOMPLETE
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:

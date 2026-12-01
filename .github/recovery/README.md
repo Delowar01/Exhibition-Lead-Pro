@@ -50,7 +50,9 @@ dispatch is proven only by a separately authorized run.
 Every dispatch of either mode requires its own explicit owner authorization. The application does **not** enforce the
 quiet period and the typed confirmations are **not** a technical upload prevention: they are the owner's attestation
 that uploads, branding changes, exports and deletions are paused. Window rules (runner side): same UTC day, start <
-end, ≤ 240 minutes, active at dispatch with ≥ 10 minutes left, and no overlap with 03:00–04:00 UTC (nightly dump +
+end, ≤ 240 minutes, active at dispatch with ≥ 50 minutes left (v1.4; was 10: the coordinator may hold a set back up to
+40 minutes before it starts — host lock 600 s, build lock 900 s, admission 900 s — and the set must still start inside the
+approved window; the job limit is 55 minutes for the same reason), and no overlap with 03:00–04:00 UTC (nightly dump +
 check) or 04:15–10:45 UTC (backup-health probe). Re-checked for v1.3, unchanged: backup-health is still scheduled at
 04:30 UTC, but GitHub has since been observed starting it ~12:45–15:07 UTC, which this static rule does not cover. The
 registry step refuses a dispatch while a backup-health run is queued, in progress or waiting; a run queued after the

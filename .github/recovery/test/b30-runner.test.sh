@@ -111,6 +111,9 @@ tv "A v1.4 the only coordinator setting in the workflow, the library, the bootst
 tv "A v1.4 no bypass, no emergency use, no other coordinator command in code lines" 0 "$(cat "$W" "$REC"/*.sh "$KIT"/*.sh | grep -v '^[[:space:]]*#' | grep -ciE 'bypass|vps-op"? +(emergency|status|host|(lcp|host) +(light|host))( |$)')"
 tv "A v1.4 the coordinator path is a fixed constant: bootstrap 1, set script 1, restore 1" "1 1 1" "$(grep -cxF 'VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator; a fixed path (a streamed variable of this name is replaced)' "$REC/b30-host-bootstrap.sh") $(grep -c '^readonly B30_VPS_OP="/usr/local/sbin/vps-op"' "$KIT/b30-backup-set.sh") $(grep -c '^readonly B30_VPS_OP="/usr/local/sbin/vps-op"' "$KIT/b30-restore-rehearsal.sh")"
 tv "A v1.4 proof of the LCP build operation asked once in each: bootstrap (set mode), set script, restore (real run)" "1 1 1" "$(grep -c '"\$VPS_OP" verify lcp build' "$REC/b30-host-bootstrap.sh") $(grep -c '"\$B30_VPS_OP" verify lcp build' "$KIT/b30-backup-set.sh") $(grep -c '"\$B30_VPS_OP" verify lcp build' "$KIT/b30-restore-rehearsal.sh")"
+WAITS_MIN=40   # the contract's worst case before a set starts: host lock 600 s + build lock 900 s + admission 900 s
+tv "A v1.4 the approved window leaves room for the coordinator's waits and the set: minimum left at dispatch ≥ waits + 10 min" "50 1" "$(sed -n 's/^B30_MIN_REMAINING_MIN=\([0-9]*\) .*/\1/p' "$REC/b30-runner-lib.sh") $([ "$(sed -n 's/^B30_MIN_REMAINING_MIN=\([0-9]*\) .*/\1/p' "$REC/b30-runner-lib.sh")" -ge $((WAITS_MIN + 10)) ] && echo 1 || echo 0)"
+tv "A v1.4 the job limit covers the waits, the set and the steps before it (≥ waits + 15 min)" "55 1" "$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' "$W") $([ "$(sed -n 's/^    timeout-minutes: \([0-9]*\)$/\1/p' "$W")" -ge $((WAITS_MIN + 15)) ] && echo 1 || echo 0)"
 tv "A v1.4 the workflow reports the coordinator's 75 / 64 / 70 as such" "1 1 1" "$(grep -c '75) echo "::error::host coordinator busy' "$W") $(grep -c '64) echo "::error::host coordinator refused' "$W") $(grep -c '70) echo "::error::host coordinator lock files are missing' "$W")"
 t "host stdout captured to a file and filtered; stderr discarded" bash -c "grep -q 'b30-summary.raw\" 2>/dev/null' '$W' && grep -q 'b30_filter_summary <' '$W'"
 t "runner removes its files always" bash -c "grep -q 'if: always()' '$W' && grep -q 'b30-stream.sh' '$W'"
@@ -168,6 +171,7 @@ tv "window too long" window_too_long "$(wc_ 2026-11-02T12:00Z 2026-11-02T16:30Z 
 tv "window not started" window_not_started "$(wc_ 2026-11-02T13:00Z 2026-11-02T14:00Z "$NOW")"
 tv "window expired" window_expired "$(wc_ 2026-11-02T11:00Z 2026-11-02T12:00Z "$NOW")"
 tv "window remaining too short" window_remaining_too_short "$(wc_ 2026-11-02T12:00Z 2026-11-02T12:35Z "$NOW")"
+tv "v1.4: 49 minutes left is too short; 50 minutes left is enough (room for the coordinator's waits)" "window_remaining_too_short ok" "$(wc_ 2026-11-02T12:00Z 2026-11-02T13:19Z "$NOW") $(wc_ 2026-11-02T12:00Z 2026-11-02T13:20Z "$NOW")"
 tv "window overlaps nightly backup exclusion" window_overlaps_exclusion "$(wc_ 2026-11-02T02:30Z 2026-11-02T03:30Z "$(date -u -d '2026-11-02 02:40:00 UTC' +%s)")"
 tv "window overlaps backup-health exclusion" window_overlaps_exclusion "$(wc_ 2026-11-02T10:30Z 2026-11-02T11:30Z "$(date -u -d '2026-11-02 10:40:00 UTC' +%s)")"
 tv "window just after the health exclusion" ok "$(wc_ 2026-11-02T10:45Z 2026-11-02T11:45Z "$(date -u -d '2026-11-02 10:50:00 UTC' +%s)")"
@@ -727,7 +731,11 @@ WANT
   tv "R4 pins of record in the scripts: product (both), Stage 2B tooling, fingerprint" "$PRODUCT_SHA $PRODUCT_SHA $OPS_SHA $FP_PIN" "$(sed -n 's/^readonly B30_PRODUCT_SHA="\(.*\)"$/\1/p' "$KIT/b30-backup-set.sh") $(sed -n 's/^readonly B30_PRODUCT_SHA="\(.*\)"$/\1/p' "$KIT/b30-restore-rehearsal.sh") $(sed -n 's/^readonly B30_OPS_SHA="\(.*\)"$/\1/p' "$KIT/b30-backup-set.sh") $(sed -n 's/^readonly B30_SCHEMA_FINGERPRINT="\(.*\)"$/\1/p' "$KIT/b30-backup-set.sh")"
   tv "R5 the migrate image tag both scripts derive from the pin" "cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12} cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12}" "$(for f in b30-backup-set.sh b30-restore-rehearsal.sh; do ( eval "$(grep -E '^readonly B30_PRODUCT_SHA=' "$KIT/$f")"; eval "$(grep -E '^readonly B30_IMAGE=' "$KIT/$f")"; printf '%s ' "$B30_IMAGE" ); done | sed 's/ $//')"
   tv "R6 the image label name is unchanged in both scripts" "2" "$(grep -cxF 'readonly B30_IMAGE_LABEL="b25.stage2b.commit"' "$KIT/b30-backup-set.sh" "$KIT/b30-restore-rehearsal.sh" | awk -F: '{s+=$2} END{print s}')"
-  tv "R7 runner library: identical to v1.3 (pins normalised)" "" "$(chg .github/recovery/b30-runner-lib.sh)"
+  cat > "$T/r7.want" <<'WANT'
+< B30_MIN_REMAINING_MIN=10        # the host session must start with at least this much window left
+> B30_MIN_REMAINING_MIN=50        # the host session must start with at least this much window left (v1.4: was 10)
+WANT
+  tv "R7 runner library: the only changed code line is the minimum window left at dispatch (10 → 50 minutes)" "$(want "$T/r7.want")" "$(got .github/recovery/b30-runner-lib.sh)"
   cat > "$T/r10.want" <<'WANT'
 > VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator; a fixed path (a streamed variable of this name is replaced)
 > [ -x "$VPS_OP" ] || finish REFUSED_no_coordinator
