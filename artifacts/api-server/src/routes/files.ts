@@ -128,6 +128,10 @@ router.get("/files/:id", async (req: AuthRequest, res: Response) => {
   // association is re-proven at byte time (soft-deleted document, replaced scan
   // image / logo, failed export, not-ready report → 404, no disclosure).
   if (!(await storage.liveAssociation(row))) throw new AppError(404, "File not found");
+  // Resolved BEFORE the object is opened: once the byte stream exists, nothing may await other I/O until
+  // pipeline() owns it (a stream that fails in such a gap — a corrupt or wrongly keyed object, a provider
+  // error — must reach its consumer, never sit in a stream nobody reads).
+  const fileName = await storage.displayFileName(row);
 
   let opened: storage.OpenedObject;
   try {
@@ -138,7 +142,6 @@ router.get("/files/:id", async (req: AuthRequest, res: Response) => {
 
   const contentType = CONTENT_TYPE.test(opened.contentType) ? opened.contentType : "application/octet-stream";
   const inline = INLINE_SAFE_TYPES.has(contentType.toLowerCase());
-  const fileName = await storage.displayFileName(row);
   res.status(200);
   res.setHeader("Content-Type", contentType);
   if (opened.sizeBytes != null) res.setHeader("Content-Length", String(opened.sizeBytes));

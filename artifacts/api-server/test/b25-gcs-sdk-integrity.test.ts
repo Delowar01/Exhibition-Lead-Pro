@@ -129,6 +129,15 @@ describe(`GCS SDK download validation — real driver, real SDK, loopback stand-
     expectClean(r);
   }, 40_000);
 
+  it("filesystem driver, same late-consumer pattern: a tampered object (STORAGE_CORRUPT) and an object under another key (STORAGE_WRONG_KEY) reach the consumer as errors; the process survives; a healthy object is exact", async () => {
+    const r = await child("fs-late-consumer");
+    expect(r.out).toMatch(/^FS\[tampered\] ERROR code=STORAGE_CORRUPT reason=- bytes=0 finished=false$/m);
+    expect(r.out).toMatch(/^FS\[wrong-key\] ERROR code=STORAGE_WRONG_KEY reason=- bytes=0 finished=false$/m);
+    expect(r.out).toMatch(/^FS\[healthy\] END bytes=4800 sha=([0-9a-f]{64}) finished=true expected=\1$/m);
+    expect(r.out).toContain("ALIVE after fs late consumers");
+    expectClean(r);
+  }, 40_000);
+
   it("PRE-EXISTING SDK behaviour (characterization): one failed download resets the SDK's process-wide connection pool and a concurrent download that is mid-body then neither ends nor errors — its consumer has to bound it", async () => {
     const r = await child("collateral-stall");
     expect(r.out).toContain("victim in flight: true");

@@ -6,7 +6,7 @@
 // lets the loop drain (DRAINED, then EXIT <code>). argv[2] = scenario. No credentials, no network beyond 127.0.0.1.
 import { Storage } from "@google-cloud/storage";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -214,6 +214,33 @@ async function run() {
       const all = await files(root);
       say(`FILES published=${all.filter((f) => !path.basename(f).startsWith(".tmp-")).length} tmp=${all.filter((f) => path.basename(f).startsWith(".tmp-")).length}`);
       say("ALIVE after concurrent migrate-storage --copy");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  } else if (scenario === "fs-late-consumer") {
+    // the FILESYSTEM driver under the same late-consumer pattern (no stand-in involved): a tampered object and an
+    // object written under another key fail on their first read, while nobody is attached
+    const root = await mkdtemp(path.join(os.tmpdir(), "lcp-gcs-integrity-"));
+    try {
+      const fsd = new FsStorageDriver({ root, key: randomBytes(32), chunkSize: 1024 });
+      const keyed = new FsStorageDriver({ root, key: randomBytes(32), chunkSize: 1024 });
+      const plain = Buffer.from("id,name\n".repeat(600));
+      const tampered = tenantKey("document", 1, randomUUID());
+      const foreign = tenantKey("document", 1, randomUUID());
+      const healthy = tenantKey("document", 1, randomUUID());
+      await fsd.put(tampered, plain, { contentType: "text/csv", maxBytes: MAX });
+      await keyed.put(foreign, plain, { contentType: "text/csv", maxBytes: MAX });
+      await fsd.put(healthy, plain, { contentType: "text/csv", maxBytes: MAX });
+      const file = path.join(root, ...tampered.split("/"));
+      const bytes = await readFile(file);
+      bytes[7 + bytes.readUInt16BE(5) + 4] ^= 0xff;
+      await writeFile(file, bytes);
+      for (const [label, key] of [["tampered", tampered], ["wrong-key", foreign], ["healthy", healthy]] as const) {
+        const { stream } = await fsd.getStream(key, { maxBytes: MAX });
+        await sleep(400);
+        say(`FS[${label}] ${await consume(stream)}${label === "healthy" ? ` expected=${sha(plain)}` : ""}`);
+      }
+      say("ALIVE after fs late consumers");
     } finally {
       await rm(root, { recursive: true, force: true });
     }

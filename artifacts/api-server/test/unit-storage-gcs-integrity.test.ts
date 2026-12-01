@@ -13,6 +13,7 @@ import { pipeline } from "node:stream/promises";
 import { describe, expect, it } from "vitest";
 import { GcsStorageDriver, mapGcsError } from "../src/storage/gcs-driver.js";
 import { StorageError, describeError } from "../src/storage/contract.js";
+import { uncaughtDuring } from "./helpers/uncaught.js";
 
 let streams: PassThrough[];
 function fakeClient(size = "4") {
@@ -32,23 +33,6 @@ function fakeClient(size = "4") {
 }
 const settle = async () => { for (let i = 0; i < 3; i++) await new Promise<void>((r) => setImmediate(r)); };
 const sdkError = (code: string | number, message = "provider failure") => Object.assign(new Error(message), { code });
-
-/** Runs `fn` with uncaught exceptions captured instead of reported; returns what escaped. */
-async function uncaughtDuring(fn: () => Promise<void>): Promise<unknown[]> {
-  const escaped: unknown[] = [];
-  const saved = process.rawListeners("uncaughtException") as Array<(err: Error) => void>;
-  process.removeAllListeners("uncaughtException");
-  const capture = (err: unknown) => void escaped.push(err);
-  process.on("uncaughtException", capture);
-  try {
-    await fn();
-    await settle();
-  } finally {
-    process.removeListener("uncaughtException", capture);
-    for (const l of saved) process.on("uncaughtException", l);
-  }
-  return escaped;
-}
 
 /** The consumer that attaches late: what it receives (bytes, a clean end reaching its write side, the error). */
 async function consume(out: NodeJS.ReadableStream & { destroyed: boolean }) {

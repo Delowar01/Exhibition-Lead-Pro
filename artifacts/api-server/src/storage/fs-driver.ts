@@ -270,6 +270,12 @@ export class FsStorageDriver implements StorageDriver {
     const rs = fh.createReadStream({ autoClose: true });
     const dec = new DecryptStream(this.key, key, opts.maxBytes ?? null);
     const out = new PassThrough();
+    // Same ownership rule as the GCS driver: the decryption can fail (tampered or truncated object, wrong
+    // OBJECT_STORAGE_ENCRYPTION_KEY) on the very first read, before the caller has attached its consumer. The
+    // only other 'error' listener on `out` is the internal one of dec.pipe(out), which re-emits an error nobody
+    // else listens to — an uncaught exception that terminates the process. The error stays recorded on `out`
+    // (out.errored) and reaches every consumer — pipeline(), finished(), async iteration — whenever it attaches.
+    out.on("error", () => undefined);
     const fail = (err: unknown) => {
       if (!out.destroyed) out.destroy(mapEnvelopeError(err));
       rs.destroy();
