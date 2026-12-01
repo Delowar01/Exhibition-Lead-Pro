@@ -178,11 +178,13 @@ the output also goes to the private host log `$STATE_DIR/deploy.log` (600,
 rotated at 5 MiB), so a dropped SSH session no longer cuts a deploy or its
 rollback in half; git fetch and every compose step are bounded with `timeout`
 (fetch 5 min, config/ps/logs 1, api build 15, web 10, checks 3, up 5); a stop
-request from the coordinator is forwarded to the running step. Failures before
+request from the coordinator is forwarded to the running step, and a stopped run
+ends within the step's kill bound plus about 5 s. Failures before
 any build restore HEAD only; failures from the builds on, and failed health
 checks, take the automatic rollback; a stop before the stack stage restores
 HEAD, a stop during it leaves HEAD at the new commit and says so. Every
-unsuccessful run ends with a final-state line (HEAD vs `current-deploy.sha`). A
+unsuccessful run ends with a final-state line (HEAD vs `current-deploy.sha`; it
+says when the stack state is unknown and gives read-only checks). A
 pre-start check refuses an image whose app user does not own `/data/objects`.
 `docs/VPS_COORDINATION_AND_HARDENING.md` §1.
 

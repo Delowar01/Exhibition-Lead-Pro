@@ -170,16 +170,22 @@ The review's F-21 bypass is closed.
   owner, not for CI (CI sets none).
 * **Stop requests reach the running step.** GNU `timeout` runs each step in its **own process group**, so a stop
   aimed at the script, or at its process group, would not reach it. Each step therefore runs as a background job
-  whose pid the script keeps. On INT/TERM/HUP the script forwards the stop to the step's group, waits for the
-  step to end (timeout escalates to KILL after 60 s), and only then exits 130/143/129. The coordinator's locks are
-  held until then.
+  whose pid the script keeps. On INT/TERM/HUP the script forwards the stop to the step's group and to any other
+  child it has (a stop can land before a step's pid is recorded), never to the log writer. It waits for the step
+  (timeout escalates to KILL after 60 s) and then exits 130/143/129.
+* **Exit is bounded.** While a redirected step runs (`… > file`, `… >&2`), bash keeps a saved copy of the log pipe,
+  and a stop exits inside that redirection. The exit handler therefore closes every descriptor that still leads
+  into the log pipe, so the log writer ends at once with the log complete, and waits for it at most 5 s more. A
+  stopped run ends within the step's kill bound plus about 5 s. The coordinator's locks are held until then, and
+  never longer.
 * **What a stop leaves behind:**
   - before the stack stage (preconditions, fetch, checkout, builds, the one-off checks): HEAD is restored to
     `current-deploy.sha`. Nothing running was touched. After a build, the `:latest` image tags may already
     point at the new commit's images; the next deployment rebuilds both;
   - during the stack stage (`up postgres`, `up api web`, health): HEAD is left at the new commit **on purpose**,
     because containers may already run parts of it. The script says so; finish with a normal deploy;
-  - during the automatic rollback: the script says the stack may be partly rolled back.
+  - during the automatic rollback (from the rollback's own checkout on): the script says the stack may be partly
+    rolled back.
 * **Failures:**
   - before the script's own checkout is complete (preconditions, fetch, ancestry, dirty tree): an error, HEAD
     restored to `current-deploy.sha` (the CI command has already checked the target out), exit 1. A dirty tree or
@@ -190,9 +196,14 @@ The review's F-21 bypass is closed.
     `:latest` tags match the running containers again (F-14). This includes a failed **build**, which now
     rebuilds the previous images and recreates api/web when the rebuilt images get new IDs (cold cache);
   - `NO_AUTO_ROLLBACK=1` keeps the old behaviour (nothing undone).
-* **Final-state line.** Every unsuccessful run ends with
-  `[deploy] final state: HEAD=<sha> current-deploy.sha=<sha> (settled)` or `(DIFFERENT — …)`, the two values
-  the backup-health probe and the Stage 2A verifier compare.
+* **Final-state line.** Every unsuccessful run ends with one final-state line, `set -e` exits included. It
+  compares the two values the backup-health probe and the Stage 2A verifier compare:
+  - `[deploy] final state: HEAD=<sha> current-deploy.sha=<sha> (settled)`;
+  - `(HEAD settled — STACK STATE UNKNOWN: <why>; check read-only: …)` after a failed rollback, or after a stop
+    during the stack stage or the rollback;
+  - `(DIFFERENT — …)`.
+
+  The read-only checks it names are compose ps, `readyz` and the host log.
 * Recommended later: a `verify` before `up` and before the rollback, SHA-tagged images (a light, fast rollback
   and no mixed tags after a stop), a mutation-phase marker, a wall-clock deadline in the health wait (it counts
   sleeps today: up to about 4× `HEALTH_TIMEOUT_S` with slow curls).
@@ -272,15 +283,15 @@ The review's F-21 bypass is closed.
 
 | Suite | What it covers | Total when written |
 | --- | --- | --- |
-| `docker/scripts/test/vps-op-static.check.sh` (runs in CI) | guard bytes and identity, line 3, no bypass / tuning variables, the CI command shape from the run text without comments, the job timeout without a YAML library | 18 |
-| `docker/scripts/test/vps-op-static.check.test.sh` | 30 mutations, each must fail the checker | 30 |
-| `docker/scripts/test/vps-op-v3.test.sh` | G (guard and contract probes), F (bounded steps), P (lost session, host log), W (the workflow's own run block), S (stops under **both** stop models of the double, fetch bound, early failures), X (contract example 2, for comparison), R (v2 models, breaker, v2.1 candidate), B (backup vs deploy), L (through the wrapper) | 96 |
-| `ops/host/test/lcp-compose.test.sh` | the wrapper's allow-list, pinning and policy, including the diff review's probes | 65 |
+| `docker/scripts/test/vps-op-static.check.sh` (runs in CI) | guard bytes and identity, line 3, no bypass / tuning variables, the remote command byte-identical to a pinned template (from the run text without comments), the job timeout without a YAML library | 19 |
+| `docker/scripts/test/vps-op-static.check.test.sh` | 33 mutations, each must fail the checker | 33 |
+| `docker/scripts/test/vps-op-v3.test.sh` | G (guard and contract probes), F (bounded steps), P (lost session, host log), W (the workflow's own run block), S (stops under **both** stop models of the double, including stops during redirected steps; the pid race; fetch bound; early failures; `set -e` exits; a failed rollback), X (contract example 2, for comparison), R (v2 models, breaker, v2.1 candidate), B (backup vs deploy), L (through the wrapper) | 104 |
+| `ops/host/test/lcp-compose.test.sh` | the wrapper's allow-list, pinning, env snapshot, raw env_file check and policy, including the reviews' probes | 73 |
 
 Proven only against the double's models (not against the real coordinator): the lock, admission, protected-period
-and nesting outcomes (G2–G14, W2–W7, B1–B3, R1–R6) and the stop cases (G10, S1–S4: the step is stopped before the
-coordinator exits under both the group and the direct-child stop model). Independent of the coordinator model,
-given that the guard passes: F, P, G15–G17, W1/W8, S5/S6, L and the static checks.
+and nesting outcomes (G2–G14, W2–W7, B1–B3, R1–R6) and the stop cases (G10, S1–S4, S8, S9: the step is stopped
+and the coordinator ends promptly, under both the group and the direct-child stop model). Independent of the
+coordinator model, given that the guard passes: F, P, G15–G17, W1/W8, S5/S6, S10–S13, L and the static checks.
 
 **Host acceptance checklist** (an authorized window, as `leadpro`, harmless probe bodies only; never the real
 deploy body; **never `integrate_guard.sh test` with v3**). Record every output, failed ones included.
@@ -302,6 +313,7 @@ deploy body; **never `integrate_guard.sh test` with v3**). Record every output, 
      | H-04 | SIGKILL of vps-op |
      | H-04b | as leadpro: `vps-op lcp build -- bash -c 'timeout 120 sleep 100; :'`, then TERM vps-op — does `sleep` survive? (which stop model the real v3 follows) |
      | H-04c | the same with a guarded harmless probe whose bounded step is `sleep`: no surviving step; the locks are free only after the step ended |
+     | H-04d | stop a guarded harmless script while it runs a REDIRECTED bounded step (`… > file` and `… >&2`): the coordinator must end within the step's kill bound + 5 s, with the locks free and no surviving step |
      | H-05 | ssh client killed, with and without `-tt` |
      | H-06 | backup detection as leadpro (hidepid?) |
      | H-07 | LOCKDIR |
@@ -436,6 +448,19 @@ from vps-op or the guard precedes the deploy's own first line on stdout/stderr e
 | D-18 | sound; host test H-02 |
 | D-19 | corrected in this document and in `HOSTINGER_VPS_DEPLOYMENT.md` |
 
+**Re-review of the fixes (RR-xx), outcome:**
+
+| Finding | Outcome |
+| --- | --- |
+| RR-01 (blocker) | **fixed**: the exit handler closes the parked log-pipe descriptors and waits at most 5 s; S8/S9 under both stop models |
+| RR-02 | **fixed**: on_stop also stops every other child except the log writer (S13) |
+| RR-03 | **fixed**: ROLLING_BACK=1 before the rollback checkout (S12) |
+| RR-04 | **fixed**: final state on every unsuccessful exit; "STACK STATE UNKNOWN" instead of "settled" when it is (S10, S11) |
+| RR-05 | **fixed**: the remote command must equal a pinned template byte for byte (M23–M25) |
+| RR-06 / RR-07 | **fixed in the template**: env file read once into a root-owned snapshot, env_file checked on the raw model, policy on every vector (E1–E8) |
+| RR-08 | documented (§2): a must-settle before any installation |
+| RR-09 / RR-10 | information; the RR-10 sentence is corrected in V.6 |
+
 ### V.12 Item 5: container limits
 
 Held back from the coordinator release (diff review D-10): proposed limits, measurements and the heap cap are in
@@ -488,7 +513,7 @@ Held back from the coordinator release (diff review D-10): proposed limits, meas
 
 **Host / owner (an authorized window; read-only unless stated):**
 
-1. The host acceptance checklist of V.9 (E1 argument-less, the §14 probes, H-02 to H-13 with H-04b/H-04c), with
+1. The host acceptance checklist of V.9 (E1 argument-less, the §14 probes, H-02 to H-13 with H-04b/H-04c/H-04d), with
    outputs recorded, failed ones included.
 2. H-11: what admission counts as a backup, and how each takes its lock.
 3. The weekly `docker builder prune` root crontab line and its time (V.7).
@@ -540,7 +565,19 @@ What needs Docker today (as `leadpro` via the docker group):
 * **Only the exact argument vectors** of the deployment and the nightly backup. Anything else (`down -v`,
   `exec … sh`, an arbitrary `run`, `--user 0`, psql, redis, `--no-cache`, an extra `-f`, profiles, `logs -f`) is
   refused before docker is called.
-* **Policy on the rendered model** before every build / up / run:
+* **The env file, read once** (re-review RR-06):
+  - the wrapper opens `$STATE_DIR/.env` once and checks the descriptor's real path, owner, mode and type;
+  - it copies the content into a root-owned private snapshot (mode 600, removed after the call);
+  - compose gets only the snapshot: `--env-file` for interpolation, and a root-generated override that points the
+    api's `env_file` at it.
+
+  Root compose never reads the account's `docker/.env` symlink, so swapping it, or rewriting the env file after
+  the checks, changes nothing.
+* **env_file on the raw pinned model** (re-review RR-07): rendering folds `env_file` into `environment` and drops
+  the key, so it is checked before path resolution, interpolation and normalisation. Only the api's `.env` and the
+  one-shot migrate service's own file are allowed.
+* **Policy on the rendered model** before **every** allowed call, read-only ones (`ps`, `logs`, the backup's
+  `pg_dump` exec) included:
   - top-level keys only name / services / volumes / networks;
   - volumes only pgdata / objectdata / redisdata, local to this project: no driver, `driver_opts`, external or
     foreign name;
@@ -555,16 +592,28 @@ What needs Docker today (as `leadpro` via the docker group):
   - bind mounts only the GCS key (read-only) and `/opt/lead-capture-pro/data/objects`;
   - host ports only on 127.0.0.1;
   - build only `context` = the checkout, the two Dockerfiles, `target`, `args`;
-  - `env_file` only `docker/.env`, which must be the documented symlink to the mode-600 env file of `leadpro`.
-* **Residual risk (stated, not solved):** the Dockerfiles stay in the account's checkout. Build steps therefore
-  run account-chosen code inside BuildKit's sandbox (no host mounts, no privilege, no build-network options). A
-  policy over a rendered model refuses only what it knows about.
+  - `docker/.env` must still be the documented symlink to the mode-600 env file of `leadpro`, which the direct
+    (non-wrapper) path uses.
+* **Compose runs as a child of the wrapper**, so the snapshot is always removed, and a stop is passed on to it.
+* **Residual risk (stated, not solved; settle before any installation):**
+  - the build context and the Dockerfiles stay in the account's checkout. Build steps run account-chosen code
+    inside BuildKit's sandbox (no host mounts, no privilege, no build-network options). Whether the root client
+    ever follows a symlinked Dockerfile or context entry is not proven offline (it needs a daemon test);
+  - the image's `USER` is account-chosen: `user:` is refused, but `USER root` in the Dockerfile is not. **Never pin
+    the writable objects bind mount** (`/opt/lead-capture-pro/data/objects`) unless the host guarantees that a
+    setuid file created there cannot be executed by the account (re-review RR-08). That means the parent
+    `/opt/lead-capture-pro/data` is root-owned 0700, or the filesystem is mounted `nosuid`. Alternatively, require
+    and verify a non-root numeric image user before `up`;
+  - a policy over a rendered model refuses only what it knows about.
 * **Tests:** `ops/host/test/lcp-compose.test.sh` renders the policy input with the real client-side
   `docker compose config` from this repository's compose files. It covers:
   - the allow-list;
   - 30 policy mutations, including the diff review's probes (a top-level bind of host `/` with `user: "0:0"`, a
     foreign `COMPOSE_PROJECT_NAME`, `device_cgroup_rules`, `oom_score_adj`, `sysctls`);
   - six pinning cases;
+  - eight env-file cases (E1–E8). A swap right after the checks reaches nothing: a real compose given the
+    forwarded arguments prints no fragment of the swapped file. The snapshot is removed, a symlinked env file
+    is refused, host-file env_files are refused on the raw model, and read-only vectors are policy-checked;
   - the fixed-file checks.
 
   The acceptance suite's L1–L3 run a coordinated deploy, its rollback and a backup through it.
