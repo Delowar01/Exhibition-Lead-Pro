@@ -1,9 +1,9 @@
 # Lead Capture Pro — shared-VPS coordination (vps-op v3) and LCP privilege hardening
 
-Status: **prepared on the local branch `claude/rel2-vps-op-v3`, not merged, not deployed.** The coordinator
-integration (§1) becomes live with the first deploy after the merge to `develop` (vps-op v3 is installed on the
-host). Everything else here (wrapper, uid, role split, key split) is an owner-approved later step. Nothing in this
-document was run on the VPS; the host checks it lists are owner / infrastructure work. The vps-op binary, its
+Scope: the coordinator integration (§1) is live from the first deploy of a commit that contains it (vps-op v3 is
+installed on the host). Everything else here (the compose wrapper, the uid change, the role split, the container
+limits, the key split) is an owner-approved later step. The host checks listed here are owner / infrastructure
+work; none of them had been run when this was written (1 Dec 2026). The vps-op binary, its
 source, the v2/v1 rollback copies and the staged automation gate were not available: coordinator behaviour is
 taken from the integration contract and tested with a clearly labelled test double.
 
@@ -31,51 +31,21 @@ Contents: §1 coordinator v3 integration · §2 least-privilege deploy account �
   behaviour in the tests comes from a **test double written from the contract**
   (`docker/scripts/test/vps-op-double/vps-op`, labelled as such in its header and in every test summary line),
   never from the real coordinator. Nothing was run on the VPS, nothing was pushed, nothing was deployed.
-* **Status:** implemented on the local branch `claude/rel2-vps-op-v3`, tested offline. Not pushed or merged. Once
-  merged to `develop`, the guard and the CI wrapping are **live on the first deploy** (vps-op v3 is installed on
-  the host). The host acceptance tests (V.9) come first.
+* **Activation:** the guard and the CI wrapping are live on the first deploy of a commit that contains them. The
+  host acceptance tests (V.9) come first.
 
-### V.1 Branch choice
+### V.1 What the integration changes
 
-New branch **`claude/rel2-vps-op-v3` from `cd08c733ee0d1bd329eea59e96707fae42723b83`** (= `origin/develop`, the
-deployed SHA named in contract §14). I did not continue `claude/rel2-vps-integration`, because its core is
-contradicted by v3:
-
-* `d81bc94`: `lcp-coord.sh`, its lease-style adapter, `coordinator.conf`, the `git archive` launcher, the host
-  deploy lock and the backup's coordination. v3 is wrap-and-guard style, proves locks through `/proc`, and the
-  backup must stay unwrapped (item 3).
-* `26114e8` / `0460270`: the `lcp-gate` forced command, including **rotating `VPS_SSH_KEY` to a restricted ops
-  key**. That is exactly what F-25 and the owner rule forbid ("never put an automation-only forced command on the
-  existing shared key").
-
-Reverting those on top would leave a history in which a forbidden design is committed and then undone. A fresh
-branch with the still-valid work cherry-picked is shorter and reviewable.
-
-| Carried (still valid) | From | To |
-| --- | --- | --- |
-| database role split (SQL, verify, rollback, `dump-roles.sh`, rehearsal, migrate-only owner URL) | `0ee1a9f` | `1ec4c40` (cherry-pick) |
-| explicit `APP_UID/APP_GID` (default 999, unchanged) + ownership migration tool | `1a89ddb` | `8d033b8` (cherry-pick) |
-| object-volume ownership pre-start check in `deploy-vps.sh` | part of `d81bc94` | `738852c` (re-done on the guarded script) |
-| allow-listed compose wrapper (docker group removal) | part of `26114e8` | `bd19012` (re-done without the gate) |
-
-Not carried: `lcp-coord.sh` with its fake and tests, `lcp-gate` with its test, `coordinator.conf`, the launcher,
-the `H1-deploy-workflow-restricted-key.patch` (withdrawn), the host deploy lock (a second LCP operation now
-gets 75 from the `lcp` project lock; test G3).
-
-### V.2 Commits (local branch `claude/rel2-vps-op-v3`; parent identity, no trailers)
-
-| Commit | Content |
+| File | Change |
 | --- | --- |
-| `80bd726` | guard v2 as lines 2 to 8 of `deploy-vps.sh`; the whole CI SSH command under `vps-op lcp build`; static checks (contract §14) in the verify job, with mutation tests |
-| `e699097` | the **test double** and the acceptance suite `docker/scripts/test/vps-op-v3.test.sh` |
-| `1ec4c40` | role split (cherry-pick) |
-| `8d033b8` | APP_UID / APP_GID + ownership migration (cherry-pick) |
-| `738852c` | ownership pre-start check (inside the build lock) |
-| `bd19012` | compose wrapper for the deploy account |
-| `ada508f` | F-12 / F-09: SIGPIPE-safe private host log, a bound on every compose build/run/up, one failure path |
-| `37c524c` | F-28 / F-21: 55-minute job, ServerAlive, explicit 75/64/70 messages; line 3 pinned byte-exactly |
-| `ff85db8` | container limits (proposed) + api heap cap |
-| (head) | docs: `docs/VPS_COORDINATION_AND_HARDENING.md` (this section and the hardening plans), short notes in `HOSTINGER_VPS_DEPLOYMENT.md` and `BACKUP_AND_RECOVERY.md`, doc references in three file comments |
+| `docker/scripts/deploy-vps.sh` | guard v2 (lines 2–8, identity-hashed); host log; bounded steps; stop forwarding; one failure path; HEAD restore before the stack stage; final-state line; object-volume ownership pre-check |
+| `.github/workflows/deploy-dev-vps.yml` | the whole remote command under `vps-op lcp build`; `verify`; bounded fetch; exec'd deploy; 55-min job; keepalives; explicit exit-code messages; static checks in the verify job |
+| `docker/scripts/backup-postgres.sh` | unchanged behaviour; the compose wrapper indirection only (inert, §2) |
+| `ops/host/lcp-compose` | allow-listed compose wrapper, **inert template, not to be installed** before the key-split / docker-group phase (§2) |
+| `docker/scripts/test/…` | static checks + mutation tests (CI), the test double and the acceptance suite (local, root) |
+
+The design history (the earlier assumed-contract round, the independent review, the diff review, the commit
+lists) lives in the workstream's record, outside Git.
 
 ### V.3 Item 1: guard v2 in `deploy-vps.sh`
 
@@ -104,9 +74,9 @@ gets 75 from the `lcp` project lock; test G3).
 ```
 VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c "set -euo pipefail;
   /usr/local/sbin/vps-op verify lcp build || { echo '…not provable — nothing changed' >&2; exit 64; };
-  cd '$VPS_DEPLOY_PATH'; git fetch --quiet origin develop;
+  cd '$VPS_DEPLOY_PATH'; timeout 5m git fetch --quiet origin develop;
   git -c advice.detachedHead=false checkout --quiet --detach '$GITHUB_SHA';
-  DEPLOY_PATH='$VPS_DEPLOY_PATH' bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop"   (one line; ssh stdin /dev/null)
+  DEPLOY_PATH='$VPS_DEPLOY_PATH' exec bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop"   (one line; ssh stdin /dev/null)
 ```
 
 * **Outer `build`, not example 2's `light` (F-18, confirmed).** Under the outer `build`, every 75 (another LCP
@@ -123,7 +93,8 @@ VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c "set -euo pipe
 * **`verify` before the checkout** is the CI-side recursion breaker (V.8). It is outside the hashed block and
   costs nothing on v3.
 * **Plain git checkout flow kept** (fetch, detached checkout, script from the checkout). No `bash -s`, no
-  streaming.
+  streaming. The fetch is bounded (`timeout 5m`: it runs under the host-wide build lock and git has no network
+  timeout). The deploy is `exec`'d, so it is the coordinator's direct child and a stop request reaches it (V.6).
 * **Exit codes:**
 
   | rc | Meaning | CI message |
@@ -131,8 +102,9 @@ VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c "set -euo pipe
   | 75 | another LCP operation, the build lock, admission or the protected period | "busy … NOTHING was changed — retry later"; names the LCP no-deploy window **04:00 to 05:15 UTC** (F-29) |
   | 64 | refused | "do not retry blindly" |
   | 70 | lock file missing | "infrastructure problem" |
-  | 255 | ssh failed | ssh failure |
-  | other | the deploy ran its own failure path | that failure, with the host log reference |
+  | 124 | the CI-side fetch did not finish in 5 min (before the checkout) | "nothing was changed — retry later" |
+  | 255 | ssh failed or the session was lost | "outcome UNKNOWN": the deploy may not have started, may still run or may have finished; check `current-deploy.sha`, HEAD and `deploy.log` read-only before re-running |
+  | other | the deploy failed or was stopped | points to deploy-vps.sh's final-state line (HEAD vs `current-deploy.sha`) and the host log; it no longer claims a rollback |
 
 * **SSH:** `StrictHostKeyChecking=yes`, `IdentitiesOnly`, `BatchMode`, **`ServerAliveInterval=30`,
   `ServerAliveCountMax=6`** (F-12; the probe and the stage workflows already use keepalives).
@@ -171,46 +143,64 @@ checked script.
 - and others.
 The review's F-21 bypass is closed.
 
-### V.6 Deploy body changes outside the hashed block (F-12, F-09)
+### V.6 Deploy body outside the hashed block: log, bounds, stops and failures
 
-* **SIGPIPE-safe log.**
-  - `trap '' PIPE` for the whole run, plus `exec > >(tee -p -a "$STATE_DIR/deploy.log") 2>&1`.
-  - The log is mode 600, created under `umask 077`, never written through a symlink, and rotated above 5 MiB
-    (one previous file kept).
-  - Its content is the script's own output, the same text as the CI log. It never holds the env file.
+* **Host log that never fails a write.**
+  - `trap '' PIPE` for the whole run; the output goes through `tee -p -a "$STATE_DIR/deploy.log" /dev/null`.
+  - `/dev/null` is a second output that cannot fail, so tee never stops reading: a write by the script cannot
+    fail even when the SSH channel **and** the log are gone (no state directory, a symlinked log path, a full
+    disk). tee ignores INT/TERM/HUP, so a stop aimed at the whole process group cannot cut the log short.
+  - The log is mode 600, created under `umask 077`, never written through a symlink (then the run continues
+    with a warning and no file), and rotated above 5 MiB (one previous file kept).
+  - Content: the script's own output, the same text as the CI log, including on failure `compose ps` and the
+    last 25 api/web log lines (application log lines; up to about 10 MiB in two files). Never the env file.
   - The first output line is the deploy banner `[deploy] <UTC> start <sha> (<branch>)`.
-  - Tests: P1, a channel lost after 120 bytes, where the deploy completes (marker C2, exit 0); P2, a lost channel
-    plus an unhealthy deploy, where the rollback runs to the end; P3 rotation; P4 symlink.
 * **Bounded steps**, `timeout --kill-after=60s`:
 
   | Step | Bound | Override |
   | --- | --- | --- |
+  | git fetch | 5 min | `DEPLOY_TIMEOUT_FETCH` |
+  | compose config / ps / logs | 1 min | `DEPLOY_TIMEOUT_META` |
   | api build | 15 min | `DEPLOY_TIMEOUT_BUILD_API` |
   | web build | 10 min | `DEPLOY_TIMEOUT_BUILD_WEB` |
   | one-off checks (GCS, ownership) | 3 min | `DEPLOY_TIMEOUT_RUN` |
   | each `up` | 5 min | `DEPLOY_TIMEOUT_UP` |
 
-  Each bound is about 3× the longest expected step (review: "N ≈ 3× the observed step"). The one-off checks
-  take seconds. The `up` steps already carry compose's own `--wait-timeout 120`. All bounds are environment
-  overrides for the owner, not for CI (CI sets none).
-* **One failure path** (`deploy_failed`): every failure or timeout after the checkout lands there.
-  - Before any build: only HEAD is restored.
-  - Otherwise: the rollback runs (rebuild the previous images, `up`, health) under the same bounds, so HEAD =
-    `current-deploy.sha` and the `:latest` tags match the running containers again (F-14 mixed tags).
-  - `NO_AUTO_ROLLBACK=1` keeps the old behaviour.
-  - Tests: F1 (a hung api build is TERMinated, rolled back, the lock hold bounded); F2 (a web build failure after
-    the api rebuild); F3 (a hung `up`); F4 (a service-guard failure, no build); F5.
-* **Red evidence:**
-  - the suite run against `bd19012` (guard, no F-09/F-12 changes) fails 15 of 83: a hung build held the build and
-    `lcp` locks for 634 s, until killed by hand;
-  - run against `cd08c733` (no guard), it fails 34 of 62.
-* Recommended later (review L5, not done): a `verify` before `up` and before the rollback, SHA-tagged images (a
-  light, fast rollback), and a mutation-phase trap.
+  The build and `up` bounds are about 3× the longest expected step. All are environment overrides for the
+  owner, not for CI (CI sets none).
+* **Stop requests reach the running step.** GNU `timeout` runs each step in its **own process group**, so a stop
+  aimed at the script, or at its process group, would not reach it. Each step therefore runs as a background job
+  whose pid the script keeps. On INT/TERM/HUP the script forwards the stop to the step's group, waits for the
+  step to end (timeout escalates to KILL after 60 s), and only then exits 130/143/129. The coordinator's locks are
+  held until then.
+* **What a stop leaves behind:**
+  - before the stack stage (preconditions, fetch, checkout, builds, the one-off checks): HEAD is restored to
+    `current-deploy.sha`. Nothing running was touched. After a build, the `:latest` image tags may already
+    point at the new commit's images; the next deployment rebuilds both;
+  - during the stack stage (`up postgres`, `up api web`, health): HEAD is left at the new commit **on purpose**,
+    because containers may already run parts of it. The script says so; finish with a normal deploy;
+  - during the automatic rollback: the script says the stack may be partly rolled back.
+* **Failures:**
+  - before the script's own checkout is complete (preconditions, fetch, ancestry, dirty tree): an error, HEAD
+    restored to `current-deploy.sha` (the CI command has already checked the target out), exit 1. A dirty tree or
+    `NO_AUTO_ROLLBACK=1` is never forced;
+  - after the checkout, before any build (the service guard): HEAD restored, exit 1;
+  - after a build has started, a failure or timeout of any step, or failed health checks: the automatic rollback
+    (rebuild the previous images, `up`, health) under the same bounds, so HEAD = `current-deploy.sha` and the
+    `:latest` tags match the running containers again (F-14). This includes a failed **build**, which now
+    rebuilds the previous images and recreates api/web when the rebuilt images get new IDs (cold cache);
+  - `NO_AUTO_ROLLBACK=1` keeps the old behaviour (nothing undone).
+* **Final-state line.** Every unsuccessful run ends with
+  `[deploy] final state: HEAD=<sha> current-deploy.sha=<sha> (settled)` or `(DIFFERENT — …)`, the two values
+  the backup-health probe and the Stage 2A verifier compare.
+* Recommended later: a `verify` before `up` and before the rollback, SHA-tagged images (a light, fast rollback
+  and no mixed tags after a stop), a mutation-phase marker, a wall-clock deadline in the health wait (it counts
+  sleeps today: up to about 4× `HEALTH_TIMEOUT_S` with slow curls).
 
 ### V.7 Item 3: nightly backup and deploy
 
 * `backup-postgres.sh` is **not wrapped** and takes no vps-op lock (S8, B4). Its only change on this branch is
-  the optional compose wrapper (V.12). The two crontab lines stay **byte-identical**. The probe's
+  the optional compose wrapper (§2, inert). The two crontab lines stay **byte-identical**. The probe's
   "script blob = HEAD" check holds after the deploy, as for any deploy.
 * **Interaction** (B1 to B3, double):
   - A deploy that starts during the backup **waits** in admission ("LCP backup lock held"), then deploys.
@@ -266,7 +256,7 @@ The review's F-21 bypass is closed.
   the isolation terminal (V.10).
 * **Rollback runbook (amends contract §15):**
   1. **Before** reinstalling `vps-op.v2`, freeze LCP deploys or revert the guard, in one of two ways:
-     - *revert*: revert `80bd726` (guard + CI wrapping) in a normal LCP release while v3 is still installed. The
+     - *revert*: revert the guard and the CI wrapping in a normal LCP release while v3 is still installed. The
        revert deploy itself runs coordinated. Without the guard `deploy-vps.sh` works as before;
      - *freeze*: disable the `deploy-dev-vps` workflow, and agree that nobody runs `deploy-vps.sh` by hand.
   2. Only then reinstall v2. Apply the same rule to every other project that carries guard v2 (CS ×4, Marcom ×1,
@@ -278,18 +268,19 @@ The review's F-21 bypass is closed.
 
 ### V.9 Item 7: tests, and the host acceptance checklist
 
-**Offline results (final runs; every failed run and every corrected rerun is preserved in `<evidence>/logs/v3/`):**
+**Offline suites** (local, root; no Docker daemon needed; every coordinator behaviour comes from the test double):
 
-| Suite | Result | Earlier runs kept |
+| Suite | What it covers | Total when written |
 | --- | --- | --- |
-| `docker/scripts/test/vps-op-v3.test.sh` (double; sections G, F, P, W, X, R, B, L) | **83 passed, 0 failed** (run6; run7 after a machine restart: 83/0) | run1 61/1 (W1 expectation wrong: the guard's verify path writes no nested journal line); run2–4 62/0, 64/0, 67/0; run5 79/3 (G17/F1/W8 expectations from before the one-failure-path change); BASELINE `cd08c73` 28/34; RED `bd19012` 68/15 |
-| `vps-op-static.check.sh` | **17 passed, 0 failed** (run2, run3-final) | run1-FAILED 13/1 (S5 matched comment text in the workflow; comments reworded) |
-| `vps-op-static.check.test.sh` (mutations) | **23 passed, 0 failed** (run2, run3-final) | run1 16/0, which exposed a checker bug: S4 used `grep -q` inside a pipefail pipeline (SIGPIPE) and passed falsely, so M12 was caught by S5 alone. Fixed with `grep -c` |
-| `ops/host/test/lcp-compose.test.sh` | **38 passed, 0 failed** (run2 with the limits, run3-final) | — |
-| `docker/scripts/test/migrate-object-ownership.test.sh` | **27 passed, 0 failed** (final) | — |
+| `docker/scripts/test/vps-op-static.check.sh` (runs in CI) | guard bytes and identity, line 3, no bypass / tuning variables, the CI command shape from the run text without comments, the job timeout without a YAML library | 18 |
+| `docker/scripts/test/vps-op-static.check.test.sh` | 30 mutations, each must fail the checker | 30 |
+| `docker/scripts/test/vps-op-v3.test.sh` | G (guard and contract probes), F (bounded steps), P (lost session, host log), W (the workflow's own run block), S (stops under **both** stop models of the double, fetch bound, early failures), X (contract example 2, for comparison), R (v2 models, breaker, v2.1 candidate), B (backup vs deploy), L (through the wrapper) | 96 |
+| `ops/host/test/lcp-compose.test.sh` | the wrapper's allow-list, pinning and policy, including the diff review's probes | 65 |
 
-The real deploy body is never run. Every run uses stub docker, curl and ssh, a throwaway git origin, and the
-double bind-mounted over `/usr/local/sbin` inside a private mount namespace.
+Proven only against the double's models (not against the real coordinator): the lock, admission, protected-period
+and nesting outcomes (G2–G14, W2–W7, B1–B3, R1–R6) and the stop cases (G10, S1–S4: the step is stopped before the
+coordinator exits under both the group and the direct-child stop model). Independent of the coordinator model,
+given that the guard passes: F, P, G15–G17, W1/W8, S5/S6, L and the static checks.
 
 **Host acceptance checklist** (an authorized window, as `leadpro`, harmless probe bodies only; never the real
 deploy body; **never `integrate_guard.sh test` with v3**). Record every output, failed ones included.
@@ -306,9 +297,11 @@ deploy body; **never `integrate_guard.sh test` with v3**). Record every output, 
 
      | Test | What it checks |
      | --- | --- |
-     | H-02 | the CI shape exactly: cwd, relative `$0`, args, `DEPLOY_PATH`, `VPS_OP_BUILD_WAIT` preserved; stdin passthrough; exactly one journal op `kind=build`; **`vps-op verify lcp build` prints nothing on stdout** (the guard silences only stderr) |
+     | H-02 | (canonical `/run/lock` paths only) the CI shape exactly: cwd, relative `$0`, args, `DEPLOY_PATH`, `VPS_OP_BUILD_WAIT` preserved; stdin passthrough; exactly one journal op `kind=build`; **`vps-op verify lcp build` prints nothing on stdout** (the guard silences only stderr) |
      | H-03 | outer build, build lock held, in a scratch repo: 75 with HEAD unchanged |
      | H-04 | SIGKILL of vps-op |
+     | H-04b | as leadpro: `vps-op lcp build -- bash -c 'timeout 120 sleep 100; :'`, then TERM vps-op — does `sleep` survive? (which stop model the real v3 follows) |
+     | H-04c | the same with a guarded harmless probe whose bounded step is `sleep`: no surviving step; the locks are free only after the step ended |
      | H-05 | ssh client killed, with and without `-tt` |
      | H-06 | backup detection as leadpro (hidepid?) |
      | H-07 | LOCKDIR |
@@ -319,9 +312,8 @@ deploy body; **never `integrate_guard.sh test` with v3**). Record every output, 
      | H-12 | BuildKit `oom_score_adj` and cgroup |
      | H-13 | waited seconds + run time well under 55 min |
 
-   - **Memory (V.12):**
-     - `MemAvailable` at the usual deploy times (admission needs ≥ 3,840 MB, or every deploy waits and then gets
-       75);
+   - **Memory:** `MemAvailable` at the usual deploy times (admission needs ≥ 3,840 MB, or every deploy waits and
+     then gets 75). With the follow-up limits deploy (§5), in addition:
      - after the first limited deploy, `docker stats --no-stream`;
      - `docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}'` for the three containers;
      - inside the api container,
@@ -341,6 +333,9 @@ deploy body; **never `integrate_guard.sh test` with v3**). Record every output, 
 3. **Before any v2 rollback:** H-RB1, H-RB2 and H-RB3 (V.8).
 
 ### V.10 Item 4: every SSH / host entry point, its kind and its wrapping
+
+(`<evidence>` = the workstream's evidence directory, outside Git: the patch specs for frozen lines are not part of
+this repository.)
 
 | Entry point | Kind | Wrapping (this branch, or a patch spec for a frozen line) |
 | --- | --- | --- |
@@ -422,41 +417,29 @@ from vps-op or the guard precedes the deploy's own first line on stdout/stderr e
 | F-05, F-01, F-02, F-22 to F-25 (gate, keys) | **later phase. Not implemented:** no gate, no forced command, `VPS_SSH_KEY` untouched (V.13) |
 | F-30, F-31, F-32 | patch specs (V.10); E1 kept argument-less; H-02 |
 
-### V.12 Item 5: container limits (`docker/compose.vps.yml`, proposed)
+**Diff review of the integration (D-xx), outcome:**
 
-| Service | `mem_limit` | `mem_reservation` | `cpus` |
-| --- | --- | --- | --- |
-| api | 1 GiB | 512 MiB | 1.0 |
-| postgres | 768 MiB | — | 0.75 |
-| web | 256 MiB | — | 0.25 |
-| **aggregate** | **2 GiB** | | **2 vCPU** |
+| Finding | Outcome |
+| --- | --- |
+| D-01 | **fixed**: stops are forwarded to the step's process group; G10, S1–S4 under both stop models |
+| D-02 | **fixed**: fetch bounded in the CI command and in the script; compose config / ps / logs bounded |
+| D-03 | **fixed in the template** (fixed project, pinned root-owned model, allow-listed keys, top-level volume and network checks); the template stays inert and must not be installed before the key-split / docker-group phase |
+| D-04 | **fixed**: early failures restore HEAD; the CI message points to the final-state line |
+| D-05 | **fixed** before the stack stage; during it HEAD is left on purpose and reported (V.6) |
+| D-06 / D-07 | **fixed**: two stop models in the double; canonical lock paths |
+| D-08 / D-09 | **fixed**: comment-free run text; awk timeout parse |
+| D-13 | **fixed**: `/dev/null` second tee output |
+| D-14 / D-16 | documented (V.6) |
+| D-15 | **fixed**: 255 = outcome unknown, with read-only checks |
+| D-17 | open (recommendation: wall-clock health deadline) |
+| D-10 / D-11 / D-12 | the container limits, the uid change and the role split are held back from the coordinator release (§3–§5) |
+| D-18 | sound; host test H-02 |
+| D-19 | corrected in this document and in `HOSTINGER_VPS_DEPLOYMENT.md` |
 
-No `cgroup_parent`: `vps-apps-lcp.slice` and the aggregate caps are not installed (contract §16).
+### V.12 Item 5: container limits
 
-* **api.**
-  - Local measurement over the full API suite (2,088 tests; a test copy on gateway 55580 / API 55581, because
-    ports 80/8080 belong to Workstream F): RSS 0.36 to 0.42 GiB at start.
-  - **Unconstrained, peak RSS 1.07 GiB, above the proposed limit.**
-  - Inside a 1 GiB memory cgroup the peak was 0.51 GiB RSS (0.46 GiB charged), with failcnt 0 and no OOM. Node
-    24's V8 sized its heap from host memory (`heap_size_limit` ≈ 8,384 MiB inside the 1 GiB cgroup), so it is
-    not cgroup-aware here and grows lazily.
-  - Hence **`NODE_OPTIONS=--max-old-space-size=512`**: under cap + 1 GiB the heavy subsets peaked at 0.47 GiB
-    RSS, with no OOM and no heap exhaustion.
-  - Validate on the VPS (V.9, memory). If the real working set approaches 1 GiB, raise the limit rather than the
-    heap cap.
-* **PostgreSQL.**
-  - The `postgres:16-alpine` defaults apply: no `command:` override; checked locally as `shared_buffers` 128 MB,
-    `max_connections` 100, `work_mem` 4 MB, `maintenance_work_mem` 64 MB, 3 autovacuum workers.
-  - The PSS sum of the cluster peaked at 106 MiB (21 processes) during the suite, so 768 MiB leaves room for
-    cache, maintenance and tooling sessions.
-* **web:** nginx; 256 MiB is ample.
-* **Recreate.**
-  - Limits apply when a container is **created**. The first deploy with this commit **recreates postgres once**
-    (a config change): a few seconds of database restart, with the volume kept.
-  - Stage 2B's `--force-recreate api` applies the limits; a `docker restart` does not.
-* The test-run failures in these measurement runs (6 of 2,088, plus 2 in the unconstrained run, which did not
-  recur) are harness artifacts. Six URL assertions expect `http://localhost(:80)`; workstream A's baseline at this
-  commit is 2077/0/11. The other two (b14 durable-queue timing, b21) did not recur under the limit.
+Held back from the coordinator release (diff review D-10): proposed limits, measurements and the heap cap are in
+§5, which is a separate, announced follow-up deploy.
 
 ### V.13 Item 6: identities (later phase; nothing implemented)
 
@@ -501,105 +484,103 @@ No `cgroup_parent`: `vps-apps-lcp.slice` and the aggregate caps are not installe
   - DRYRUN and LOCKDIR cannot be chosen by the client;
   - 64/70/75 pass through unchanged.
 
-### V.14 Remaining requests
+### V.14 Requests
 
-**Local Terminal (owner / host, in an authorized window; read-only unless stated):**
+**Host / owner (an authorized window; read-only unless stated):**
 
-1. The host acceptance checklist of V.9 (E1 argument-less, the §14 probes, H-02 to H-13, memory), with outputs
-   pasted back, failed ones included.
+1. The host acceptance checklist of V.9 (E1 argument-less, the §14 probes, H-02 to H-13 with H-04b/H-04c), with
+   outputs recorded, failed ones included.
 2. H-11: what admission counts as a backup, and how each takes its lock.
 3. The weekly `docker builder prune` root crontab line and its time (V.7).
-4. Approval to merge `claude/rel2-vps-op-v3` through the normal review. The first deploy is the release
-   verification of V.9: the journal entry, fingerprint `fae275ef…`, the SHA, CI success, the postgres recreate
-   noticed.
-5. Later and separately approved: the key split (V.13), the docker-group removal (wrapper), the UID flip, and
-   the role split (§2 to §4 below).
+4. The first coordinated deploy is the release verification of V.9.
 
-**Isolation terminal (coordinator team):**
+**Coordinator team (isolation terminal):**
 
-1. **Guard v2.1**, coordinator-owned:
-   - a fail-closed re-entry breaker;
-   - kinds light/build only;
-   - `POSIXLY_CORRECT=1` first;
-   - re-exec via `/bin/bash -p`;
-   - an identity of record over the whole block, including the per-project line.
-   LCP then swaps the block and the S3 hash and pin in one commit.
-2. Answers from the v3 source:
-   - does `verify` print anything on stdout;
-   - the journal `cmd` for `bash -c`;
-   - is the environment passed through to the command;
-   - does `verify` honour `VPS_OP_LOCKDIR`;
-   - the **backup-lock detection method** (F-19b);
-   - is the admission wait the same budget as `VPS_OP_BUILD_WAIT` (F-28);
-   - SIGPIPE / pdeathsig handling;
-   - is vps-op a shell script;
-   - plus the review's Appendix B.
-3. v2 / v1 nesting semantics, or H-RB1 run by them, before any v2 rollback. Correct contract §2 and §15
-   ("backward-compatible with v2") and §10 ("nothing changed" does not hold for example 2).
-4. The **gate source** (sha256 `8162b4aa…`), re-validated against v3, with LCP's template classified **build**
-   (§14 says `light`).
-5. Contract §14 release verification: `cmd=bash:deploy-vps.sh` is not what the outer wrapper produces (V.9).
-6. The v3.1 recommendations of the review's §4. LCP depends most on 2, 4, 5, 6, 7, 9, 10 and 12.
-
-### V.15 Evidence (`<evidence>` = the workstream's evidence directory, outside Git)
-
-* `<evidence>/logs/v3/`: every run named in V.9, V.10 and V.12, including the failed and aborted ones:
-  - `vps-op-v3.test.run1…7` (run7 = final, after the restart), `BASELINE-cd08c73-noguard`, `RED-bd19012-no-F09-F12` (+ `.note`);
-  - `vps-op-static.check.run1-FAILED/run2/run3-final`, `vps-op-static.check.test.run1-S4-pipefail-bug/run2/run3-final`;
-  - `b30-runner-unit-PATCHED.run1-stub-not-updated` / `PATCHED`;
-  - `stage2b-test-PATCHED.run1` (spec v1), `PATCHED.run2-spec-v2`, `UNPATCHED-same-clone`;
-  - `stage2a-cond9-offline`;
-  - `api-suite-mem(.json)`, `api-suite-cg1g(.json)`, `api-heavy-cg1g`, `api-heavy-cg1g-heapcap512`,
-    `mem-peaks-*.txt(.series)`;
-  - `api-suite-mem.ABORTED-direct-port-8080`, `mem-peaks-ABORTED`;
-  - `lcp-compose.test.run2`, `lcp-compose.test.run3-final`, `migrate-object-ownership.test.final`.
-* `<evidence>/patches/v3/`: the three specs, plus the superseded Stage 2B v1 spec.
-* `<evidence>/analysis/`: the condition 9 extraction, the Stage 2B test edit (v2), and this section.
-* `<evidence>/baseline-scripts/`: the `cd08c73` and `bd19012` scripts used for the red runs.
+1. Guard v2.1, coordinator-owned: a fail-closed re-entry breaker; kinds light/build only; `POSIXLY_CORRECT=1`
+   first; re-exec via `/bin/bash -p`; an identity of record over the whole block including the per-project line.
+2. Answers from the v3 source: does `verify` print on stdout; the journal `cmd` for `bash -c`; is the environment
+   passed through; does `verify` honour `VPS_OP_LOCKDIR`; the backup-lock detection method; is the admission wait
+   the same budget as `VPS_OP_BUILD_WAIT`; how a stop reaches the command (child, process group, cgroup);
+   SIGPIPE / pdeathsig handling; is vps-op a shell script.
+3. v2 / v1 nesting semantics (or H-RB1) before any v2 rollback; corrections to contract §2/§15 and §10.
+4. The gate source (sha256 `8162b4aa…`), re-validated on v3 with LCP's template classified `build`.
+5. Contract §14: the release-verification `cmd` name under the outer wrapper.
+6. The v3.1 recommendations of the independent review.
 
 ---
 
-## 2. Least-privilege deploy account (wrapper implemented: `ops/host/lcp-compose`, tests 38/38 + vps-op-v3 L1-L3)
+## 2. Least-privilege deploy account (compose wrapper: inert template, do not install yet)
+
+**`ops/host/lcp-compose` must not be installed before the owner approves the key-split / docker-group phase.** It
+is a defence-in-depth filter over a rendered compose model, not a proven boundary. Until it is installed,
+`deploy-vps.sh` and `backup-postgres.sh` call `docker compose` directly; they switch to `sudo -n lcp-compose` only
+when it exists **and** the account is no longer in the docker group.
 
 What needs Docker today (as `leadpro` via the docker group):
 
 | Tool | Docker use | Without the group |
 | --- | --- | --- |
-| `deploy-vps.sh` | compose config/build/run/up/ps/logs | **adapted**: wrapper (exact 8 vectors) |
-| `backup-postgres.sh` (cron) | compose ps, exec pg_dump | **adapted**: wrapper (2 vectors) |
+| `deploy-vps.sh` | compose config/build/run/up/ps/logs | wrapper (the exact vectors) |
+| `backup-postgres.sh` (cron) | compose ps, exec pg_dump | wrapper (2 vectors) |
 | `backup-check.sh`, `verify-hosted-backup.sh` | none | unaffected |
 | Stage 2A/2B scripts | compose exec (psql, api node), docker inspect/volume/run, recreate api | owner ops window with temporary docker access |
 | B30 toolkit, A3 rehearsal | docker run (`--user 0:0` on volumes), network/volume create/rm | ops window |
-| Kit 3.2 | compose exec/run/build (project `lcp-rehearsal` too), docker run/ps/image inspect | ops window |
-| `migrate-object-ownership.sh`, `role-split*.sql` | docker run / compose exec | ops window |
+| Operator kit | compose exec/run/build (project `lcp-rehearsal` too), docker run/ps/image inspect | ops window |
 
-`lcp-compose` (root 0755, one sudoers rule `leadpro ALL=(root) NOPASSWD: /usr/local/sbin/lcp-compose`, `env_reset`):
-fixed project dir and files; **only** the exact argument vectors of deploy + backup (anything else — `down -v`,
-`exec … sh`, arbitrary `run`, `--user 0`, psql, redis, `--no-cache`, extra `-f`, profiles, `logs -f` — refused
-before docker is called); before every build/up/run it renders the merged configuration (after `.env`
-interpolation) and applies a policy: services ⊆ {api, web, postgres} with their images; no privileged, cap_add,
-devices, security_opt, host pid/ipc/network/userns/cgroup, volumes_from, service secrets/configs; bind mounts
-only the GCS key (read-only) and `/opt/lead-capture-pro/data/objects`; named volumes only pgdata/objectdata/redisdata;
-host ports only on 127.0.0.1; build context = the checkout, the two Dockerfiles, no build network / privilege /
-entitlement / secret / ssh; `docker/.env` must be the documented symlink to the 600 env file of `leadpro`;
-compose files must be regular files. Tests run the policy against the **real** merged config of this repo's
-compose files (client-side `docker compose config`) and 14 mutations (privileged, cap_add, pid/network host,
-`/` bind, writable credential, 0.0.0.0 web, published postgres, renamed image, outer build context, host-file
-secret, redis via the env file, retargeted env symlink, env 644, symlinked compose file) — all refused for
-build/up, read-only `ps` still allowed.
-`deploy-vps.sh` / `backup-postgres.sh` switch to `sudo -n lcp-compose` automatically when it exists **and**
-`leadpro` is not in the docker group; otherwise unchanged.
+**The wrapper** (root 0755, one sudoers rule `leadpro ALL=(root) NOPASSWD: /usr/local/sbin/lcp-compose`,
+`env_reset`):
 
-**Migration:** install wrapper + sudoers (`visudo -c`) · `sudo -n -l -U leadpro` shows exactly the one rule ·
-`gpasswd -d leadpro docker` · next deploy and a manual `bash docker/scripts/backup-postgres.sh` (KEEP default) go
-through the wrapper; the 04:30 probe stays green · **ops windows:** the owner adds the account to the docker group for the window
-(`gpasswd -a leadpro docker`, new SSH sessions only) and removes it afterwards. **Rollback:** `gpasswd -a leadpro docker`
-(scripts fall back automatically). Residual: images are still built from the account's checkout (BuildKit
-sandbox, no host mounts); the policy blocks host escalation through compose.
+* **Fixed project:** `-p card-scanner-pro` on every call, and the rendered name must match. The env file may set
+  no `COMPOSE_*` name except `COMPOSE_PROFILES`, and no `DOCKER_*` name.
+* **Root-owned, pinned model:** the compose model is read from `/etc/lcp-compose/{docker-compose.yml,
+  compose.vps.yml}` (directory and files owned by root, not group/world-writable, no symlinks). The checkout's two
+  compose files must be byte-identical to them. A deployment that changes a compose file is refused until the
+  owner has reviewed the change and re-pinned it. The deploy account owns the checkout, so without this it could
+  edit the policy's input.
+* **Only the exact argument vectors** of the deployment and the nightly backup. Anything else (`down -v`,
+  `exec … sh`, an arbitrary `run`, `--user 0`, psql, redis, `--no-cache`, an extra `-f`, profiles, `logs -f`) is
+  refused before docker is called.
+* **Policy on the rendered model** before every build / up / run:
+  - top-level keys only name / services / volumes / networks;
+  - volumes only pgdata / objectdata / redisdata, local to this project: no driver, `driver_opts`, external or
+    foreign name;
+  - networks only this project's default;
+  - services ⊆ {api, web, postgres} with their images;
+  - an **allow-list of service keys** (build, command, cpus, depends_on, entrypoint, env_file, environment,
+    group_add, healthcheck, image, mem_limit, mem_reservation, networks, ports, profiles, restart, volumes). Hence
+    `user`, `privileged`, `cap_add`, `devices`, `device_cgroup_rules`, `security_opt`, `sysctls`,
+    `oom_score_adj`, `runtime`, `tmpfs`, `ulimits`, `extra_hosts`, `pid`/`ipc`/`network_mode`/`userns_mode`,
+    `cgroup_parent`, `volumes_from`, secrets and configs are refused;
+  - `group_add` numeric and never 0;
+  - bind mounts only the GCS key (read-only) and `/opt/lead-capture-pro/data/objects`;
+  - host ports only on 127.0.0.1;
+  - build only `context` = the checkout, the two Dockerfiles, `target`, `args`;
+  - `env_file` only `docker/.env`, which must be the documented symlink to the mode-600 env file of `leadpro`.
+* **Residual risk (stated, not solved):** the Dockerfiles stay in the account's checkout. Build steps therefore
+  run account-chosen code inside BuildKit's sandbox (no host mounts, no privilege, no build-network options). A
+  policy over a rendered model refuses only what it knows about.
+* **Tests:** `ops/host/test/lcp-compose.test.sh` renders the policy input with the real client-side
+  `docker compose config` from this repository's compose files. It covers:
+  - the allow-list;
+  - 30 policy mutations, including the diff review's probes (a top-level bind of host `/` with `user: "0:0"`, a
+    foreign `COMPOSE_PROJECT_NAME`, `device_cgroup_rules`, `oom_score_adj`, `sysctls`);
+  - six pinning cases;
+  - the fixed-file checks.
 
+  The acceptance suite's L1–L3 run a coordinated deploy, its rollback and a backup through it.
 
-Under vps-op v3 the wrapper runs **inside** the build lock: the guard is the script's first command, and every
-compose call (deploy, rollback, backup) passes the wrapper (vps-op-v3.test.sh L1-L3).
+**Migration (only after the key-split / docker-group phase is approved):**
+1. Install the wrapper and the pinned copies (`install -o root -m 644` into `/etc/lcp-compose`), plus the sudoers
+   rule (`visudo -c`).
+2. `sudo -n -l -U leadpro` shows exactly the one rule.
+3. `gpasswd -d leadpro docker`.
+4. The next deploy and a manual `bash docker/scripts/backup-postgres.sh` go through the wrapper, and the 04:30
+   probe stays green.
+
+* **Every compose-file change** in a release needs the owner to re-pin before its deploy.
+* **Ops windows:** the owner adds the account to the docker group for the window (`gpasswd -a`, new SSH sessions
+  only) and removes it afterwards.
+* **Rollback:** `gpasswd -a leadpro docker`; the scripts fall back automatically.
 
 ## 3. to 5. UID change, database role split, resource allocation (follow-up branch)
 
@@ -636,6 +617,4 @@ sections. Nothing on this branch depends on them.
 * `docs/BACKUP_AND_RECOVERY.md` §4.1 / the toolkit's "create the dump's owner role" holds only while one role owns
   everything — it breaks after a role split (documented, helper added).
 * The api receives `POSTGRES_PASSWORD` (superuser) through `env_file: .env`; a role split alone does not remove
-  superuser reach — step D6 of §4 does.
-* `docs/HOSTINGER_VPS_DEPLOYMENT.md` §5 said no runtime limits are imposed; the proposed limits change that once
-  approved (§5).
+  superuser reach (the role-split plan, §4 on the follow-up branch, covers it).
