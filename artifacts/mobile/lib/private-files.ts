@@ -42,9 +42,11 @@ type Trusted = Exclude<ClassifiedFileUrl, { kind: "rejected" }>;
  * keeps every custom header — X-Storage-Capability included — and on a 307/308
  * it re-sends the upload body. The protection there is therefore that the
  * origin never redirects these routes: the API answers /api/scans/<id>/image
- * and /api/files/* directly (test/contact-card-image-url.test.ts), and the
- * post-deploy smoke check confirms that no 3xx comes back through the reverse
- * proxy either.
+ * and /api/files/* directly (test/contact-card-image-url.test.ts). Whether the
+ * hosted reverse proxy in front of it also never answers them with a 3xx is
+ * NOT checked by the deploy script: it is a manual, read-only check in the
+ * owner's local-terminal smoke procedure after a deploy (release-candidate
+ * report, §5.3), still to be run on the hosted stack.
  */
 export function redirectPolicy(target: Trusted): "error" | "follow" {
   return target.kind === "first_party" ? "error" : "follow";
