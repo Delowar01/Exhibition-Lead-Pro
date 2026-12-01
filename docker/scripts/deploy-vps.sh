@@ -54,6 +54,8 @@ HEALTH_TIMEOUT_S="${HEALTH_TIMEOUT_S:-150}"
 PREV_GOOD=""
 [ -f "$STATE_DIR/current-deploy.sha" ] && PREV_GOOD="$(cat "$STATE_DIR/current-deploy.sha")"
 STAGE=pre
+FINAL_PRINTED=0
+STACK_UNKNOWN=""   # set when the running stack may not match either commit (a failed rollback, a stop during the stack stage or the rollback)
 
 # ── Survive a lost SSH session (review F-12) ────────────────────────────────
 # CI runs this over a non-PTY SSH session. When that session drops (job
@@ -80,8 +82,28 @@ if [ -d "$STATE_DIR" ] && [ ! -L "$DEPLOY_LOG" ]; then
 fi
 exec > >(trap '' INT TERM HUP; exec tee -p -a "$LOG_TARGET" /dev/null) 2>&1
 TEE_PID=$!
-# Let tee drain before the coordinator ends the operation.
-trap 'exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true' EXIT
+TEE_PIPE="$(readlink "/proc/$$/fd/1" 2>/dev/null || true)"
+# The run's last act (review RR-01, RR-04). On an unsuccessful exit that has not
+# printed it yet (a `set -e` exit), the final-state line. Then every descriptor
+# of this shell that still leads into the log pipe is closed: while a REDIRECTED
+# step runs (`… > file`, `… >&2`) bash parks a copy of the pipe on a saved
+# descriptor (≥ 10), and a stop can exit inside that redirection, so closing
+# 1 and 2 alone would leave tee without EOF. tee then gets at most 5 s to drain:
+# never an unbounded wait, because the coordinator's locks are held until this
+# process has ended.
+on_exit() {
+  local rc=$? fd
+  [ "$rc" = 0 ] || [ "$FINAL_PRINTED" = 1 ] || final_state
+  exec 1>&- 2>&-
+  if [ -n "$TEE_PIPE" ]; then
+    for fd in /proc/$$/fd/*; do
+      fd="${fd##*/}"; [ "$fd" -gt 2 ] 2>/dev/null || continue
+      [ "$(readlink "/proc/$$/fd/$fd" 2>/dev/null)" = "$TEE_PIPE" ] && eval "exec $fd>&-"
+    done
+  fi
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do kill -0 "$TEE_PID" 2>/dev/null || break; sleep 0.25; done
+}
+trap on_exit EXIT
 echo "[deploy] $(date -u +%FT%TZ) start $SHA ($BRANCH)"
 [ "$LOG_TARGET" != /dev/null ] || echo "[deploy] WARNING: no host log ($DEPLOY_LOG: state directory missing, symlinked or not writable) — this session is the only record"
 
@@ -108,11 +130,18 @@ log()  { echo "[deploy] $*"; }
 # whether HEAD equals current-deploy.sha (what the backup-health probe and the
 # Stage 2A verifier compare).
 final_state() {
-  local head marker
+  local head marker checks
+  FINAL_PRINTED=1
   head="$(git -C "$APP_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
   marker="$(cat "$STATE_DIR/current-deploy.sha" 2>/dev/null || echo none)"
-  if [ "$head" = "$marker" ]; then echo "[deploy] final state: HEAD=$head current-deploy.sha=$marker (settled)" >&2
-  else echo "[deploy] final state: HEAD=$head current-deploy.sha=$marker (DIFFERENT — the backup-health probe reports deployment-drift until a deployment completes; see the lines above)" >&2; fi
+  checks="check read-only: docker compose ps (in $APP_DIR/docker), curl -fsS $HEALTH_URL/api/readyz, tail -n 60 $DEPLOY_LOG"
+  if [ "$head" = "$marker" ] && [ -z "$STACK_UNKNOWN" ]; then
+    echo "[deploy] final state: HEAD=$head current-deploy.sha=$marker (settled)" >&2
+  elif [ "$head" = "$marker" ]; then
+    echo "[deploy] final state: HEAD=$head current-deploy.sha=$marker (HEAD settled — STACK STATE UNKNOWN: $STACK_UNKNOWN; $checks)" >&2
+  else
+    echo "[deploy] final state: HEAD=$head current-deploy.sha=$marker (DIFFERENT — the backup-health probe reports deployment-drift until a deployment completes${STACK_UNKNOWN:+; STACK STATE UNKNOWN: $STACK_UNKNOWN}; $checks)" >&2
+  fi
 }
 # restore_head: HEAD back to the previous known-good commit, used when nothing
 # running depends on the new one (before the stack stage). Never forces: a
@@ -177,14 +206,24 @@ on_stop() {  # <signal> <exit status>
     kill -TERM -- "-$STEP_PID" 2>/dev/null; kill -TERM "$STEP_PID" 2>/dev/null
     wait "$STEP_PID" 2>/dev/null          # timeout escalates to KILL after T_KILL
   fi
+  # A stop in the instant between starting a step and recording its pid
+  # (review RR-02): stop every other child of this shell, and wait for it —
+  # never the log writer (tee ignores TERM anyway).
+  local kid
+  if command -v pgrep >/dev/null 2>&1; then
+    for kid in $(pgrep -P $$ 2>/dev/null); do [ "$kid" = "$TEE_PID" ] && continue; kill -TERM -- "-$kid" 2>/dev/null; kill -TERM "$kid" 2>/dev/null; done
+    for kid in $(pgrep -P $$ 2>/dev/null); do [ "$kid" = "$TEE_PID" ] && continue; wait "$kid" 2>/dev/null; done
+  fi
   if [ "$ROLLING_BACK" = 1 ]; then
+    STACK_UNKNOWN="the stop came during the automatic rollback to $PREV_GOOD"
     echo "[deploy] the stop came during the automatic rollback to $PREV_GOOD — the stack may be partly rolled back; finish with a normal deploy of $PREV_GOOD" >&2
   else
     case "$STAGE" in
       pre|checkout) restore_head;;
       images) restore_head
               echo "[deploy] nothing running was touched; the :latest image tags may already point at images built from $SHA — the next deployment rebuilds both" >&2;;
-      stack)  echo "[deploy] the stack was being (re)started: HEAD is left at $SHA on purpose (containers may already run parts of it); current-deploy.sha still names ${PREV_GOOD:-none} — finish with a normal deploy (of $SHA, or of ${PREV_GOOD:-the previous commit})" >&2;;
+      stack)  STACK_UNKNOWN="the stop came while the stack was being (re)started"
+              echo "[deploy] the stack was being (re)started: HEAD is left at $SHA on purpose (containers may already run parts of it); current-deploy.sha still names ${PREV_GOOD:-none} — finish with a normal deploy (of $SHA, or of ${PREV_GOOD:-the previous commit})" >&2;;
     esac
   fi
   final_state
@@ -272,12 +311,14 @@ deploy_failed() {  # <reason>
     final_state; exit 1
   fi
   cd "$APP_DIR"
-  git -c advice.detachedHead=false checkout --quiet --detach "$PREV_GOOD"
   if [ "$STAGE" = checkout ]; then
+    git -c advice.detachedHead=false checkout --quiet --detach "$PREV_GOOD"
     echo "[deploy] nothing was built or started: checkout restored to $PREV_GOOD (running stack unchanged) — deployment of $SHA still FAILED" >&2
     final_state; exit 1
   fi
+  # Set before the checkout (review RR-03): a stop from here on is a stop during the rollback.
   ROLLING_BACK=1
+  git -c advice.detachedHead=false checkout --quiet --detach "$PREV_GOOD"
   echo "[deploy] attempting rollback to previous known-good $PREV_GOOD" >&2
   cd docker
   # Rollback rebuilds/restarts ONLY the application (api/web) at the previous
@@ -291,6 +332,7 @@ deploy_failed() {  # <reason>
   if [ "$rc" = 0 ] && wait_healthy; then
     echo "[deploy] rollback to $PREV_GOOD is healthy — deployment of $SHA still FAILED" >&2
   else
+    STACK_UNKNOWN="the rollback to $PREV_GOOD failed or is unhealthy"
     echo "[deploy] rollback to $PREV_GOOD ALSO failed or unhealthy — manual intervention required" >&2
   fi
   final_state; exit 1

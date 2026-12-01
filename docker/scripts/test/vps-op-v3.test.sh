@@ -287,7 +287,8 @@ tv "S11 the rollback ALSO fails: the final state does not say 'settled', it says
 t  "S12 ROLLING_BACK=1 is set before the rollback's checkout of the previous commit (review RR-03)" bash -c 'b="$(awk "/^deploy_failed\(\) \{/{f=1} f; f && /^}/{exit}" "$1")"; r="$(grep -n "^  ROLLING_BACK=1" <<<"$b" | head -1 | cut -d: -f1)"; c="$(grep -n "attempting rollback" <<<"$b" | head -1 | cut -d: -f1)"; k="$(grep -n "checkout --quiet --detach \"\$PREV_GOOD\"" <<<"$b" | tail -1 | cut -d: -f1)"; [ -n "$r" ] && [ -n "$k" ] && [ -n "$c" ] && [ "$r" -lt "$k" ] && [ "$k" -lt "$c" ]' _ "$DEPLOY"
 # RR-02: a stop in the instant before the step's pid is recorded — on_stop must still stop the step, and never the logger.
 { echo '#!/bin/bash'; echo 'set -euo pipefail'
-  echo "APP_DIR='$T/app' STATE_DIR='$T/env' PREV_GOOD='$C1' SHA='$C2' STAGE=images ROLLING_BACK=0 STEP_PID=''"
+  echo "APP_DIR='$T/app' STATE_DIR='$T/env' PREV_GOOD='$C1' SHA='$C2' STAGE=images ROLLING_BACK=0 STEP_PID='' FINAL_PRINTED=0 STACK_UNKNOWN=''"
+  echo "HEALTH_URL='http://127.0.0.1:18080' DEPLOY_LOG='$T/h.log'   # the variables the extracted functions use"
   echo "exec > >(trap '' INT TERM HUP; exec tee -a '$T/h.log' /dev/null) 2>&1; TEE_PID=\$!"
   awk '/^(final_state|restore_head|on_stop)\(\) *\{/{f=1} f{print} f && /^}/{f=0}' "$DEPLOY"
   echo "trap 'on_stop TERM 143' TERM"
