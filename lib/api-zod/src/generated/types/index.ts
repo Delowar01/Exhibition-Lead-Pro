@@ -783,6 +783,8 @@ export * from './savedSearchKind';
 export * from './savedSearchList';
 export * from './savedSearchUpdate';
 export * from './scan';
+export * from './scanAlreadySaved';
+export * from './scanAlreadySavedCode';
 export * from './scanFieldConfidences';
 export * from './scanInput';
 export * from './scanInputAppLanguage';

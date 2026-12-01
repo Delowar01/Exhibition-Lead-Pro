@@ -1893,7 +1893,7 @@ export interface ContactInput {
      */
   cardImageUrl?: string | null;
   /**
-     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record.
+     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record. A scan already linked to a live contact is saved once: the server responds 409 ScanAlreadySaved with that contact and creates or re-links nothing (recording the capture on that same contact with add_interaction stays allowed).
      * @nullable
      */
   scanId?: number | null;
@@ -3234,6 +3234,22 @@ export interface ExistingContactFound {
   interactionCount: number;
   /** @nullable */
   lastInteractionDate?: string | null;
+}
+
+export type ScanAlreadySavedCode = typeof ScanAlreadySavedCode[keyof typeof ScanAlreadySavedCode];
+
+
+export const ScanAlreadySavedCode = {
+  scan_already_saved: 'scan_already_saved',
+} as const;
+
+/**
+ * Returned (409) by POST /contacts when the scan named by scanId is already linked to a live contact of the tenant: the card was saved before (an earlier save whose answer was lost, another device). Nothing is created and the scan is not re-linked.
+ */
+export interface ScanAlreadySaved {
+  code: ScanAlreadySavedCode;
+  message: string;
+  contact: Contact;
 }
 
 export type OrganizationMatchMatchType = typeof OrganizationMatchMatchType[keyof typeof OrganizationMatchMatchType];

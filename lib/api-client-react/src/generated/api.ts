@@ -346,6 +346,7 @@ import type {
   SavedSearchList,
   SavedSearchUpdate,
   Scan,
+  ScanAlreadySaved,
   ScanInput,
   ScanList,
   ScopedAnalytics,
@@ -8765,7 +8766,7 @@ export const createContact = async (contactInput: ContactInput, options?: Reques
 
 
 
-export const getCreateContactMutationOptions = <TError = ErrorType<ExistingContactFound>,
+export const getCreateContactMutationOptions = <TError = ErrorType<ExistingContactFound | ScanAlreadySaved>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createContact>>, TError,{data: BodyType<ContactInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createContact>>, TError,{data: BodyType<ContactInput>}, TContext> => {
 
@@ -8794,12 +8795,12 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateContactMutationResult = NonNullable<Awaited<ReturnType<typeof createContact>>>
     export type CreateContactMutationBody = BodyType<ContactInput>
-    export type CreateContactMutationError = ErrorType<ExistingContactFound>
+    export type CreateContactMutationError = ErrorType<ExistingContactFound | ScanAlreadySaved>
 
     /**
  * @summary Create contact
  */
-export const useCreateContact = <TError = ErrorType<ExistingContactFound>,
+export const useCreateContact = <TError = ErrorType<ExistingContactFound | ScanAlreadySaved>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createContact>>, TError,{data: BodyType<ContactInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
  ): UseMutationResult<
         Awaited<ReturnType<typeof createContact>>,

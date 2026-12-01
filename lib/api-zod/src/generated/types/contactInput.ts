@@ -67,7 +67,7 @@ export interface ContactInput {
      */
   cardImageUrl?: string | null;
   /**
-     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record.
+     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record. A scan already linked to a live contact is saved once: the server responds 409 ScanAlreadySaved with that contact and creates or re-links nothing (recording the capture on that same contact with add_interaction stays allowed).
      * @nullable
      */
   scanId?: number | null;

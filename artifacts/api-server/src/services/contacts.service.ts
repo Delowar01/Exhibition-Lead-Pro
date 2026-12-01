@@ -229,6 +229,11 @@ export type CreateContactResult =
       previousEvents: string[];
       interactionCount: number;
       lastInteractionDate: string | null;
+    } }
+  | { status: 409; body: {
+      code: "scan_already_saved";
+      message: string;
+      contact: ReturnType<typeof formatContact>;
     } };
 
 /**
@@ -269,6 +274,24 @@ export async function createContact(user: AuthUser, input: CreateContactInput): 
   if (scanId != null) {
     scanRow = await scansRepo.findById(user, scanId);
     if (!scanRow || scanRow.companyId !== companyId) throw new AppError(400, "Invalid scanId");
+  }
+  // A card is saved once: when its scan already names a live contact of this
+  // tenant (an earlier save whose answer was lost, another device, a second
+  // tap), nothing is created and the scan is not re-linked — 409 with that
+  // contact. Recording the capture on that very contact again is allowed (it
+  // changes nothing).
+  if (scanRow && scanRow.contactId != null) {
+    const linked = await contactsRepo.findById(user, scanRow.contactId);
+    if (linked && linked.companyId === companyId && !(dedupeResolution === "add_interaction" && matchedContactId === linked.id)) {
+      return {
+        status: 409,
+        body: {
+          code: "scan_already_saved",
+          message: `This card is already saved as ${linked.fullName ?? "a contact"}.`,
+          contact: await formatOne(linked),
+        },
+      };
+    }
   }
   // Context fields for the permanent interaction record: prefer values already
   // persisted on the scan at capture time, fall back to the create payload.

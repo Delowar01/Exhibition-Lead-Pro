@@ -2671,13 +2671,17 @@ paths:
                 $ref: "#/components/schemas/Contact"
         "409":
           description: >-
-            A probable existing contact was found (high-confidence match) and no
-            dedupeResolution was provided. Nothing was created; the client must present the
-            options to the user and re-submit with an explicit resolution.
+            Nothing was created. Either a probable existing contact was found
+            (high-confidence match) and no dedupeResolution was provided
+            (ExistingContactFound: the client must present the options to the user and
+            re-submit with an explicit resolution), or the scan named by scanId is already
+            saved as a live contact (ScanAlreadySaved: the save is complete).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ExistingContactFound"
+                oneOf:
+                  - $ref: "#/components/schemas/ExistingContactFound"
+                  - $ref: "#/components/schemas/ScanAlreadySaved"
 
   /contacts/{id}:
     get:
@@ -11336,6 +11340,9 @@ components:
           description: >-
             The scan (interaction) this contact is being created from. When set, the scan is
             permanently linked to the created (or matched) contact as an interaction record.
+            A scan already linked to a live contact is saved once: the server responds 409
+            ScanAlreadySaved with that contact and creates or re-links nothing (recording the
+            capture on that same contact with add_interaction stays allowed).
         dedupeResolution:
           type: ["string", "null"]
           enum: [add_interaction, create_separate, null]
@@ -12783,6 +12790,22 @@ components:
         lastInteractionDate:
           type: ["string", "null"]
           format: date-time
+
+    ScanAlreadySaved:
+      type: object
+      required: [code, message, contact]
+      description: >-
+        Returned (409) by POST /contacts when the scan named by scanId is already linked to a
+        live contact of the tenant: the card was saved before (an earlier save whose answer was
+        lost, another device). Nothing is created and the scan is not re-linked.
+      properties:
+        code:
+          type: string
+          enum: [scan_already_saved]
+        message:
+          type: string
+        contact:
+          $ref: "#/components/schemas/Contact"
 
     OrganizationMatch:
       type: object

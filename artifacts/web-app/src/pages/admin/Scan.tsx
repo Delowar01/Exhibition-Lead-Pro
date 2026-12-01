@@ -56,6 +56,7 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { useLocation, Link } from "wouter";
 import { safeCardImageSrc } from "@/lib/card-image";
+import { scanAlreadySavedContactId } from "@/lib/scan-save";
 
 interface ScannedFields {
   firstName: string;
@@ -487,6 +488,17 @@ export default function AdminScan() {
     setLocation(`/admin/contacts/${res.id}`);
   };
 
+  // This card is already saved as a contact (a second click, back after a save):
+  // nothing new was created — open that contact. Returns false for any other failure.
+  const openIfAlreadySaved = (err: unknown): boolean => {
+    const savedId = scanAlreadySavedContactId(err);
+    if (savedId === null) return false;
+    setDedupeDialogOpen(false);
+    toast({ title: "Already saved", description: "This card is already saved as a contact." });
+    setLocation(`/admin/contacts/${savedId}`);
+    return true;
+  };
+
   const handleSaveContact = () => {
     if (!scannedData) return;
 
@@ -495,6 +507,7 @@ export default function AdminScan() {
       {
         onSuccess: saveContactSuccess,
         onError: (err) => {
+          if (openIfAlreadySaved(err)) return;
           if (
             err instanceof ApiError &&
             err.status === 409 &&
@@ -523,7 +536,8 @@ export default function AdminScan() {
           toast({ title: "Interaction added", description: "The capture was linked to the existing contact." });
           setLocation(`/admin/contacts/${res.id}`);
         },
-        onError: () => {
+        onError: (err) => {
+          if (openIfAlreadySaved(err)) return;
           toast({ variant: "destructive", title: "Failed to add interaction", description: "Could not link the capture." });
         },
       }
@@ -538,7 +552,8 @@ export default function AdminScan() {
           setDedupeDialogOpen(false);
           saveContactSuccess(res);
         },
-        onError: () => {
+        onError: (err) => {
+          if (openIfAlreadySaved(err)) return;
           toast({ variant: "destructive", title: "Failed to save", description: "Could not save the contact." });
         },
       }
