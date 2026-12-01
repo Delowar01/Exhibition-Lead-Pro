@@ -337,7 +337,9 @@ JSON
   printf '#!/bin/bash\n[ "$1" = -n ] && shift\necho "sudo $*" >> "$STUB_CALLS"\nexec bash "$@"\n' > "$T/bin/sudo"
   printf '#!/bin/bash\n[ "$1" = -Gn ] && { echo "leadpro"; exit 0; }\nexec /usr/bin/id "$@"\n' > "$T/bin/id"
   chmod 755 "$T/bin/sudo" "$T/bin/id"
-  WENV=(LCP_COMPOSE_WRAPPER="$WRAPPER" LCP_COMPOSE_APP_DIR="$T/app" LCP_COMPOSE_STATE_DIR="$T/env" LCP_COMPOSE_DOCKER="$T/bin/docker" LCP_COMPOSE_DEPLOY_USER="$(/usr/bin/id -un)" STUB_CONFIG_JSON="$T/config.json")
+  # the wrapper reads the compose model from root-owned pinned copies, byte-identical to the checkout's
+  mkdir -p "$T/pin"; chmod 755 "$T/pin"; install -m 644 "$T/app/docker/docker-compose.yml" "$T/app/docker/compose.vps.yml" "$T/pin/"
+  WENV=(LCP_COMPOSE_WRAPPER="$WRAPPER" LCP_COMPOSE_APP_DIR="$T/app" LCP_COMPOSE_STATE_DIR="$T/env" LCP_COMPOSE_DOCKER="$T/bin/docker" LCP_COMPOSE_DEPLOY_USER="$(/usr/bin/id -un)" LCP_COMPOSE_PIN_DIR="$T/pin" STUB_CONFIG_JSON="$T/config.json")
   reset; dep "${WENV[@]}"
   tv "L1 coordinated deploy through sudo + wrapper: success, no direct docker compose call, nothing refused" "0 $C2 0 0" "$RC $(marker) $(grep -c '^docker compose -f docker-compose.yml' "$STUB_CALLS") $(grep -c REFUSED <<<"$OUT")"
   reset; dep "${WENV[@]}" BAD_SHA="$C2"
