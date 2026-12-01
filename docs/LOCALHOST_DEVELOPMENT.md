@@ -255,6 +255,22 @@ Earlier references: B25 Correction 4 run (2026-10-02, fs driver) API 1480 passed
 > driver; storage failures are fixed by configuration (§5), never by skipping.
 > **Every remaining skip is intentional and classified:** `b9-reports-exports.test.ts` › on-demand exports › "without object storage (degraded, environment-gated) › fails safely: 502 response and a recorded failed run" — the deliberate mirror of the with-storage branches (`describe.runIf(!STORAGE)` vs `describe.runIf(STORAGE)`): exactly one side runs depending on `readyz.checks.storage`, and with storage configured the degraded branch is the one that skips. The only other conditional skips in the suite (`b22c1-ocr-unconfigured.test.ts`, `ctx.skip` when the running API holds a live Gemini credential) do not trigger in the normal stub-provider run; the B24 durable `/metrics` assertion and the former document / report / scan storage skips no longer skip because `JOBS_DRIVER=postgres` and the fs driver are exported in both shells.
 >
+> **Opt-in HTTP-route proofs (always skipped in the normal run):** three files spawn
+> their own API instance (and, for GCS, the loopback stand-in) on free local ports
+> and run only when explicitly enabled (with `DATABASE_URL` pointing at a local
+> database); otherwise their whole `describe` block is skipped. The two
+> stream-integrity proofs import the database module only when enabled, so they
+> also skip in a run without any database; the Correction 9 proof, like every
+> DB-backed suite, needs `DATABASE_URL` to load. They are not part of the totals below:
+> `b25c9-gcs-stream-http.test.ts` (10 tests, `B25C9_HTTP_PROOF=1`; added with
+> B25 Correction 9, after the table's latest run), `b25-gcs-sdk-integrity-http.test.ts`
+> (4 tests, `B25_GCS_INTEGRITY_HTTP_PROOF=1`) and
+> `b25-fs-stream-integrity-http.test.ts` (3 tests, `B25_FS_INTEGRITY_HTTP_PROOF=1`).
+> Optional fixed ports: `B25_GCS_INTEGRITY_API_PORT` / `B25_GCS_INTEGRITY_EMU_PORT`,
+> `B25_FS_INTEGRITY_API_PORT`. The totals in the table have not yet been re-run
+> with the stream-integrity tests of the release follow-up (to be updated from
+> the next full run on the integrated head).
+>
 > **Durable `/metrics` assertion (B24):** `test/b24-metrics-pending.test.ts`
 > proves the live pending count against the real `job_queue` table with its own
 > durable queue instance regardless of the API's driver; its one HTTP-level
