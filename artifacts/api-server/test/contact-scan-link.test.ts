@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { eq, inArray, like } from "drizzle-orm";
-import { db, contactsTable, scansTable } from "@workspace/db";
+import { db, contactsTable, scansTable, usersTable } from "@workspace/db";
+import { createContact } from "../src/services/contacts.service.js";
+import { loadAuthUserById } from "../src/middlewares/requireAuth.js";
 
 // A card is saved once. POST /contacts with a scanId that already names a live
 // contact of the tenant answers 409 scan_already_saved with that contact: no
@@ -8,7 +10,9 @@ import { db, contactsTable, scansTable } from "@workspace/db";
 // lost, a second tap, another device). Recording the capture on that very
 // contact again (add_interaction to it) stays allowed. Another tenant's scan is
 // still refused as before (400), never answered with the other tenant's contact.
-// Runs against the LIVE API at localhost:80 with the seeded test tenants.
+// Runs against the LIVE API at localhost:80 with the seeded test tenants; the
+// concurrency case calls the service in-process on the same real PostgreSQL,
+// with an awaited barrier (no sleeps), like b20c3-checkout-fence.
 
 const BASE = "http://localhost:80/api";
 const TECHCORP = { email: "admin@techcorp.com", password: "Admin123!" };
@@ -160,5 +164,53 @@ describe("POST /contacts — a scan is saved as a contact once", () => {
     expect(b.error).toBe("Invalid scanId");
     expect(b.contact).toBeUndefined();
     expect(await scanContact(scanId)).toBe(firstId);
+  });
+});
+
+describe("POST /contacts — two saves of the same card at the same instant", () => {
+  it("exactly one contact: one 201 and one 409 scan_already_saved naming it (the scan row is locked inside the create transaction)", async () => {
+    const scanId = await makeScan(tech.companyId);
+    const [admin] = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.email, TECHCORP.email));
+    const user = await loadAuthUserById(admin.id);
+    expect(user).not.toBeNull();
+
+    // Barrier: both saves pass every check made BEFORE the create transaction
+    // (the scan has no contact yet for either), and only then may either open it.
+    const original = db.transaction.bind(db);
+    let arrived = 0;
+    let release!: () => void;
+    const bothArrived = new Promise<void>((resolve) => (release = resolve));
+    (db as any).transaction = async (fn: any, cfg?: any) => {
+      arrived += 1;
+      if (arrived === 2) release();
+      await bothArrived;
+      return original(fn, cfg);
+    };
+    let results: Awaited<ReturnType<typeof createContact>>[];
+    try {
+      const save = (n: number) =>
+        createContact(user!, {
+          firstName: "Race",
+          lastName: `${MARK}race${n}`,
+          email: `race-${uniq}-${n}@x.example`,
+          scanId,
+          cardImageUrl: `/api/scans/${scanId}/image`,
+          dedupeResolution: "create_separate",
+        });
+      results = await Promise.all([save(1), save(2)]);
+    } finally {
+      (db as any).transaction = original;
+    }
+    expect(arrived).toBeGreaterThanOrEqual(2);
+
+    expect(results.map((r) => r.status).sort()).toEqual([201, 409]);
+    const created = results.find((r) => r.status === 201)!.body as { id: number };
+    const refused = results.find((r) => r.status === 409)!.body as { code: string; contact: { id: number } };
+    expect(refused.code).toBe("scan_already_saved");
+    expect(refused.contact.id).toBe(created.id);
+
+    const raced = await db.select({ id: contactsTable.id }).from(contactsTable).where(like(contactsTable.lastName, `${MARK}race%`));
+    expect(raced.map((c) => c.id)).toEqual([created.id]);
+    expect(await scanContact(scanId)).toBe(created.id);
   });
 });

@@ -1,7 +1,7 @@
 import { db, scansTable, companiesTable, usersTable, eventsTable, contactsTable } from "@workspace/db";
 import { eq, count, sql, and, inArray, isNull, desc } from "drizzle-orm";
 import type { AuthUser } from "../middlewares/requireAuth.js";
-import { tenantOnly, notDeleted } from "./base.js";
+import { tenantOnly, notDeleted, exec, type Executor } from "./base.js";
 
 export type ScanRow = typeof scansTable.$inferSelect;
 
@@ -49,6 +49,33 @@ export async function liveScanCompanies(ids: number[]): Promise<Map<number, numb
     .from(scansTable)
     .where(and(inArray(scansTable.id, ids), notDeleted(scansTable.deletedAt)));
   return new Map(rows.map((r) => [r.id, r.companyId]));
+}
+
+/**
+ * Inside the transaction that creates a contact from this scan: lock the scan
+ * row (tenant-scoped, FOR UPDATE) and report the LIVE contact of the same
+ * tenant it is already linked to, or null. undefined = the scan is gone. A
+ * concurrent save of the same scan waits on the lock until the first one
+ * commits; the locked row then carries that save's link.
+ *
+ * Two statements on purpose: under READ COMMITTED the lock returns the newest
+ * version of the scan row, but a join in that same statement would still read
+ * the contacts table as of the statement's start (before the other save's
+ * contact existed). The liveness check is a new statement, so it sees it.
+ */
+export async function lockScanForContact(tx: Executor, user: AuthUser, companyId: number, scanId: number): Promise<{ liveContactId: number | null } | undefined> {
+  const [scan] = await tx
+    .select({ contactId: scansTable.contactId })
+    .from(scansTable)
+    .where(tenantOnly(user, scansTable.companyId, and(eq(scansTable.id, scanId), eq(scansTable.companyId, companyId), notDeleted(scansTable.deletedAt))))
+    .for("update");
+  if (!scan) return undefined;
+  if (scan.contactId == null) return { liveContactId: null };
+  const [live] = await tx
+    .select({ id: contactsTable.id })
+    .from(contactsTable)
+    .where(and(eq(contactsTable.id, scan.contactId), eq(contactsTable.companyId, companyId), notDeleted(contactsTable.deletedAt)));
+  return { liveContactId: live?.id ?? null };
 }
 
 // ── Interaction model ────────────────────────────────────────────────────────
@@ -128,8 +155,8 @@ export async function orgInteractionStats(companyId: number, contactIds: number[
 
 // Link an existing scan to a contact as its permanent interaction record.
 // Tenant-guarded: only updates a scan in the same company that is not deleted.
-export async function linkScanToContact(companyId: number, scanId: number, contactId: number, extra?: Partial<typeof scansTable.$inferInsert>): Promise<ScanRow | undefined> {
-  const [row] = await db
+export async function linkScanToContact(companyId: number, scanId: number, contactId: number, extra?: Partial<typeof scansTable.$inferInsert>, tx?: Executor): Promise<ScanRow | undefined> {
+  const [row] = await exec(tx)
     .update(scansTable)
     .set({ contactId, ...(extra ?? {}) })
     .where(and(eq(scansTable.id, scanId), eq(scansTable.companyId, companyId), notDeleted(scansTable.deletedAt)))

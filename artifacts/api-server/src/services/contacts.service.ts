@@ -279,19 +279,23 @@ export async function createContact(user: AuthUser, input: CreateContactInput): 
   // tenant (an earlier save whose answer was lost, another device, a second
   // tap), nothing is created and the scan is not re-linked — 409 with that
   // contact. Recording the capture on that very contact again is allowed (it
-  // changes nothing).
-  if (scanRow && scanRow.contactId != null) {
-    const linked = await contactsRepo.findById(user, scanRow.contactId);
-    if (linked && linked.companyId === companyId && !(dedupeResolution === "add_interaction" && matchedContactId === linked.id)) {
-      return {
-        status: 409,
-        body: {
-          code: "scan_already_saved",
-          message: `This card is already saved as ${linked.fullName ?? "a contact"}.`,
-          contact: await formatOne(linked),
-        },
-      };
-    }
+  // changes nothing). Checked here, and again under the scan's row lock inside
+  // the create transaction (two saves arriving at the same time).
+  const scanAlreadySaved = async (linkedId: number): Promise<CreateContactResult | null> => {
+    const linked = await contactsRepo.findById(user, linkedId);
+    if (!linked || linked.companyId !== companyId) return null;
+    return {
+      status: 409,
+      body: {
+        code: "scan_already_saved",
+        message: `This card is already saved as ${linked.fullName ?? "a contact"}.`,
+        contact: await formatOne(linked),
+      },
+    };
+  };
+  if (scanRow && scanRow.contactId != null && !(dedupeResolution === "add_interaction" && matchedContactId === scanRow.contactId)) {
+    const saved = await scanAlreadySaved(scanRow.contactId);
+    if (saved) return saved;
   }
   // Context fields for the permanent interaction record: prefer values already
   // persisted on the scan at capture time, fall back to the create payload.
@@ -351,13 +355,28 @@ export async function createContact(user: AuthUser, input: CreateContactInput): 
   // run commit in ONE transaction (or roll back together); the queue jobs are
   // enqueued only after the commit. The interaction record, status history and
   // background scoring below stay best-effort side effects, as before.
-  const { contact, runs } = await db.transaction(async (tx) => {
+  const created = await db.transaction(async (tx) => {
     // Batch 20: plan limit check under the tenant+resource lock, in the same transaction.
     await assertCapacity(tx, companyId, "contacts", 1);
+    // The originating scan is locked for the rest of this transaction: a second
+    // save of the same card waits here, then finds the link this one commits.
+    if (scanRow) {
+      const lock = await scansRepo.lockScanForContact(tx, user, companyId, scanRow.id);
+      if (!lock) throw new AppError(400, "Invalid scanId");
+      if (lock.liveContactId !== null) return { alreadySavedAs: lock.liveContactId } as const;
+    }
     const contact = await contactsRepo.insert({ companyId, firstName, lastName, fullName, arabicName: arabicName ?? null, jobTitle, contactCompany, email, mobile, officePhone, website, country, address, city: city ?? null, postalCode: postalCode ?? null, latitude: latitude ?? null, longitude: longitude ?? null, gpsAccuracy: gpsAccuracy ?? null, linkedin, notes, tags: JSON.stringify(tags ?? []), status: status ?? "new", leadScore: null, leadTemperature: null, aiReasoning: null, followUpDate: followUpDate ?? null, followUpTime: followUpTime ?? null, eventId: eventId ?? null, assignedToId: assignedToId ?? null, organizationId: organizationId ?? null, cardImageUrl: cardImageUrl ?? null, source: source ?? null }, tx);
     const runs = await persistWorkflowRuns([contactCreatedEvent(contact, user.id)], tx);
-    return { contact, runs };
+    // Linked in the same transaction, so the link commits together with the contact.
+    if (scanRow) await scansRepo.linkScanToContact(companyId, scanRow.id, contact.id, interactionExtra, tx);
+    return { contact, runs, alreadySavedAs: null };
   });
+  if (created.alreadySavedAs !== null) {
+    const saved = await scanAlreadySaved(created.alreadySavedAs);
+    if (saved) return saved;
+    throw new AppError(409, "This card is already saved as a contact");
+  }
+  const { contact, runs } = created;
   await enqueueWorkflowRuns(runs);
   // Record the initial lead status in the append-only history.
   void contactsRepo.insertStatusHistory({ companyId, contactId: contact.id, fromStatus: null, toStatus: contact.status, comment: null, changedById: user.id }).catch(() => {});
@@ -365,12 +384,11 @@ export async function createContact(user: AuthUser, input: CreateContactInput): 
   // NOTE (interaction model): scan-time auto-linking as a duplicate was removed —
   // duplicates are now handled BEFORE creation via the human-in-the-loop 409 flow
   // above. Every created contact gets a permanent interaction record: either the
-  // originating scan is linked, or a synthetic "manual" interaction is inserted.
+  // originating scan was linked inside the create transaction, or a synthetic
+  // "manual" interaction is inserted here.
   const finalContact = contact;
   try {
-    if (scanRow) {
-      await scansRepo.linkScanToContact(companyId, scanRow.id, contact.id, interactionExtra);
-    } else {
+    if (!scanRow) {
       await scansRepo.insert({ companyId, userId: user.id, contactId: contact.id, status: "completed", imageUrl: null, extractedData: null, captureSource: source ?? "manual", extractionMethod: "manual", ...interactionExtra });
     }
   } catch {
