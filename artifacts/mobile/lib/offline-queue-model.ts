@@ -579,11 +579,13 @@ export function enqueueItem(
 
 /**
  * Mark the owner's failed (or conflicting) item pending again; a foreign or
- * quarantined id changes nothing. Progress already made (`scanId`, `extracted`)
+ * quarantined id, and a capture waiting for review, change nothing. Progress already made (`scanId`, `extracted`)
  * is kept, so a retry never repeats a step that succeeded.
  */
 export function retryOwnedItem(items: QueueItem[], id: string, owner: string | null | undefined): QueueItem[] {
   if (!ownsItem(items, id, owner)) return items;
+  // A capture waiting for review is never sent by a retry: only its Save on the review screen queues it.
+  if (items.find((it) => it.id === id)?.status === "review") return items;
   return items.map((it) =>
     it.id === id
       ? { ...it, status: "pending" as const, lastError: undefined, errorKind: undefined, retryable: undefined, lastAttemptAt: undefined, conflict: undefined }

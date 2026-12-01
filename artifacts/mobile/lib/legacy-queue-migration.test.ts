@@ -10,11 +10,13 @@ import { describe, expect, it } from "vitest";
 
 import {
   autoSyncCandidates,
+  enqueueItem,
   isUnreviewedLegacyContact,
   ownedReviewItem,
   parseStoredQueue,
   queueCounts,
   replaceReviewWithContact,
+  retryOwnedItem,
   reviewEventId,
   serializeQueue,
   syncOwnedQueue,
@@ -197,6 +199,27 @@ describe("migration of a queue written by the previous build (433616b)", () => {
     );
     const back = parseStoredQueue(stored).find((it) => it.id === "c-nfc")!;
     expect(back).toMatchObject({ status: "pending", reviewed: true, source: "nfc" });
+  });
+});
+
+describe("a retry never turns a capture waiting for review back into work to send", () => {
+  it("retryOwnedItem leaves a migrated draft and a read card exactly as they are; nothing is sent afterwards", async () => {
+    let q = parseStoredQueue(LEGACY_QUEUE_433616B).filter((it) => it.id !== MANUAL_ID);
+    q = enqueueItem(q, { kind: "scan", label: "Card", source: "card", scanId: 7, extracted: { firstName: "Read" } }, A, NOW, "s-read", "review")!;
+    for (const id of [...DRAFT_IDS, "s-read"]) {
+      expect(retryOwnedItem(q, id, A), id).toBe(q);
+      expect(q.find((it) => it.id === id)?.status, id).toBe("review");
+    }
+    const { api, calls } = server();
+    q = await sync(q, api);
+    expect(calls).toEqual([]);
+    expect(q.every((it) => it.status === "review")).toBe(true);
+  });
+
+  it("a failed contact a person saved is still retried", () => {
+    const saved = enqueueItem([], { kind: "contact", label: "c", source: "qr", payload: { firstName: "c" } }, A, NOW, "c1")!;
+    const failed = saved.map((it) => ({ ...it, status: "failed" as const, lastError: "x" }));
+    expect(retryOwnedItem(failed, "c1", A)[0]).toMatchObject({ status: "pending", reviewed: true, lastError: undefined });
   });
 });
 
