@@ -217,7 +217,7 @@ tv "W6 lock file missing: 70 → hard failure, nothing changed" "70 1 $C1" "$RC 
 reset; wf VPS_OP_DOUBLE_USER=nobody
 tv "W7 identity refused: 64 → hard failure, nothing changed" "64 1 $C1" "$RC $(grep -c 'do not retry blindly' <<<"$OUT") $(head_now)"
 reset; wf BAD_SHA="$C2"
-tv "W8 unhealthy deploy: the job fails with the deploy's own status, rollback done, final state reported" "1 $C1 1 1" "$RC $(head_now) $(grep -c 'final state' <<<"$OUT") $(grep -c "final state: HEAD=$C1 current-deploy.sha=$C1 (settled)" <<<"$OUT")"
+tv "W8 unhealthy deploy: the job fails with the deploy's own status, rollback done, final state reported" "1 $C1 1 1" "$RC $(head_now) $(grep -c '^\[deploy\] final state' <<<"$OUT") $(grep -c "final state: HEAD=$C1 current-deploy.sha=$C1 (settled)" <<<"$OUT")"
 
 echo "== S. a stop request reaches the running step; a stop or an early failure never leaves HEAD moved silently (review D-01, D-02, D-04, D-05, D-06)"
 # git shim: transparent, except that it can hang deploy-vps.sh's OWN fetch (explicit refspec form) — never the CI one.
@@ -235,10 +235,10 @@ stop_run() {
   local how="$1" model="$2" step="$3" pat; shift 3
   if [ "$how" = manual ]; then
     ( cd "$T/app" && env "$@" VPS_OP_DOUBLE_STOP="$model" PATH="$T/bin:$PATH" DEPLOY_PATH="$T/app" STATE_DIR="$T/env" HEALTH_TIMEOUT_S=5 bash docker/scripts/deploy-vps.sh "$C2" develop >"$T/s.out" 2>&1 </dev/null; echo $? > "$T/s.rc" ) &
-    pat='/usr/local/sbin/vps-op lcp build -- /bin/bash docker/scripts/deploy-vps.sh'
+    pat='^/bin/bash /usr/local/sbin/vps-op lcp build -- /bin/bash docker/scripts/deploy-vps.sh'
   else
     ( env "$@" VPS_OP_DOUBLE_STOP="$model" PATH="$T/bin:$PATH" GITHUB_SHA="$C2" VPS_HOST=vps.invalid VPS_PORT=22 VPS_USER=leadpro VPS_DEPLOY_PATH="$T/app" STATE_DIR="$T/env" HEALTH_TIMEOUT_S=5 bash -c "$RUNBLOCK" >"$T/s.out" 2>&1; echo $? > "$T/s.rc" ) &
-    pat='/usr/local/sbin/vps-op lcp build -- bash -c'
+    pat='^/bin/bash /usr/local/sbin/vps-op lcp build -- bash -c'   # the coordinator itself, not the shells whose text names it
   fi
   for _ in $(seq 1 150); do pgrep -xf "$step" >/dev/null && break; sleep 0.1; done
   local vp; vp="$(pgrep -o -f "$pat")"

@@ -119,7 +119,11 @@ jobs:
           # cannot (e.g. a coordinator without `verify`), the command stops with
           # 64 before any change. deploy-vps.sh's guard then sees the LCP build
           # ancestor and runs directly. VPS_OP_BUILD_WAIT=900 is the ONLY vps-op
-          # variable automation may set (contract §14).
+          # variable automation may set (contract §14). The fetch is bounded
+          # (5 min; it runs under the host-wide build lock and git has no
+          # network timeout), and the deploy is exec'd so that it is the
+          # coordinator's direct child: a stop request reaches it, and it
+          # forwards the stop to its running step.
           # Host-key verification is mandatory: the pinned key from
           # VPS_KNOWN_HOSTS is the only accepted identity. Never use
           # StrictHostKeyChecking=no here.
@@ -133,13 +137,14 @@ jobs:
               -o ServerAliveInterval=30 \
               -o ServerAliveCountMax=6 \
               "$VPS_USER@$VPS_HOST" \
-              "VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"set -euo pipefail; /usr/local/sbin/vps-op verify lcp build || { echo 'vps-op: the build lock of this command is not provable — nothing changed' >&2; exit 64; }; cd '$VPS_DEPLOY_PATH'; git fetch --quiet origin develop; git -c advice.detachedHead=false checkout --quiet --detach '$GITHUB_SHA'; DEPLOY_PATH='$VPS_DEPLOY_PATH' bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop\"" \
+              "VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"set -euo pipefail; /usr/local/sbin/vps-op verify lcp build || { echo 'vps-op: the build lock of this command is not provable — nothing changed' >&2; exit 64; }; cd '$VPS_DEPLOY_PATH'; timeout 5m git fetch --quiet origin develop; git -c advice.detachedHead=false checkout --quiet --detach '$GITHUB_SHA'; DEPLOY_PATH='$VPS_DEPLOY_PATH' exec bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop\"" \
               </dev/null || rc=$?
           case "$rc" in
             0)   echo "deployed $GITHUB_SHA";;
             75)  echo "::error::VPS busy (exit 75): another LCP operation, the host-wide build lock, build admission (memory, pressure, scanner, a running backup) or the protected period (no LCP deploy starts 04:00-05:15 UTC: 04:15-05:15 plus the 15-min estimate). NOTHING was changed — retry later."; exit 75;;
             64)  echo "::error::vps-op refused the invocation (exit 64: identity, nesting, bypass, stream or an unprovable lock). Nothing was changed. Fix the invocation; do not retry blindly."; exit 64;;
             70)  echo "::error::vps-op lock file missing (exit 70): infrastructure problem on the VPS. Nothing was changed. Stop and report it."; exit 70;;
-            255) echo "::error::SSH connection failed (exit 255)."; exit 255;;
-            *)   echo "::error::deployment failed (exit $rc). deploy-vps.sh went its failure path (back to the previous known-good commit); see the log above and $VPS_DEPLOY_PATH/../env/deploy.log on the VPS."; exit "$rc";;
+            124) echo "::error::git fetch on the VPS did not finish within 5 min (exit 124), before the checkout. Nothing was changed — retry later."; exit 124;;
+            255) echo "::error::SSH failed or the session was lost (exit 255). The deployment may not have started, may still be running on the VPS, or may have finished: its outcome is UNKNOWN here. Check read-only before re-running (a re-run while it still runs gets 75): cat /opt/lead-capture-pro/env/current-deploy.sha; git -C <deploy path> rev-parse HEAD; tail -n 40 /opt/lead-capture-pro/env/deploy.log"; exit 255;;
+            *)   echo "::error::deployment failed on the VPS (exit $rc). The last line of the output above is deploy-vps.sh's final state: HEAD vs current-deploy.sha ('settled' = HEAD is back at the deployed commit; 'DIFFERENT' = see the lines before it). Full output: /opt/lead-capture-pro/env/deploy.log on the VPS."; exit "$rc";;
           esac
