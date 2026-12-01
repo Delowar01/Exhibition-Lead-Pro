@@ -76,6 +76,12 @@ function generationOf(metadata: unknown): string | null {
   return null;
 }
 
+/** The provider's crc32c of a stored object (base64, as the JSON API reports it), or null when none is reported. */
+function crc32cOf(metadata: unknown): string | null {
+  const c = (metadata as { crc32c?: unknown } | null | undefined)?.crc32c;
+  return typeof c === "string" && c.length > 0 ? c : null;
+}
+
 /** B25 Correction 9 — read-stream re-open budget (attempts in total) and the linear delay between attempts. */
 const READ_ATTEMPTS = 3;
 const READ_RETRY_DELAY_MS = 200;
@@ -198,13 +204,18 @@ export class GcsStorageDriver implements StorageDriver {
     // as a completed copy, nothing is deleted, and the owning inventory row
     // (publication-uncertain since before the request) keeps the location
     // discoverable for the sweep's marker + generation cleanup.
-    const generation = generationOf(f.metadata) ?? (await this.proveWrittenGeneration(key, opts.owner));
+    let generation = generationOf(f.metadata);
+    // The stored object's checksum comes from the same provider record that proved the generation: the upload
+    // response, or the HEAD that recovered the generation.
+    let storedCrc32c = generation ? crc32cOf(f.metadata) : null;
+    if (!generation) ({ generation, crc32c: storedCrc32c } = await this.proveWrittenObject(key, opts.owner));
     const result: PutResult = { sizeBytes: limiter.size, sha256: limiter.sha256, generation };
     try {
-      // The provider reports the stored object's crc32c with every upload response (when a response carries none,
-      // e.g. a test double, there is nothing to compare; the caller's size / digest expectations still apply).
-      const stored = (f.metadata as { crc32c?: unknown } | undefined)?.crc32c;
-      if (typeof stored === "string" && stored !== crc.toString()) throw new StorageError("STORAGE_INTEGRITY", "the stored object's checksum disagrees with the bytes sent", undefined, "UPLOAD_CHECKSUM_MISMATCH");
+      // Fail closed, like the SDK's own validation did: a write whose stored checksum is not reported is UNPROVEN
+      // (the provider reports a crc32c for every object it stores), and a reported checksum must match the crc32c
+      // of exactly the bytes sent. Either way only this write's own, proven generation is removed below.
+      if (storedCrc32c === null) throw new StorageError("STORAGE_INTEGRITY", "the provider reported no checksum for the stored object", undefined, "UPLOAD_CHECKSUM_UNPROVEN");
+      if (storedCrc32c !== crc.toString()) throw new StorageError("STORAGE_INTEGRITY", "the stored object's checksum disagrees with the bytes sent", undefined, "UPLOAD_CHECKSUM_MISMATCH");
       verifyExpected(result, opts);
     } catch (err) {
       // Our own generation only — never a bare delete.
@@ -214,8 +225,8 @@ export class GcsStorageDriver implements StorageDriver {
     return result;
   }
 
-  /** HEAD after a write whose stream reported no generation: the object must exist, carry the expected marker and report a generation. */
-  private async proveWrittenGeneration(key: string, expectedOwner: string | undefined): Promise<string> {
+  /** HEAD after a write whose stream reported no generation: the object must exist, carry the expected marker and report a generation (its crc32c is returned with it). */
+  private async proveWrittenObject(key: string, expectedOwner: string | undefined): Promise<{ generation: string; crc32c: string | null }> {
     let timer: NodeJS.Timeout | undefined;
     let head: ObjectHead | null;
     try {
@@ -231,7 +242,7 @@ export class GcsStorageDriver implements StorageDriver {
     if (!head) throw new StorageError("STORAGE_UNAVAILABLE", "written object is not observable", undefined, "GENERATION_UNPROVEN");
     if (expectedOwner !== undefined && head.owner !== expectedOwner) throw new StorageError("STORAGE_UNAVAILABLE", "written object does not carry this write's ownership marker", undefined, "OWNERSHIP_UNPROVEN");
     if (!head.generation) throw new StorageError("STORAGE_UNAVAILABLE", "provider reported no generation for the written object", undefined, "GENERATION_UNPROVEN");
-    return head.generation;
+    return { generation: head.generation, crc32c: head.crc32c ?? null };
   }
 
   async getStream(key: string, opts: GetOptions = {}): Promise<ObjectStream> {
@@ -321,7 +332,7 @@ export class GcsStorageDriver implements StorageDriver {
       const size = meta.size === undefined ? null : Number(meta.size);
       const custom = (meta as { metadata?: Record<string, unknown> }).metadata;
       const owner = custom && typeof custom[OWNER_METADATA_KEY] === "string" ? (custom[OWNER_METADATA_KEY] as string) : null;
-      return { sizeBytes: Number.isFinite(size as number) ? (size as number) : null, contentType: (meta.contentType as string | undefined) ?? null, generation: generationOf(meta), owner };
+      return { sizeBytes: Number.isFinite(size as number) ? (size as number) : null, contentType: (meta.contentType as string | undefined) ?? null, generation: generationOf(meta), owner, crc32c: crc32cOf(meta) };
     } catch (err) {
       if (gcsStatus(err) === 404) return null;
       throw mapGcsError(err);

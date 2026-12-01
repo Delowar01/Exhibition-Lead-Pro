@@ -21,9 +21,18 @@
 //     place an object at an explicit generation, and delete compares the value
 //     the SDK received (recorded verbatim) against the stored string — a
 //     rounded/coerced generation is therefore a 412, never a silent match.
+//   • like the provider, every upload response and every metadata read reports the stored object's crc32c
+//     (base64 big-endian); omitCrc32c(name) withholds it for a name (the driver must then fail closed)
 // Never used in production.
 import { Readable, Writable } from "node:stream";
-import type { Storage } from "@google-cloud/storage";
+import { CRC32C, type Storage } from "@google-cloud/storage";
+
+/** The provider's crc32c of stored bytes, in the JSON API's format. */
+export function providerCrc32c(bytes: Buffer): string {
+  const c = new CRC32C();
+  c.update(bytes);
+  return c.toString();
+}
 
 export type FailMode = "transport" | "after-commit" | "late-commit" | "hold" | "no-generation" | null;
 
@@ -52,6 +61,8 @@ export class FakeBucketStore {
   afterCommit?: (name: string, object: FakeObject) => void;
   /** When it returns an error for a name, getMetadata (HEAD) rejects with it. */
   failHead: (name: string) => Error | null = () => null;
+  /** When true for a name, neither the upload response nor getMetadata reports the stored object's crc32c. */
+  omitCrc32c: (name: string) => boolean = () => false;
 
   /** Next generation as the exact decimal string the provider would report. */
   nextGeneration(): string {
@@ -121,7 +132,8 @@ class FakeFile {
             const o = { bytes, generation, contentType: opts?.contentType ?? "application/octet-stream", metadata: { ...(opts?.metadata?.metadata ?? {}) } };
             store.objects.set(name, o);
             // the real SDK reports the generation as a decimal string
-            self.metadata = mode === "no-generation" ? { size: String(bytes.length), metadata: { ...o.metadata } } : { generation, size: String(bytes.length), metadata: { ...o.metadata } };
+            const crc32c = store.omitCrc32c(name) ? {} : { crc32c: providerCrc32c(bytes) };
+            self.metadata = mode === "no-generation" ? { size: String(bytes.length), metadata: { ...o.metadata } } : { generation, size: String(bytes.length), ...crc32c, metadata: { ...o.metadata } };
             store.afterCommit?.(name, o);
             return o;
           };
@@ -163,7 +175,7 @@ class FakeFile {
     if (injected) throw injected;
     const o = this.store.objects.get(this.name);
     if (!o) throw apiError(404, "Not Found");
-    return [{ size: String(o.bytes.length), contentType: o.contentType, generation: o.generation, metadata: { ...o.metadata } }];
+    return [{ size: String(o.bytes.length), contentType: o.contentType, generation: o.generation, ...(this.store.omitCrc32c(this.name) ? {} : { crc32c: providerCrc32c(o.bytes) }), metadata: { ...o.metadata } }];
   }
   async exists() {
     return [this.store.objects.has(this.name)];

@@ -21,7 +21,7 @@
 // Uploads (POST .../upload/storage/v1/b/<bucket>/o?uploadType=multipart, the SDK's simple upload) are stored and
 // answered with the object resource (generation, size, crc32c, md5Hash, custom metadata); ifGenerationMatch=0 is
 // honoured (412 when the name exists). "uploadcorrupt": the answer reports the crc32c of DIFFERENT bytes (the stored
-// object disagrees with what was sent). DELETE .../b/<bucket>/o/<name> honours ifGenerationMatch (412 on another
+// object disagrees with what was sent); "uploadnocrc": the answer reports no crc32c at all. DELETE .../b/<bucket>/o/<name> honours ifGenerationMatch (412 on another
 // generation) and records the precondition it received — or null for a bare delete.
 // GET /__emu/stats reports, per object name: media attempts (with the status answered), responses aborted
 // before their end (the client tore the transfer down), completed responses, and open connections.
@@ -91,9 +91,9 @@ const srv = http.createServer((req, res) => {
       const generation = String(++uploadGeneration);
       const o = { bytes: Buffer.from(media), generation, contentType: resource.contentType || "application/octet-stream", metadata: resource.metadata || {} };
       uploaded.set(name, o);
-      const reported = name.includes("uploadcorrupt") ? crc32cOf(Buffer.concat([o.bytes, Buffer.from("x")])) : crc32cOf(o.bytes);
+      const reported = name.includes("uploadnocrc") ? {} : { crc32c: name.includes("uploadcorrupt") ? crc32cOf(Buffer.concat([o.bytes, Buffer.from("x")])) : crc32cOf(o.bytes) };
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ kind: "storage#object", name, bucket: up[2], generation, metageneration: "1", size: String(o.bytes.length), contentType: o.contentType, crc32c: reported, md5Hash: md5Of(o.bytes), metadata: o.metadata }));
+      res.end(JSON.stringify({ kind: "storage#object", name, bucket: up[2], generation, metageneration: "1", size: String(o.bytes.length), contentType: o.contentType, ...reported, md5Hash: md5Of(o.bytes), metadata: o.metadata }));
     });
     return;
   }

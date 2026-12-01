@@ -78,6 +78,15 @@ describe(`GCS uploads — driver-side integrity check, never the SDK's bare dele
     expect((await stats()).deletes[key("uploadcorrupt")]).toEqual([deletes[0], deletes[0]]);
   });
 
+  it("the provider reports no checksum for the stored object: fail closed — STORAGE_INTEGRITY / UPLOAD_CHECKSUM_UNPROVEN, only this write's own generation deleted", async () => {
+    const err = await driver.put(key("uploadnocrc"), randomBytes(3000), { contentType: "application/pdf", maxBytes: 1 << 20, owner: "row" }).then(() => null, (e: unknown) => e);
+    expect((err as StorageError)?.code).toBe("STORAGE_INTEGRITY");
+    expect((err as StorageError)?.reason).toBe("UPLOAD_CHECKSUM_UNPROVEN");
+    const deletes = (await stats()).deletes[key("uploadnocrc")] ?? [];
+    expect(deletes).toHaveLength(1);
+    expect(deletes[0].ifGenerationMatch).toMatch(/^[1-9]\d*$/);
+  });
+
   it("a write that loses the no-overwrite race is a conflict and deletes nothing", async () => {
     await driver.put(key("upload-twice"), Buffer.from("first"), { contentType: "text/plain", maxBytes: 1024 });
     const err = await driver.put(key("upload-twice"), Buffer.from("second"), { contentType: "text/plain", maxBytes: 1024 }).then(() => null, (e: unknown) => e);
