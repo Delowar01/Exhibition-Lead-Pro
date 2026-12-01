@@ -14,6 +14,9 @@
 #   executes the remote command string locally.
 # * Lock files live in a private VPS_OP_LOCKDIR; a fixed clock (12:00 UTC) keeps the
 #   protected-period tests deterministic; VPS_OP_DOUBLE_WAIT_CAP_S caps the waits.
+# * Stop requests are tested under BOTH stop models of the double (VPS_OP_DOUBLE_STOP=
+#   group: the whole process group of the command is signalled, the default; child: only
+#   the direct child) — the real behaviour is host test H-04b.
 #   bash docker/scripts/test/vps-op-v3.test.sh
 # =============================================================================
 set -uo pipefail
@@ -137,7 +140,7 @@ for _ in $(seq 1 80); do grep -q ' build ' "$STUB_CALLS" 2>/dev/null && break; s
 VP="$(pgrep -f '/usr/local/sbin/vps-op lcp build -- /bin/bash docker/scripts/deploy-vps.sh' | head -1)"
 kill -TERM "$VP" 2>/dev/null; wait
 t  "G10 TERM to vps-op: the deployment stopped and exited non-zero" bash -c '[ "$(cat "$1")" != 0 ]' _ "$T/g10.rc"
-t  "G10 TERM: every lock released, no orphan deploy-vps.sh process" bash -c 'for f in "$1"/vps-*.lock; do flock -n -x "$f" true || exit 1; done; ! pgrep -f "bash docker/scripts/deploy-vps.sh $2" >/dev/null' _ "$T/lock" "$C2"
+t  "G10 TERM: every lock released, no orphan deploy-vps.sh process and no orphan compose step (the stub build's sleep)" bash -c 'for f in "$1"/vps-*.lock; do flock -n -x "$f" true || exit 1; done; ! pgrep -f "bash docker/scripts/deploy-vps.sh $2" >/dev/null && ! pgrep -xf "sleep 4" >/dev/null' _ "$T/lock" "$C2"
 t  "G11 the journal holds no command content (no SHA, no branch, no path)" bash -c '! grep -qE "$1|$2|develop|$3" "$4"' _ "$C1" "$C2" "$T/app" "$T/journal"
 reset; OUT="$(cd "$T/app" && env PATH="$T/bin:$PATH" DEPLOY_PATH="$T/app" STATE_DIR="$T/env" HEALTH_TIMEOUT_S=5 /usr/local/sbin/vps-op lcp build -- bash docker/scripts/deploy-vps.sh "$C2" develop 2>&1 </dev/null)"; RC=$?
 tv "G12 inside an LCP build operation: the guard runs the body directly (one acquisition)" "0 1 0" "$RC $(grep -c 'start project=lcp kind=build' "$T/journal") $(grep -c 'nested=direct' "$T/journal")"
@@ -190,6 +193,8 @@ reset; head -c 5300000 /dev/zero > "$T/env/deploy.log"; dep
 tv "P3 the host log is rotated above 5 MiB (one previous file kept)" "1 1" "$([ -f "$T/env/deploy.log.1" ] && echo 1) $([ "$(stat -c %s "$T/env/deploy.log")" -lt 100000 ] && echo 1)"
 reset; ln -sf /etc/hostname "$T/env/deploy.log"; dep
 tv "P4 a symlinked log path is never written through (deploy still runs, target untouched)" "0 1" "$RC $([ "$(cat /etc/hostname | wc -c)" -lt 1000 ] && echo 1)"
+reset; ln -sf /etc/hostname "$T/env/deploy.log"; drop
+tv "P5 no host log possible (symlinked path) + channel gone: the deploy still completed (writes never fail)" "$C2 0" "$(marker) $(cat "$T/drop.rc")"
 rm -f "$T/env/deploy.log"
 
 echo "== W. the workflow's own run block (stub ssh runs the remote command locally)"
@@ -212,7 +217,59 @@ tv "W6 lock file missing: 70 → hard failure, nothing changed" "70 1 $C1" "$RC 
 reset; wf VPS_OP_DOUBLE_USER=nobody
 tv "W7 identity refused: 64 → hard failure, nothing changed" "64 1 $C1" "$RC $(grep -c 'do not retry blindly' <<<"$OUT") $(head_now)"
 reset; wf BAD_SHA="$C2"
-tv "W8 unhealthy deploy: the job fails with the deploy's own status, rollback done" "1 $C1 1" "$RC $(head_now) $(grep -c 'went its failure path' <<<"$OUT")"
+tv "W8 unhealthy deploy: the job fails with the deploy's own status, rollback done, final state reported" "1 $C1 1 1" "$RC $(head_now) $(grep -c 'final state' <<<"$OUT") $(grep -c "final state: HEAD=$C1 current-deploy.sha=$C1 (settled)" <<<"$OUT")"
+
+echo "== S. a stop request reaches the running step; a stop or an early failure never leaves HEAD moved silently (review D-01, D-02, D-04, D-05, D-06)"
+# git shim: transparent, except that it can hang deploy-vps.sh's OWN fetch (explicit refspec form) — never the CI one.
+cat > "$T/bin/git" <<'STUB'
+#!/bin/bash
+if [ -n "${STUB_HANG_SCRIPT_FETCH:-}" ]; then
+  for a in "$@"; do [ "$a" = "refs/heads/develop:refs/remotes/origin/develop" ] && exec sleep 3018; done
+fi
+exec "$REAL_GIT" "$@"
+STUB
+chmod 755 "$T/bin/git"
+# stop_run <manual|ci> <group|child> <step cmdline to wait for> [env…]: start a deploy, wait until the step runs,
+# TERM the coordinator; record whether a step process was still alive and the locks held when the coordinator exited.
+stop_run() {
+  local how="$1" model="$2" step="$3" pat; shift 3
+  if [ "$how" = manual ]; then
+    ( cd "$T/app" && env "$@" VPS_OP_DOUBLE_STOP="$model" PATH="$T/bin:$PATH" DEPLOY_PATH="$T/app" STATE_DIR="$T/env" HEALTH_TIMEOUT_S=5 bash docker/scripts/deploy-vps.sh "$C2" develop >"$T/s.out" 2>&1 </dev/null; echo $? > "$T/s.rc" ) &
+    pat='/usr/local/sbin/vps-op lcp build -- /bin/bash docker/scripts/deploy-vps.sh'
+  else
+    ( env "$@" VPS_OP_DOUBLE_STOP="$model" PATH="$T/bin:$PATH" GITHUB_SHA="$C2" VPS_HOST=vps.invalid VPS_PORT=22 VPS_USER=leadpro VPS_DEPLOY_PATH="$T/app" STATE_DIR="$T/env" HEALTH_TIMEOUT_S=5 bash -c "$RUNBLOCK" >"$T/s.out" 2>&1; echo $? > "$T/s.rc" ) &
+    pat='/usr/local/sbin/vps-op lcp build -- bash -c'
+  fi
+  for _ in $(seq 1 150); do pgrep -xf "$step" >/dev/null && break; sleep 0.1; done
+  local vp; vp="$(pgrep -o -f "$pat")"
+  kill -TERM "$vp" 2>/dev/null
+  for _ in $(seq 1 400); do kill -0 "$vp" 2>/dev/null || break; sleep 0.05; done
+  STEP_AT_EXIT="$(pgrep -xf 'sleep 301[78]' >/dev/null && echo alive || echo gone)"
+  wait; LOCKS_AFTER="$(locks_free && echo free || echo held)"; RC="$(cat "$T/s.rc")"; OUT="$(cat "$T/s.out")"
+  pkill -xf 'sleep 301[78]' 2>/dev/null; sleep 0.2
+}
+for m in group child; do
+  reset; stop_run manual "$m" 'sleep 3017' STUB_HANG_BUILD_SHA="$C2"
+  tv "S1 [$m] manual deploy, TERM to vps-op during a build: the step is stopped before the coordinator ends, locks free, HEAD back at C1, exit 143" \
+     "gone free $C1 $C1 143 1" "$STEP_AT_EXIT $LOCKS_AFTER $(head_now) $(marker) $RC $(grep -c "stop requested (TERM) at stage 'images'" <<<"$OUT")"
+  reset; stop_run ci "$m" 'sleep 3017' STUB_HANG_BUILD_SHA="$C2"
+  tv "S2 [$m] CI command, TERM to vps-op during a build: step stopped, locks free, the CI checkout undone (HEAD = current-deploy.sha = C1)" \
+     "gone free $C1 $C1 1" "$STEP_AT_EXIT $LOCKS_AFTER $(head_now) $(marker) $(grep -c "final state: HEAD=$C1 current-deploy.sha=$C1 (settled)" <<<"$OUT")"
+  reset; stop_run ci "$m" 'sleep 3017' STUB_HANG_UP_SHA="$C2"
+  tv "S3 [$m] TERM during 'up api web' (stack touched): step stopped, HEAD left at C2 on purpose and reported as such (marker C1)" \
+     "gone free $C2 $C1 1" "$STEP_AT_EXIT $LOCKS_AFTER $(head_now) $(marker) $(grep -c "final state: HEAD=$C2 current-deploy.sha=$C1 (DIFFERENT" <<<"$OUT")"
+  reset; stop_run ci "$m" 'sleep 3018' STUB_HANG_SCRIPT_FETCH=1
+  tv "S4 [$m] TERM during deploy-vps.sh's own fetch: the fetch is stopped, the CI checkout undone (C1)" \
+     "gone free $C1 $C1" "$STEP_AT_EXIT $LOCKS_AFTER $(head_now) $(marker)"
+done
+reset; wf STUB_HANG_SCRIPT_FETCH=1 DEPLOY_TIMEOUT_FETCH=2s DEPLOY_TIMEOUT_KILL_AFTER=1s
+tv "S5 a hung fetch in deploy-vps.sh is bounded (D-02): TIMED OUT, exit 1, the CI checkout undone" "1 1 $C1 $C1" "$RC $(grep -c 'fetch origin/develop TIMED OUT' <<<"$OUT") $(head_now) $(marker)"
+t  "S5 no fetch left running" bash -c '! pgrep -xf "sleep 3018" >/dev/null'
+reset; chmod 644 "$T/env/.env"; wf; chmod 600 "$T/env/.env"
+tv "S6 a precondition failure after the CI checkout (env file 644): exit 1, HEAD restored to C1, the job says what the state is (D-04)" \
+   "1 $C1 $C1 1 0" "$RC $(head_now) $(marker) $(grep -c "final state: HEAD=$C1 current-deploy.sha=$C1 (settled)" <<<"$OUT") $(grep -c 'back to the previous known-good commit' <<<"$OUT")"
+t  "S7 the static shape of the CI command bounds its own fetch and execs the deploy (stop reaches it directly)" bash -c 'grep -q "timeout 5m git fetch --quiet origin develop" <<<"$1" && grep -q "exec bash docker/scripts/deploy-vps.sh" <<<"$1"' _ "$RUNBLOCK"
+rm -f "$T/bin/git"
 
 echo "== X. the contract's example 2 (outer 'light', deploy-vps.sh upgrades to build) — for comparison"
 EX2="VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp light -- bash -c \"set -euo pipefail; cd '$T/app'; git fetch --quiet origin develop; git -c advice.detachedHead=false checkout --quiet --detach '$C2'; DEPLOY_PATH='$T/app' bash docker/scripts/deploy-vps.sh '$C2' develop\""

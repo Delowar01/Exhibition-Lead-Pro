@@ -21,16 +21,23 @@
 # * nesting: inside another project → 64; inside exclusive host → 64; light→build
 #   upgrade takes only the build lock (+ admission); inside an LCP build → runs directly;
 # * codes: command's own, 64 refused / usage, 70 lock file missing, 75 busy / capacity /
-#   protected period (nothing run); INT / TERM / HUP stop the command, locks held until it ends;
+#   protected period (nothing run); INT / TERM / HUP stop the command, locks held until it ends
+#   ("stops the whole build first", contract §9 — two models, see STOP below);
 # * log: one journal line per start / end to $VPS_OP_DOUBLE_JOURNAL (never stdout /
 #   stderr on success; never arguments or environment).
 # Test-only controls (VPS_OP_DOUBLE_*): MODEL=v3|v2-relock|v2-hint (rollback models,
 # §8 of the design doc), USER (simulated identity), MEMAVAIL_MB, PSI, DISK_FREE_MB,
 # NOW (HH:MM clock), BACKUP_LOCK (LCP backup lock file), POLL_S, JOURNAL, DEPTH_LIMIT,
+# STOP=group|child (how a stop reaches the command: group = the command runs in its own
+# process group and INT/TERM/HUP signal that whole group, the default; child = only the direct
+# child is signalled — the two plausible readings of §9; the real behaviour is host test H-04b),
 # WAIT_CAP_S (caps every wait, so a test of the CI command's fixed 900 s does not take 900 s).
 # =============================================================================
 set -u
 LOCKDIR="${VPS_OP_LOCKDIR:-/run/lock}"
+# Canonical form: /proc/<pid>/fd links are canonical paths, so compare against the canonical lock dir.
+LOCKDIR_REAL="$(readlink -f "$LOCKDIR" 2>/dev/null || echo "$LOCKDIR")"
+STOP_MODEL="${VPS_OP_DOUBLE_STOP:-group}"
 MODEL="${VPS_OP_DOUBLE_MODEL:-v3}"
 JOURNAL="${VPS_OP_DOUBLE_JOURNAL:-/dev/null}"
 ME="${VPS_OP_DOUBLE_USER:-$(id -un)}"
@@ -55,7 +62,7 @@ ancestor_locks() {
   while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null; do
     for fd in /proc/"$pid"/fd/*; do
       tgt="$(readlink "$fd" 2>/dev/null)" || continue
-      case "$tgt" in "$LOCKDIR"/vps-*.lock) ;; *) continue;; esac
+      case "$tgt" in "$LOCKDIR_REAL"/vps-*.lock) ;; *) continue;; esac
       name="${tgt##*/vps-}"; name="${name%.lock}"
       mode="$(grep -oE 'FLOCK +ADVISORY +(WRITE|READ)' "/proc/$pid/fdinfo/${fd##*/}" 2>/dev/null | awk '{print $3}' | head -1)"
       [ -n "$mode" ] && echo "$name:$mode"
@@ -118,9 +125,15 @@ CMDNAME="$(basename "$1")"; [ $# -gt 1 ] && [[ "$2" != -* ]] && CMDNAME="$CMDNAM
 
 run_child() {  # the command as a child, lock descriptors closed, stdin kept; INT/TERM/HUP stop it first
   local rc
-  "$@" 0<&0 197>&- 198>&- 199>&- &
-  CPID=$!
-  trap 'kill -TERM "$CPID" 2>/dev/null' INT TERM HUP
+  if [ "$STOP_MODEL" = child ]; then
+    "$@" 0<&0 197>&- 198>&- 199>&- &
+    CPID=$!
+    trap 'kill -TERM "$CPID" 2>/dev/null' INT TERM HUP
+  else   # group: own process group (setsid), the stop goes to the whole group
+    setsid "$@" 0<&0 197>&- 198>&- 199>&- &
+    CPID=$!
+    trap 'kill -TERM -- "-$CPID" 2>/dev/null || kill -TERM "$CPID" 2>/dev/null' INT TERM HUP
+  fi
   while :; do wait "$CPID"; rc=$?; kill -0 "$CPID" 2>/dev/null || break; done
   trap - INT TERM HUP
   jlog "end project=$P kind=$K user=$ME cmd=$CMDNAME rc=$rc"
