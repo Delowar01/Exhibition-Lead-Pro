@@ -67,6 +67,15 @@ for the `develop` ref). Sequence:
    from `VPS_KNOWN_HOSTS` (`StrictHostKeyChecking=yes`; never `=no`), then
    over SSH: fetch, detach-checkout the exact `GITHUB_SHA`, run
    `docker/scripts/deploy-vps.sh <sha> develop`.
+   **Shared-VPS coordination (prepared on `claude/rel2-vps-op-v3`, live once
+   merged):** that whole remote command runs under the host coordinator as
+   `VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c "…"`
+   and first proves its lock with `vps-op verify lcp build`. The LCP lock, the
+   host-wide build lock, build admission and the protected period (no LCP
+   deploy starts 04:00–05:15 UTC) are therefore granted **before** the checkout
+   moves. Exit 75 = busy, nothing changed, retry later; 64 / 70 = hard failure.
+   Job timeout 55 min, SSH keepalives. Details:
+   `docs/VPS_COORDINATION_AND_HARDENING.md` §1.
 
 Repository secrets used: `VPS_HOST`, `VPS_PORT`, `VPS_USER`,
 `VPS_DEPLOY_PATH`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS`. Application runtime
@@ -157,8 +166,19 @@ touches containers outside the `card-scanner-pro` compose project.
 **Shared-VPS build safety:** the VPS has 2 vCPUs and hosts another live
 website, so the script builds the api and web images **sequentially**
 (`COMPOSE_PARALLEL_LIMIT=1` plus one `compose build` per image) — no parallel
-build spikes. No runtime CPU/RAM limits are imposed on the containers; add
-them only if real measurements ever show contention.
+build spikes. No runtime CPU/RAM limits are imposed on the containers today.
+
+**Prepared on `claude/rel2-vps-op-v3` (not merged):** the script starts with
+the isolation terminal's identity-hashed **vps-op guard v2** (lines 2–8; never
+edit them): it runs only under a provable `vps-op lcp build` ancestor, and a
+manual run is re-executed under `vps-op lcp build`. Outside the guard: SIGPIPE
+is ignored and the output is also written to the private host log
+`$STATE_DIR/deploy.log` (600, rotated at 5 MiB), so a dropped SSH session no
+longer cuts a deploy or its rollback in half; every compose build / run / up is
+bounded with `timeout` (api build 15 min, web 10, checks 3, up 5); every failure
+after the checkout takes the one automatic-rollback path; a pre-start check
+refuses an image whose app user does not own `/data/objects`.
+`docs/VPS_COORDINATION_AND_HARDENING.md` §1.
 
 ## 6. Rollback
 
@@ -170,6 +190,14 @@ is one command:
 ```bash
 bash docker/scripts/deploy-vps.sh "$(cat /opt/lead-capture-pro/env/previous-deploy.sha)" develop
 ```
+
+With the coordinator integration (`claude/rel2-vps-op-v3`): the manual command
+is coordinated by the guard (exit 75 = busy, retry later); cancelling an Actions
+run does **not** stop a deploy already running on the host — read
+`$STATE_DIR/deploy.log` for its outcome; and **before anyone reinstalls the
+coordinator's v2 rollback copy, LCP deploys must be frozen or the guard
+reverted** (guard v2 has no re-entry breaker on v2 —
+`docs/VPS_COORDINATION_AND_HARDENING.md` §1 V.8).
 
 ## 7. Bundled PostgreSQL development database
 
