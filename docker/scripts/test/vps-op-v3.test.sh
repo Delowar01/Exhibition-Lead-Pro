@@ -52,6 +52,7 @@ echo "docker $*" >> "$STUB_CALLS"
 head="$("$REAL_GIT" -C "$STUB_APP" rev-parse HEAD 2>/dev/null)"
 case "$*" in
   *" config --format json") cat "$STUB_CONFIG_JSON";;
+  *" config --no-interpolate --no-normalize --no-path-resolution --format json") printf '{"services":{"api":{"env_file":[{"path":".env","required":true}]}}}\n';;
   *" config --services"*) [ "${STUB_HANG_CONFIG:-0}" = 1 ] && exec sleep 3017
                           printf 'api\npostgres\nweb\n'; [ "${STUB_EXTRA_SERVICE:-0}" = 1 ] && echo redis; exit 0;;
   *" build api"*) [ -n "${STUB_HANG_BUILD_SHA:-}" ] && [ "$head" = "$STUB_HANG_BUILD_SHA" ] && exec sleep 3017
@@ -377,7 +378,8 @@ JSON
   chmod 755 "$T/bin/sudo" "$T/bin/id"
   # the wrapper reads the compose model from root-owned pinned copies, byte-identical to the checkout's
   mkdir -p "$T/pin"; chmod 755 "$T/pin"; install -m 644 "$T/app/docker/docker-compose.yml" "$T/app/docker/compose.vps.yml" "$T/pin/"
-  WENV=(LCP_COMPOSE_WRAPPER="$WRAPPER" LCP_COMPOSE_APP_DIR="$T/app" LCP_COMPOSE_STATE_DIR="$T/env" LCP_COMPOSE_DOCKER="$T/bin/docker" LCP_COMPOSE_DEPLOY_USER="$(/usr/bin/id -un)" LCP_COMPOSE_PIN_DIR="$T/pin" STUB_CONFIG_JSON="$T/config.json")
+  mkdir -p "$T/run"; chmod 700 "$T/run"
+  WENV=(LCP_COMPOSE_WRAPPER="$WRAPPER" LCP_COMPOSE_APP_DIR="$T/app" LCP_COMPOSE_STATE_DIR="$T/env" LCP_COMPOSE_DOCKER="$T/bin/docker" LCP_COMPOSE_DEPLOY_USER="$(/usr/bin/id -un)" LCP_COMPOSE_PIN_DIR="$T/pin" LCP_COMPOSE_RUN_DIR="$T/run" STUB_CONFIG_JSON="$T/config.json")
   reset; dep "${WENV[@]}"
   tv "L1 coordinated deploy through sudo + wrapper: success, no direct docker compose call, nothing refused" "0 $C2 0 0" "$RC $(marker) $(grep -c '^docker compose -f docker-compose.yml' "$STUB_CALLS") $(grep -c REFUSED <<<"$OUT")"
   reset; dep "${WENV[@]}" BAD_SHA="$C2"

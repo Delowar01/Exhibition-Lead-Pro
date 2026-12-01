@@ -23,25 +23,39 @@ ok()  { pass=$((pass + 1)); echo "PASS $1"; }
 bad() { failn=$((failn + 1)); echo "FAIL $1${2:+ — $2}"; }
 tv()  { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected '$2', got '$3'"; fi; }
 
-APP="$T/app"; ST="$T/env"; PIN="$T/pin"; mkdir -p "$APP/docker" "$ST" "$T/bin" "$PIN"; chmod 755 "$PIN"
+APP="$T/app"; ST="$T/env"; PIN="$T/pin"; RUN="$T/run"; mkdir -p "$APP/docker" "$ST" "$T/bin" "$PIN" "$RUN"; chmod 755 "$PIN"; chmod 700 "$RUN"
 [ "$(id -u)" = 0 ] || { echo "SKIP: needs root (the pinned copies must be root-owned)"; exit 0; }
 pin() { install -m 644 "$APP/docker/docker-compose.yml" "$APP/docker/compose.vps.yml" "$PIN/"; }
 reset_files() {
   cp "$ROOT/docker/docker-compose.yml" "$ROOT/docker/compose.vps.yml" "$ROOT/docker/Dockerfile.api" "$ROOT/docker/Dockerfile.web" "$APP/docker/"
-  rm -f "$APP/docker/.env"; ln -s "$ST/.env" "$APP/docker/.env"
+  rm -f "$APP/docker/.env" "$ST/.env"; ln -s "$ST/.env" "$APP/docker/.env"
   printf 'COMPOSE_PROFILES=local-db\nPOSTGRES_USER=u\nPOSTGRES_PASSWORD=p\nPOSTGRES_DB=d\nDATABASE_URL=postgresql://u:p@postgres:5432/d\nSESSION_SECRET=x\nGCS_CREDENTIAL_GID=1004\n' > "$ST/.env"; chmod 600 "$ST/.env"
   chmod 755 "$PIN"; rm -f "$PIN"/*; pin
 }
 cat > "$T/bin/docker" <<EOF
 #!/bin/bash
 echo "docker \$*" >> "$T/calls.log"
-case "\$*" in *" config --format json") DOCKER_HOST=unix:///nonexistent.sock exec "$REAL_DOCKER" "\$@";; esac
+case "\$*" in
+  *" config --format json")   # the merged render; in RACE mode the account swaps its files right after it
+    DOCKER_HOST=unix:///nonexistent.sock "$REAL_DOCKER" "\$@"; rc=\$?
+    if [ -e "$T/race" ]; then ln -sfn "$T/fake-root-only" "$APP/docker/.env"; printf 'COMPOSE_PROFILES=local-db\nSYNTHswapped=1\n' > "$ST/.env"; fi
+    exit \$rc;;
+  *" config "*"--format json") DOCKER_HOST=unix:///nonexistent.sock exec "$REAL_DOCKER" "\$@";;
+esac
+# the forwarded call: keep what its --env-file holds, and (RACE mode) what a real compose given exactly these
+# arguments would read and print right now
+prev=""; last_f=0; i=0; args=("\$@")
+for a in "\$@"; do [ "\$prev" = --env-file ] && cp "\$a" "$T/seen-env"; [ "\$a" = -f ] && last_f=\$i; prev="\$a"; i=\$((i + 1)); done
+if [ -e "$T/race" ]; then
+  DOCKER_HOST=unix:///nonexistent.sock "$REAL_DOCKER" "\${args[@]:0:\$((last_f + 2))}" config > "$T/race-render.txt" 2>&1
+fi
 exit 0
 EOF
 chmod 755 "$T/bin/docker"
-export LCP_COMPOSE_APP_DIR="$APP" LCP_COMPOSE_STATE_DIR="$ST" LCP_COMPOSE_DOCKER="$T/bin/docker" LCP_COMPOSE_DEPLOY_USER="$(id -un)" LCP_COMPOSE_PIN_DIR="$PIN"
+export LCP_COMPOSE_APP_DIR="$APP" LCP_COMPOSE_STATE_DIR="$ST" LCP_COMPOSE_DOCKER="$T/bin/docker" LCP_COMPOSE_DEPLOY_USER="$(id -un)" LCP_COMPOSE_PIN_DIR="$PIN" LCP_COMPOSE_RUN_DIR="$RUN"
 w() { : > "$T/calls.log"; OUT="$(bash "$WRAP" "$@" 2>&1)"; RC=$?; }
-forwarded() { grep -c -- "^docker compose -p card-scanner-pro --project-directory $APP/docker -f $PIN/docker-compose.yml -f $PIN/compose.vps.yml $1" "$T/calls.log"; }
+rx() { sed 's/[][\.*^$/]/\\&/g' <<<"$1"; }
+forwarded() { grep -cE -- "^docker compose -p card-scanner-pro --project-directory $(rx "$APP/docker") --env-file $(rx "$RUN")/lcp-compose\.[A-Za-z0-9]+/env -f $(rx "$PIN/docker-compose.yml") -f $(rx "$PIN/compose.vps.yml") -f $(rx "$RUN")/lcp-compose\.[A-Za-z0-9]+/env-override\.yml $(rx "$1")$" "$T/calls.log"; }
 # mutate <file under docker/> <sed expression>: edit the checkout copy and re-pin it (the change reaches the policy)
 mutate() { sed -i "$2" "$APP/docker/$1"; pin; }
 # denied <label> [compose args…]: the policy (not the pinning) refuses, before any create/start call
@@ -135,6 +149,24 @@ reset_files; chmod 775 "$PIN"; w config --services; tv "N3 a group-writable pin 
 reset_files; rm "$PIN/docker-compose.yml"; w config --services; tv "N4 a pinned copy missing: refused" 126 "$RC"
 reset_files; mv "$PIN/compose.vps.yml" "$T/pin-x.yml"; ln -s "$T/pin-x.yml" "$PIN/compose.vps.yml"; w config --services; tv "N5 a pinned copy that is a symlink: refused" 126 "$RC"
 reset_files; w up -d --no-deps api web; tv "N6 the project name is fixed on every forwarded call (-p card-scanner-pro)" "0 1" "$RC $(forwarded 'up -d --no-deps api web')"
+
+echo "== the env file is read once into a root-owned snapshot; env_file checked on the raw model; every vector checked (re-review RR-06, RR-07)"
+reset_files; printf 'root:$SYNTHsaltA$SYNTHhashB:19000:0:99999:7:::\n' > "$T/fake-root-only"; chmod 600 "$T/fake-root-only"; ORIG="$(cat "$ST/.env")"; touch "$T/race"; rm -f "$T/seen-env" "$T/race-render.txt"
+w up -d --no-deps api web; rm -f "$T/race"
+tv "E1 the account swaps docker/.env and rewrites its env file right after the checks: compose got the snapshot of the checked file, nothing swapped" \
+   "0 1 0" "$RC $([ "$(cat "$T/seen-env" 2>/dev/null)" = "$ORIG" ] && echo 1) $(grep -c SYNTH "$T/seen-env" 2>/dev/null)"
+tv "E2 a real compose given exactly the forwarded arguments reads nothing of the swapped files (no SYNTH fragment printed)" "0 1" "$(grep -c SYNTH "$T/race-render.txt" 2>/dev/null) $([ -s "$T/race-render.txt" ] && echo 1)"
+tv "E3 the private snapshot is removed after the call" "0" "$(find "$RUN" -mindepth 1 | wc -l | tr -d ' ')"
+reset_files; mv "$ST/.env" "$T/env-real"; ln -s "$T/env-real" "$ST/.env"; w ps --status running postgres --format '{{.Name}}'
+tv "E4 the env file itself is a symlink: refused before docker is called" "126 0" "$RC $(grep -c '^docker ' "$T/calls.log")"
+reset_files; mutate compose.vps.yml 's/^  web:$/  web:\n    env_file: [\/etc\/hostname]/'; w up -d --no-deps api web
+tv "E5 a pinned env_file naming a host file (folded into environment by rendering): refused on the raw model" "126 1" "$RC $(grep -c "env_file other than the api's .env" <<<"$OUT")"
+reset_files; mutate docker-compose.yml '0,/^      - \.env$/s//      - .env\n      - \/etc\/hostname/'; w build api
+tv "E6 a second env_file on the api: refused on the raw model" "126 1" "$RC $(grep -c "env_file other than the api's .env" <<<"$OUT")"
+reset_files; mutate compose.vps.yml 's/^  api:$/  api:\n    privileged: true/'; w ps --status running postgres --format '{{.Name}}'
+tv "E7 a read-only vector (the backup's ps) under a privileged model: refused by the policy too" "126 1" "$RC $(grep -c 'REFUSED — policy' <<<"$OUT")"
+reset_files; mutate compose.vps.yml 's/^  api:$/  api:\n    privileged: true/'; w exec -T postgres sh -c 'exec pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"'
+tv "E8 the backup's pg_dump exec under a privileged model: refused by the policy" "126 1" "$RC $(grep -c 'REFUSED — policy' <<<"$OUT")"
 
 echo "== fixed files"
 reset_files; rm "$APP/docker/.env"; ln -s /etc/hostname "$APP/docker/.env"; w build api; tv "F env symlink retargeted: refused" "126 0" "$RC $(grep -c '^docker ' "$T/calls.log")"
