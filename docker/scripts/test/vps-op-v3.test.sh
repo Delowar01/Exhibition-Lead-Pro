@@ -52,7 +52,8 @@ echo "docker $*" >> "$STUB_CALLS"
 head="$("$REAL_GIT" -C "$STUB_APP" rev-parse HEAD 2>/dev/null)"
 case "$*" in
   *" config --format json") cat "$STUB_CONFIG_JSON";;
-  *" config --services"*) printf 'api\npostgres\nweb\n'; [ "${STUB_EXTRA_SERVICE:-0}" = 1 ] && echo redis; exit 0;;
+  *" config --services"*) [ "${STUB_HANG_CONFIG:-0}" = 1 ] && exec sleep 3017
+                          printf 'api\npostgres\nweb\n'; [ "${STUB_EXTRA_SERVICE:-0}" = 1 ] && echo redis; exit 0;;
   *" build api"*) [ -n "${STUB_HANG_BUILD_SHA:-}" ] && [ "$head" = "$STUB_HANG_BUILD_SHA" ] && exec sleep 3017
                   [ -n "${STUB_BUILD_SLEEP:-}" ] && sleep "$STUB_BUILD_SLEEP"; exit 0;;
   *" build web"*) [ -n "${STUB_FAIL_WEB_SHA:-}" ] && [ "$head" = "$STUB_FAIL_WEB_SHA" ] && exit 1
@@ -73,6 +74,7 @@ echo "curl $*" >> "$STUB_CALLS"
 [ -n "${STUB_HEALTH_SLEEP:-}" ] && sleep "$STUB_HEALTH_SLEEP"
 head="$("$REAL_GIT" -C "$STUB_APP" rev-parse HEAD 2>/dev/null)"
 [ -n "${BAD_SHA:-}" ] && [ "$head" = "$BAD_SHA" ] && exit 22
+[ "${STUB_UNHEALTHY_ALL:-0}" = 1 ] && exit 22
 exit 0
 STUB
 # ssh stub for the workflow's run block: runs the remote command string locally, like the login shell would.
@@ -226,6 +228,9 @@ cat > "$T/bin/git" <<'STUB'
 if [ -n "${STUB_HANG_SCRIPT_FETCH:-}" ]; then
   for a in "$@"; do [ "$a" = "refs/heads/develop:refs/remotes/origin/develop" ] && exec sleep 3018; done
 fi
+if [ -n "${STUB_FAIL_CHECKOUT_SHA:-}" ] && [[ " $* " == *" checkout "* ]]; then
+  for a in "$@"; do [ "$a" = "$STUB_FAIL_CHECKOUT_SHA" ] && { echo "git shim: checkout refused" >&2; exit 1; }; done
+fi
 exec "$REAL_GIT" "$@"
 STUB
 chmod 755 "$T/bin/git"
@@ -241,11 +246,16 @@ stop_run() {
     pat='^/bin/bash /usr/local/sbin/vps-op lcp build -- bash -c'   # the coordinator itself, not the shells whose text names it
   fi
   for _ in $(seq 1 150); do pgrep -xf "$step" >/dev/null && break; sleep 0.1; done
-  local vp; vp="$(pgrep -o -f "$pat")"
+  local vp n=0; vp="$(pgrep -o -f "$pat.*$C2")"
   kill -TERM "$vp" 2>/dev/null
-  for _ in $(seq 1 400); do kill -0 "$vp" 2>/dev/null || break; sleep 0.05; done
+  while kill -0 "$vp" 2>/dev/null && [ "$n" -lt 400 ]; do sleep 0.05; n=$((n + 1)); done
   STEP_AT_EXIT="$(pgrep -xf 'sleep 301[78]' >/dev/null && echo alive || echo gone)"
-  wait; LOCKS_AFTER="$(locks_free && echo free || echo held)"; RC="$(cat "$T/s.rc")"; OUT="$(cat "$T/s.out")"
+  if kill -0 "$vp" 2>/dev/null; then   # still running 20 s after the stop: a deadlock — record it, then clean up this run's processes only
+    VP_ENDED=no; LOCKS_AFTER="$(locks_free && echo free || echo HELD)"
+    pkill -9 -f "deploy-vps.sh $C2" 2>/dev/null; pkill -9 -f "tee -p -a $T/" 2>/dev/null; pkill -9 -xf 'sleep 301[78]' 2>/dev/null
+  else VP_ENDED=yes; fi
+  VP_END_S=$((n / 20))
+  wait; [ "$VP_ENDED" = no ] || LOCKS_AFTER="$(locks_free && echo free || echo held)"; RC="$(cat "$T/s.rc" 2>/dev/null)"; OUT="$(cat "$T/s.out")"
   pkill -xf 'sleep 301[78]' 2>/dev/null; sleep 0.2
 }
 for m in group child; do
@@ -262,6 +272,33 @@ for m in group child; do
   tv "S4 [$m] TERM during deploy-vps.sh's own fetch: the fetch is stopped, the CI checkout undone (C1)" \
      "gone free $C1 $C1" "$STEP_AT_EXIT $LOCKS_AFTER $(head_now) $(marker)"
 done
+for m in group child; do   # review RR-01: a stop while a REDIRECTED step runs (bash parks the log pipe on a saved fd)
+  reset; rm -f "$T/env/deploy.log"*; stop_run manual "$m" 'sleep 3017' STUB_HANG_CONFIG=1
+  tv "S8 [$m] TERM during 'config --services > file': the coordinator ends within 15 s, step stopped, locks free, HEAD C1, exit 143, final state in the host log" \
+     "yes 1 gone free $C1 143 1" "$VP_ENDED $([ "$VP_END_S" -le 15 ] && echo 1) $STEP_AT_EXIT $LOCKS_AFTER $(head_now) $RC $(grep -c '^\[deploy\] final state' "$T/env/deploy.log" 2>/dev/null)"
+  reset; stop_run manual "$m" 'sleep 3017' STUB_FAIL_WEB_SHA="$C2" STUB_HANG_BUILD_SHA="$C1"
+  tv "S9 [$m] TERM during a rollback build (>&2): ends within 15 s, step stopped, locks free, exit 143, the stack state reported as unknown (never 'settled')" \
+     "yes 1 gone free 143 1 0" "$VP_ENDED $([ "$VP_END_S" -le 15 ] && echo 1) $STEP_AT_EXIT $LOCKS_AFTER $RC $(grep -c 'STACK STATE UNKNOWN' <<<"$OUT") $(grep -c '(settled)' <<<"$OUT")"
+done
+reset; dep STUB_FAIL_CHECKOUT_SHA="$C2"
+tv "S10 a 'set -e' exit (the script's own checkout fails) still ends with the final-state line (review RR-04)" "1 1" "$RC $(grep -c '^\[deploy\] final state' <<<"$OUT")"
+reset; dep STUB_UNHEALTHY_ALL=1
+tv "S11 the rollback ALSO fails: the final state does not say 'settled', it says the stack state is unknown (review RR-04)" "1 0 1" "$RC $(grep -c '(settled)' <<<"$OUT") $(grep -c 'STACK STATE UNKNOWN' <<<"$OUT")"
+t  "S12 ROLLING_BACK=1 is set before the rollback's checkout of the previous commit (review RR-03)" bash -c 'b="$(awk "/^deploy_failed\(\) \{/{f=1} f; f && /^}/{exit}" "$1")"; r="$(grep -n "^  ROLLING_BACK=1" <<<"$b" | head -1 | cut -d: -f1)"; c="$(grep -n "attempting rollback" <<<"$b" | head -1 | cut -d: -f1)"; k="$(grep -n "checkout --quiet --detach \"\$PREV_GOOD\"" <<<"$b" | tail -1 | cut -d: -f1)"; [ -n "$r" ] && [ -n "$k" ] && [ -n "$c" ] && [ "$r" -lt "$k" ] && [ "$k" -lt "$c" ]' _ "$DEPLOY"
+# RR-02: a stop in the instant before the step's pid is recorded — on_stop must still stop the step, and never the logger.
+{ echo '#!/bin/bash'; echo 'set -euo pipefail'
+  echo "APP_DIR='$T/app' STATE_DIR='$T/env' PREV_GOOD='$C1' SHA='$C2' STAGE=images ROLLING_BACK=0 STEP_PID=''"
+  echo "exec > >(trap '' INT TERM HUP; exec tee -a '$T/h.log' /dev/null) 2>&1; TEE_PID=\$!"
+  awk '/^(final_state|restore_head|on_stop)\(\) *\{/{f=1} f{print} f && /^}/{f=0}' "$DEPLOY"
+  echo "trap 'on_stop TERM 143' TERM"
+  echo "timeout 60 sleep 3016 &      # a running step whose pid was NOT recorded in STEP_PID"
+  echo "echo ready > '$T/h.ready'; while :; do sleep 0.2; done"; } > "$T/harness.sh"
+rm -f "$T/h.log" "$T/h.ready"; ( bash "$T/harness.sh" >/dev/null 2>&1; echo $? > "$T/h.rc" ) &
+for _ in $(seq 1 50); do [ -e "$T/h.ready" ] && break; sleep 0.1; done
+kill -TERM "$(pgrep -f "^bash $T/harness.sh")" 2>/dev/null; wait; sleep 0.3
+tv "S13 a stop before STEP_PID is set still stops the step (child fallback); the logger survives and records the final state (review RR-02)" \
+   "143 gone 1" "$(cat "$T/h.rc") $(pgrep -xf 'sleep 3016' >/dev/null && echo alive || echo gone) $(grep -c 'final state' "$T/h.log")"
+pkill -xf 'sleep 3016' 2>/dev/null
 reset; wf STUB_HANG_SCRIPT_FETCH=1 DEPLOY_TIMEOUT_FETCH=2s DEPLOY_TIMEOUT_KILL_AFTER=1s
 tv "S5 a hung fetch in deploy-vps.sh is bounded (D-02): TIMED OUT, exit 1, the CI checkout undone" "1 1 $C1 $C1" "$RC $(grep -c 'fetch origin/develop TIMED OUT' <<<"$OUT") $(head_now) $(marker)"
 t  "S5 no fetch left running" bash -c '! pgrep -xf "sleep 3018" >/dev/null'
