@@ -11226,6 +11226,11 @@ components:
           type: ["string", "null"]
         cardImageUrl:
           type: ["string", "null"]
+          description: >-
+            The captured card image: the relative path of a live scan image of the contact's
+            own tenant (`/api/scans/{scanId}/image`) or an inline
+            `data:image/(png|jpeg|webp);base64,…` image. A stored value of any other form is
+            returned as null (the stored row is not changed).
         eventId:
           type: ["integer", "null"]
         eventName:

@@ -1779,7 +1779,10 @@ export interface Contact {
   followUpDate?: string | null;
   /** @nullable */
   followUpTime?: string | null;
-  /** @nullable */
+  /**
+     * The captured card image: the relative path of a live scan image of the contact's own tenant (`/api/scans/{scanId}/image`) or an inline `data:image/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).
+     * @nullable
+     */
   cardImageUrl?: string | null;
   /** @nullable */
   eventId?: number | null;

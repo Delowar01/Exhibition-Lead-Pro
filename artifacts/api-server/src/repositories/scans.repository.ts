@@ -36,6 +36,21 @@ export async function findById(user: AuthUser, id: number): Promise<ScanRow | un
   return row;
 }
 
+/**
+ * For each id of a live (not soft-deleted) scan: the tenant it belongs to.
+ * Used only to decide whether a contact may be returned with the card image it
+ * stores — the caller compares each scan's tenant with the CONTACT's own tenant
+ * (target-tenant-scoped, like refInCompany); nothing of the scan is returned.
+ */
+export async function liveScanCompanies(ids: number[]): Promise<Map<number, number>> {
+  if (ids.length === 0) return new Map();
+  const rows = await db
+    .select({ id: scansTable.id, companyId: scansTable.companyId })
+    .from(scansTable)
+    .where(and(inArray(scansTable.id, ids), notDeleted(scansTable.deletedAt)));
+  return new Map(rows.map((r) => [r.id, r.companyId]));
+}
+
 // ── Interaction model ────────────────────────────────────────────────────────
 export type InteractionRow = ScanRow & { userName: string | null; eventName: string | null };
 
