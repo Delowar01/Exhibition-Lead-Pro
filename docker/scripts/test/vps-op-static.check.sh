@@ -17,9 +17,11 @@
 #       in product scripts only the guard's own names, inside the block
 #   S6  every vps-op call in workflows / kit scripts coordinates project lcp only
 #   S7  the deploy workflow wraps the whole remote command in `vps-op lcp build`,
-#       proves the lock (`vps-op verify lcp build`) before the checkout, streams
-#       nothing (no `bash -s`), keeps the session alive, maps 75/64/70, and its job timeout
-#       covers the waits (≥ 50 min)
+#       proves the lock (`vps-op verify lcp build`) before the checkout, bounds its fetch
+#       (`timeout 5m`), execs the deploy, streams nothing (no `bash -s`), keeps the session
+#       alive, maps 75/64/70, and its job timeout covers the waits (≥ 50 min). Checked on
+#       the step's `run:` text with comment lines removed (review D-08); the timeout is read
+#       without a YAML library (review D-09) and a missing value fails.
 #   S8  backup-postgres.sh takes no vps-op lock (a fail-fast project lock could skip
 #       the nightly backup while a deploy runs)
 # Scope: .github/workflows, docker (except docker/scripts/test), ops, scripts, and
@@ -88,19 +90,28 @@ for f in $(printf '%s\n' "${SCOPE[@]}" "${KITFILES[@]}" | grep -E '/\.github/wor
 done
 [ -z "$hits" ] && ok "S6 every vps-op call coordinates project lcp only" || bad "S6 vps-op call for another project or kind" "$hits"
 
-# S7
-step="$(awk '/- name: Deploy exact commit over SSH/{f=1} f' "$WF")"
+# S7 — on the deploy step's run: block, comment lines removed (a string kept in a comment proves nothing)
+step="$(awk '/^      - name: Deploy exact commit over SSH/{f=1; next} f && /^      - name:/{exit} f && /^        run: \|/{r=1; next} f && r' "$WF" | grep -vE '^[[:space:]]*#')"
+remote="$(grep -F '/usr/local/sbin/vps-op lcp ' <<<"$step")"
+nremote="$(grep -c . <<<"$remote")"
+pos() { grep -boF -- "$1" <<<"$remote" | head -1 | cut -d: -f1; }
+v="$(pos '/usr/local/sbin/vps-op verify lcp build || ')"; f="$(pos 'timeout 5m git fetch --quiet origin develop;')"
+c="$(pos 'git -c advice.detachedHead=false checkout --quiet --detach')"; x="$(pos "exec bash docker/scripts/deploy-vps.sh")"
 remote_ok=1
-grep -qF 'VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c' <<<"$step" || remote_ok=0
-v="$(grep -boF '/usr/local/sbin/vps-op verify lcp build' <<<"$step" | head -1 | cut -d: -f1)"; c="$(grep -boF 'git -c advice.detachedHead=false checkout' <<<"$step" | head -1 | cut -d: -f1)"
-[ -n "$v" ] && [ -n "$c" ] && [ "$v" -lt "$c" ] || remote_ok=0
-[ "$remote_ok" = 1 ] && ok "S7 deploy workflow: whole remote command under vps-op lcp build; verify before the checkout" || bad "S7 deploy workflow remote command shape"
+[ "$nremote" = 1 ] || remote_ok=0
+grep -qF '"VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"' <<<"$remote" || remote_ok=0
+[ -n "$v" ] && [ -n "$f" ] && [ -n "$c" ] && [ -n "$x" ] && [ "$v" -lt "$f" ] && [ "$f" -lt "$c" ] && [ "$c" -lt "$x" ] || remote_ok=0
+[ "$remote_ok" = 1 ] && ok "S7 deploy workflow (comments ignored): one remote command, whole of it under vps-op lcp build; verify, then the bounded fetch, the checkout and the exec'd deploy" \
+  || bad "S7 deploy workflow remote command shape" "remote lines=$nremote verify@${v:-none} fetch@${f:-none} checkout@${c:-none} exec@${x:-none}"
 grep -qE '(^|[^-])bash -s' <<<"$step" && bad "S7 deploy workflow streams a script (bash -s)" || ok "S7 deploy workflow streams nothing (no bash -s)"
-to="$(python3 -c 'import sys,yaml; print(yaml.safe_load(open(sys.argv[1]))["jobs"]["deploy"]["timeout-minutes"])' "$WF" 2>/dev/null || echo 0)"
-[ "${to:-0}" -ge 50 ] && ok "S7 deploy job timeout $to min ≥ 50 (600 s host + 900 s build wait [+ 900 s admission] + deploy + rollback)" || bad "S7 deploy job timeout" "$to"
+# timeout-minutes of the deploy job, read without a YAML library; missing or malformed → 0 → fail
+to="$(awk '/^jobs:[[:space:]]*$/{j=1; next} j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/{d=($0 ~ /^  deploy:/); next} j && /^[^ ]/{j=0} j && d && /^    timeout-minutes:[[:space:]]*[0-9]+[[:space:]]*(#.*)?$/{print $2; exit}' "$WF")"
+[[ "$to" =~ ^[0-9]+$ ]] || to=0
+[ "$to" -ge 50 ] && ok "S7 deploy job timeout $to min ≥ 50 (600 s host + 900 s build wait [+ 900 s admission] + deploy + rollback)" || bad "S7 deploy job timeout" "$to"
 grep -q 'ServerAliveInterval=30' <<<"$step" && grep -q 'ServerAliveCountMax=6' <<<"$step" && ok "S7 deploy SSH keeps the session alive during silent waits (ServerAliveInterval/CountMax)" || bad "S7 ServerAlive options"
 grep -qE '^ *64\) ' <<<"$step" && grep -qE '^ *70\) ' <<<"$step" && ok "S7 exit 64 and 70 map to explicit hard failures" || bad "S7 exit 64 / 70 mapping"
-grep -qE '^ *75\) ' <<<"$step" && grep -q 'retry later' <<<"$step" && ok "S7 exit 75 maps to a 'retry later' failure" || bad "S7 exit 75 mapping"
+grep -qE '^ *75\) .*retry later' <<<"$step" && ok "S7 exit 75 maps to a 'retry later' failure" || bad "S7 exit 75 mapping"
+grep -qE '^ *255\) .*UNKNOWN' <<<"$step" && ok "S7 exit 255 says the outcome is unknown and how to check it" || bad "S7 exit 255 message"
 
 # S8
 grep -qE 'vps-op|VPS_OP_' "$ROOT/docker/scripts/backup-postgres.sh" && bad "S8 backup-postgres.sh must not take a vps-op lock" || ok "S8 backup-postgres.sh takes no vps-op lock"

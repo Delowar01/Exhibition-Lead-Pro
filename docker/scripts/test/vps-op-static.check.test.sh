@@ -42,6 +42,25 @@ mut "M11c ServerAliveCountMax removed"                    $W '/ServerAliveCountM
 mut "M12 VPS_OP_BYPASS outside the block in deploy-vps.sh" $D 's/^set -euo pipefail$/set -euo pipefail\nexport VPS_OP_BYPASS=1/'
 mut "M13 backup script takes a vps-op lock"             docker/scripts/backup-postgres.sh 's#^set -euo pipefail$#set -euo pipefail\n/usr/local/sbin/vps-op lcp light -- true#'
 mut "M14 a syntax error in a product script"            docker/scripts/backup-check.sh 's/^set -euo pipefail$/set -euo pipefail; if then/'
+# mutpy <label> <file relative to the copy> <python statement over s; a = extra args> [args…] — edits sed cannot express on one line
+mutpy() {
+  local label="$1" file="$2" code="$3"; shift 3; fresh
+  python3 -I -c "import sys; p=sys.argv[1]; a=sys.argv[2:]; s=open(p).read(); s0=s; $code; assert s!=s0, 'mutation did not apply'; open(p,'w').write(s)" "$T/r/$file" "$@" \
+    || { bad "$label: mutation did not apply"; return; }
+  if check; then bad "$label: checker must fail"; else ok "$label: checker fails ($(grep -oE 'FAIL S[0-9]+' "$T/out" | sort -u | tr '\n' ' '))"; fi
+}
+OUTER='"VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"'
+VERIFY="/usr/local/sbin/vps-op verify lcp build || { echo 'vps-op: the build lock of this command is not provable — nothing changed' >&2; exit 64; }; "
+COMMENT_AT='          rc=0'
+mutpy "M16 outer wrapper light, the build string kept in a comment (review R9)" $W \
+  "s=s.replace(a[0], a[0].replace('lcp build','lcp light'), 1).replace(a[1]+chr(10), '          # '+a[0]+chr(10)+a[1]+chr(10), 1)" "$OUTER" "$COMMENT_AT"
+mutpy "M17 in-command verify removed, kept in a comment (review R10)" $W \
+  "s=s.replace(a[0], '', 1).replace(a[1]+chr(10), '          # '+a[0]+chr(10)+a[1]+chr(10), 1)" "$VERIFY" "$COMMENT_AT"
+mut "M18 the CI fetch unbounded"                            $W 's#timeout 5m git fetch --quiet origin develop#git fetch --quiet origin develop#'
+mut "M19 the deploy not exec'd (a stop would not reach it)"  $W 's#exec bash docker/scripts/deploy-vps.sh#bash docker/scripts/deploy-vps.sh#'
+mut "M20 the deploy job's timeout removed (the verify job keeps its own)" $W '/^    timeout-minutes: 55$/d'
+mut "M21 a second remote vps-op call in the step"           $W 's#^          rc=0$#          ssh vps "/usr/local/sbin/vps-op lcp light -- true" </dev/null || true\n          rc=0#'
+mut "M22 the 255 message claims nothing about the outcome"  $W 's#its outcome is UNKNOWN here#see the log#'
 fresh; mkdir -p "$T/kit"; printf '#!/bin/bash\nVPS_OP_MAX_PSI=99 /usr/local/sbin/vps-op lcp build -- make\n' > "$T/kit/steps.sh"
 if check --kit "$T/kit"; then bad "M15 a kit script with a tuning variable: checker must fail"; else ok "M15 a kit script with a tuning variable: checker fails"; fi
 echo; echo "vps-op static check mutation tests: $pass passed, $failn failed"; [ "$failn" = 0 ]
