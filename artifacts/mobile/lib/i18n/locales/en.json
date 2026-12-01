@@ -482,6 +482,9 @@
   "scanReview": {
     "title": "Review & Save",
     "subtitle": "Check the extracted details before saving",
+    "cardGoneTitle": "The card image is no longer available",
+    "cardGoneBody": "The scan of this card was deleted on the server. You can save the details you reviewed without the card image, or cancel and keep this card waiting for review.",
+    "saveWithoutImage": "Save without the card image",
     "extracted": "Extracted from card",
     "confidence": "Confidence",
     "confidenceHigh": "High confidence",

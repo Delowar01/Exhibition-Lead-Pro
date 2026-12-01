@@ -42,11 +42,14 @@ export type QueueItemKind = "scan" | "contact" | "card";
  * `conflict` = the server found an existing contact that matches this capture
  * and created nothing; the user decides (add to it, create separately, remove).
  *
- * `review` = a scan whose card the server has read (`scanId` + `extracted` are
- * stored) and that waits for a person to check it. A sync run never sends it
- * and never turns it into a contact: the contact is created only when the user
- * saves the reviewed card (owner ruling: no CRM contact from unreviewed capture
- * or OCR output). It belongs to its account like every item.
+ * `review` = a capture that waits for a person to check it before any contact
+ * exists. A sync run never sends it and never turns it into a contact: the
+ * contact is created only when the user saves it on the review screen (owner
+ * ruling: no CRM contact from unreviewed capture or OCR output). Two kinds:
+ *   • a scan whose card the server has read (`scanId` + `extracted` stored);
+ *   • a contact draft an OLDER build queued without review (an offline QR,
+ *     vCard, LinkedIn or NFC capture — see {@link normalizeStoredItem}).
+ * It belongs to its account like every item.
  */
 export type QueueItemStatus = "pending" | "syncing" | "failed" | "conflict" | "review";
 
@@ -116,6 +119,13 @@ export interface QueueItem {
   resolution?: QueueResolution;
   /** Present when kind === "contact". */
   payload?: ContactInput;
+  /**
+   * kind === "contact": a person saved it (explicit Save on the review screen,
+   * the manual-entry form or batch review). Stamped by this build on every
+   * contact it queues; a contact item WITHOUT it was written by an older build
+   * and is only sent when it is a typed manual entry (see normalizeStoredItem).
+   */
+  reviewed?: true;
   /** Present when kind === "card" — the user's own digital business card edit. */
   cardPayload?: BusinessCardInput;
   /**
@@ -231,20 +241,27 @@ export function normalizeStoredItem(entry: unknown): QueueItem | null {
   const it = entry as Record<string, unknown>;
   if (typeof it.id !== "string" || it.id.length === 0 || !isKind(it.kind)) return null;
   const conflict = parseConflict(it.conflict);
+  const reviewed = it.reviewed === true;
+  // An unreviewed contact draft of an older build waits for a person, in whatever state it was left.
+  const draft = it.kind === "contact" && isUnreviewedLegacyContact(it.source, reviewed);
   // A conflict without its contact cannot be resolved: it waits as an ordinary pending item.
   const reviewable = it.kind === "scan" && positiveInt(it.scanId) !== null;
-  const status: QueueItemStatus =
-    it.status === "failed"
+  const status: QueueItemStatus = draft
+    ? "review"
+    : it.status === "failed"
       ? "failed"
       : it.status === "conflict" && conflict
         ? "conflict"
         : it.status === "review" && reviewable
           ? "review"
           : "pending";
-  const interrupted = it.status === "syncing" && repeatIsUnverifiable(it as unknown as QueueItem);
+  const interrupted = !draft && it.status === "syncing" && repeatIsUnverifiable(it as unknown as QueueItem);
   return {
     ...(it as unknown as QueueItem),
     status,
+    // Kept only as `true`; a typed manual entry of an older build stays as stored (it is sent as before).
+    reviewed: reviewed ? true : undefined,
+    ...(draft ? { conflict: undefined, resolution: undefined, uncertain: undefined, errorKind: undefined, retryable: undefined, lastError: undefined } : {}),
     ...(interrupted ? { uncertain: true, resolution: undefined } : {}),
     owner: isTenantOwnerKey(it.owner) ? it.owner : null,
     createdAt: typeof it.createdAt === "number" ? it.createdAt : 0,
@@ -255,6 +272,36 @@ export function normalizeStoredItem(entry: unknown): QueueItem | null {
     scanId: typeof it.scanId === "number" && Number.isInteger(it.scanId) && it.scanId > 0 ? it.scanId : undefined,
     imageFile: typeof it.imageFile === "string" && it.imageFile.length > 0 ? it.imageFile : undefined,
   };
+}
+
+/**
+ * A queued contact that NO person saved: one written by an older build (no
+ * `reviewed` stamp) that did not come from the typed manual-entry form.
+ *
+ * Evidence (every build of this application, 31823d5 … 433616b): the only
+ * producers of a queued contact were
+ *   • capture-manual.tsx — source "manual", on the form's explicit Save;
+ *   • scan-review.tsx / batch-review.tsx — source "card" / "signature" / "qr" /
+ *     "nfc", on an explicit Save;
+ *   • capture-qr.tsx / capture-nfc.tsx while OFFLINE — source "qr" / "nfc",
+ *     queued straight from the decoded code or tag, with NO review.
+ * "manual" therefore always means a person typed and saved it. Every other
+ * source cannot be told apart from the unreviewed QR / NFC captures (same
+ * shape, same source), so all of them wait for a person: never finalized
+ * automatically. This build stamps `reviewed` on every contact it queues.
+ */
+export function isUnreviewedLegacyContact(source: unknown, reviewed: boolean): boolean {
+  return !reviewed && source !== "manual";
+}
+
+/**
+ * The event a capture waiting for review belongs to — exactly as captured,
+ * `null` included ("no event"); never the event active when it is reviewed.
+ */
+export function reviewEventId(item: Pick<QueueItem, "kind" | "eventId" | "payload">): number | null {
+  // A queued contact carries the event it would have been sent with in its payload.
+  if (item.kind === "contact" && item.payload && "eventId" in item.payload) return positiveInt(item.payload.eventId);
+  return positiveInt(item.eventId);
 }
 
 function parseConflict(value: unknown): QueueConflict | null {
@@ -483,9 +530,9 @@ export interface QueueCounts {
   failed: number;
   /** Captures that match an existing contact and wait for the user's decision. */
   conflicts: number;
-  /** Cards read by the server that wait for the user's review before any contact exists. */
+  /** Captures that wait for the user's review before any contact exists (not queued work). */
   review: number;
-  /** Everything of this owner (pending + syncing + failed + conflicts + review). */
+  /** Work of this owner that the sync handles (pending + syncing + failed + conflicts) — review items are NOT counted. */
   queued: number;
 }
 
@@ -497,7 +544,7 @@ export function queueCounts(items: QueueItem[], owner: string | null | undefined
     failed: mine.filter((it) => it.status === "failed").length,
     conflicts: mine.filter((it) => it.status === "conflict").length,
     review: mine.filter((it) => it.status === "review").length,
-    queued: mine.length,
+    queued: mine.filter((it) => it.status !== "review").length,
   };
 }
 
@@ -524,7 +571,8 @@ export function enqueueItem(
 ): QueueItem[] | null {
   if (!isTenantOwnerKey(owner)) return null;
   if (status === "review" && !(draft.kind === "scan" && positiveInt(draft.scanId) !== null)) return null;
-  const item: QueueItem = { ...draft, id, status, createdAt: now, attempts: 0, owner };
+  // Every contact this build queues was saved by a person (see QueueItem.reviewed).
+  const item: QueueItem = { ...draft, ...(draft.kind === "contact" ? { reviewed: true as const } : {}), id, status, createdAt: now, attempts: 0, owner };
   const base = draft.kind === "card" ? items.filter((it) => !(it.kind === "card" && it.owner === owner)) : items;
   return [item, ...base];
 }
@@ -584,7 +632,7 @@ export function removeOwnedItem(items: QueueItem[], id: string, owner: string | 
 /** The owner's card waiting for review with this id, or null (foreign, quarantined, other status, gone). */
 export function ownedReviewItem(items: QueueItem[], id: string, owner: string | null | undefined): QueueItem | null {
   if (!isTenantOwnerKey(owner)) return null;
-  return items.find((it) => it.id === id && it.owner === owner && it.status === "review" && it.kind === "scan") ?? null;
+  return items.find((it) => it.id === id && it.owner === owner && it.status === "review" && (it.kind === "scan" || it.kind === "contact")) ?? null;
 }
 
 /**
@@ -602,7 +650,8 @@ export function completeOwnedReview(items: QueueItem[], id: string, owner: strin
  * change, the review item is replaced by the reviewed contact (which names the
  * scan, so the sync can ask whether it was already saved before creating it).
  * Returns null — nothing changed — unless `reviewId` is the owner's review item
- * and the contact names that item's scan.
+ * and the contact names that item's scan, or (the user chose to save without
+ * the card image) names no scan at all.
  */
 export function replaceReviewWithContact(
   items: QueueItem[],
@@ -613,7 +662,9 @@ export function replaceReviewWithContact(
   id: string = makeQueueId(),
 ): QueueItem[] | null {
   const review = ownedReviewItem(items, reviewId, owner);
-  if (!review || draft.kind !== "contact" || positiveInt(draft.payload?.scanId) !== review.scanId) return null;
+  if (!review || draft.kind !== "contact") return null;
+  const link = positiveInt(draft.payload?.scanId);
+  if (link !== null && link !== scanLinkOf(review)) return null;
   const next = enqueueItem(items.filter((it) => it.id !== reviewId), draft, owner, now, id);
   return next;
 }

@@ -11,7 +11,7 @@ import {
   useCreateContact,
   useCreateScan,
 } from "@workspace/api-client-react";
-import { answerWasLost, lostConnectionOrSession, worthKeepingForLater } from "@/lib/api-failure";
+import { alreadySavedContactId, answerWasLost, lostConnectionOrSession, worthKeepingForLater } from "@/lib/api-failure";
 import { enqueueFailureKeys } from "@/lib/offline-queue-store-model";
 import { describeScanFailure } from "@/lib/scan-error";
 
@@ -264,6 +264,14 @@ export default function BatchReviewScreen() {
       }
       advance();
     } catch (err) {
+      // This card is already saved as a contact (a second tap whose first answer
+      // was slow, another device): nothing new was created — the review goes on.
+      if (alreadySavedContactId(err) !== null) {
+        createContact.reset();
+        setSavedCount((c) => c + 1);
+        advance();
+        return;
+      }
       // The connection dropped (or the session ended) while saving: the reviewed
       // card is kept on the device and sent later, and the review goes on.
       if (lostConnectionOrSession(err)) {

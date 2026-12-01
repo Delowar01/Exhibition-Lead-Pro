@@ -327,7 +327,7 @@ describe("review 3d / 4 — 'possibly saved by an earlier attempt' only where th
   it("a scan-linked item left 'syncing' is NOT marked: the scan answers the question", () => {
     const raw = JSON.stringify([
       { id: "a", kind: "scan", status: "syncing", owner: A, label: "", source: "card", scanId: 4, createdAt: 1, attempts: 0 },
-      { id: "b", kind: "contact", status: "syncing", owner: A, label: "", source: "card", payload: { scanId: 4 }, createdAt: 1, attempts: 0 },
+      { id: "b", kind: "contact", status: "syncing", owner: A, label: "", source: "card", payload: { scanId: 4 }, createdAt: 1, attempts: 0, reviewed: true },
       { id: "c", kind: "card", status: "syncing", owner: A, label: "", source: "card", cardPayload: { fullName: "x" }, createdAt: 1, attempts: 0 },
     ]);
     for (const it of parseStoredQueue(raw)) {

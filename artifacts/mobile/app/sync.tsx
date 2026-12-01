@@ -21,7 +21,8 @@ import { useLocale } from "@/hooks/useLocale";
 import type { Locale } from "@/hooks/useLocale";
 import type { QueueItem } from "@/lib/offline-queue";
 import { RECOVERED_DETAILS_LOST, incidentNeedsAttention } from "@/lib/offline-queue-store-model";
-import { syncProblemKey } from "@/lib/offline-sync";
+import { reviewEventId, scanLinkOf } from "@/lib/offline-queue-model";
+import { contactToExtracted, syncProblemKey } from "@/lib/offline-sync";
 
 function sourceLabel(t: Locale["t"], source: string): string {
   switch (source) {
@@ -63,6 +64,7 @@ export default function SyncScreen() {
     setManualOffline,
     queue,
     pendingCount,
+    queuedCount,
     failedCount,
     conflictCount,
     legacyCount,
@@ -89,7 +91,8 @@ export default function SyncScreen() {
   // Cards the server has read: no contact exists until the user reviews and saves each one.
   const toReview = queue.filter((it) => it.status === "review");
   const pending = queue.filter((it) => it.status !== "failed" && it.status !== "conflict" && it.status !== "review");
-  const canSync = isOnline && queue.length > 0 && !isSyncing;
+  // Cards waiting for review are not work a sync can do.
+  const canSync = isOnline && queuedCount > 0 && !isSyncing;
   const photos = queue.filter((it) => it.kind === "scan" && typeof it.imageBytes === "number");
   // This account's photos that were put back without their details and wait for a decision.
   const heldPhotos = queue.filter((it) => it.errorKind === RECOVERED_DETAILS_LOST).length;
@@ -119,19 +122,25 @@ export default function SyncScreen() {
     ]);
   }
 
-  // Open a read card on the review screen; only its Save there creates the contact.
+  // Open a capture waiting for review on the review screen; only its Save there
+  // creates the contact. The screen takes the capture's own event from the item.
   function openReview(item: QueueItem) {
-    if (!item.scanId) return;
+    const draft = item.kind === "contact";
+    const scanId = draft ? scanLinkOf(item) : item.scanId;
+    const latitude = draft ? item.payload?.latitude : item.latitude;
+    const longitude = draft ? item.payload?.longitude : item.longitude;
+    const accuracy = draft ? item.payload?.gpsAccuracy : item.gpsAccuracy;
     router.push({
       pathname: "/scan-review",
       params: {
-        data: JSON.stringify(item.extracted ?? {}),
-        scanId: String(item.scanId),
-        source: item.source === "signature" ? "signature" : "card",
-        lat: item.latitude != null ? String(item.latitude) : "",
-        lng: item.longitude != null ? String(item.longitude) : "",
-        acc: item.gpsAccuracy != null ? String(item.gpsAccuracy) : "",
-        eventId: item.eventId != null ? String(item.eventId) : "",
+        data: JSON.stringify(draft ? contactToExtracted(item.payload) : item.extracted ?? {}),
+        ...(scanId ? { scanId: String(scanId) } : {}),
+        source: item.source || "card",
+        lat: latitude != null ? String(latitude) : "",
+        lng: longitude != null ? String(longitude) : "",
+        acc: accuracy != null ? String(accuracy) : "",
+        // Exactly as captured: "" = no event (never the event active now).
+        eventId: String(reviewEventId(item) ?? ""),
         reviewItemId: item.id,
       },
     });

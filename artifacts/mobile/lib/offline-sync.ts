@@ -31,7 +31,7 @@
 //     for that detection to match (a name only) can be created twice.
 import type { BusinessCardInput, ContactInput, ExtractedCardData, ScanInput } from "@workspace/api-client-react";
 
-import { classifyApiFailure, isAiWideFailure } from "./api-failure";
+import { alreadySavedContactId, classifyApiFailure, isAiWideFailure } from "./api-failure";
 import { SyncAbort, type PerformContext, type QueueConflict, type QueueItem, type SyncFailure } from "./offline-queue-model";
 import { ScanFileError } from "./scan-files";
 
@@ -85,6 +85,34 @@ export function extractedToContact(data: ExtractedCardData, extra?: Partial<Cont
     address: data.address ?? null,
     ...extra,
   };
+}
+
+/**
+ * The fields of a queued contact as the review screen shows a card reading
+ * (the inverse of {@link extractedToContact}) — for a contact draft an older
+ * build queued without review.
+ */
+export function contactToExtracted(payload: ContactInput | undefined): ExtractedCardData {
+  const p = payload ?? {};
+  const out: ExtractedCardData = {};
+  const put = (key: keyof ExtractedCardData, value: unknown) => {
+    if (typeof value === "string" && value.trim() !== "") (out as Record<string, unknown>)[key] = value;
+  };
+  put("firstName", p.firstName);
+  put("lastName", p.lastName);
+  put("arabicName", p.arabicName);
+  put("jobTitle", p.jobTitle);
+  put("company", p.contactCompany);
+  put("email", p.email);
+  put("mobile", p.mobile);
+  put("officePhone", p.officePhone);
+  put("website", p.website);
+  put("linkedin", p.linkedin);
+  put("country", p.country);
+  put("address", p.address);
+  put("city", p.city);
+  put("postalCode", p.postalCode);
+  return out;
 }
 
 function positiveId(value: unknown): number | null {
@@ -189,7 +217,14 @@ export function createPerformer(deps: PerformerDeps): (item: QueueItem, ctx: Per
     }
     const body: ContactInput = scanGone ? { ...payload, scanId: null, cardImageUrl: null } : payload;
     ctx.guard();
-    assertContact(await api.createContact({ ...body, ...resolutionFields(item) }));
+    try {
+      assertContact(await api.createContact({ ...body, ...resolutionFields(item) }));
+    } catch (err) {
+      // The server refused to link the scan a second time: this card is already
+      // saved as a contact (another device, or an earlier attempt). Done.
+      if (alreadySavedContactId(err) !== null) return;
+      throw err;
+    }
   }
 
   return async function perform(item, ctx): Promise<void | "review"> {

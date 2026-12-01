@@ -268,3 +268,35 @@ export function lostConnectionOrSession(err: unknown): boolean {
 export function answerWasLost(err: unknown): boolean {
   return classifyApiFailure(err).kind === "network";
 }
+
+function statusAndData(err: unknown): { status: number | null; data: Record<string, unknown> | null } {
+  if (!err || typeof err !== "object") return { status: null, data: null };
+  const e = err as { status?: unknown; data?: unknown };
+  const data = e.data && typeof e.data === "object" && !Array.isArray(e.data) ? (e.data as Record<string, unknown>) : null;
+  return { status: typeof e.status === "number" ? e.status : null, data };
+}
+
+/**
+ * POST /contacts answered 409 `scan_already_saved`: this card (its scan) is
+ * already saved as a contact — by an earlier Save whose answer was lost, or on
+ * another device. Returns that contact's id (the save is complete), else null.
+ */
+export function alreadySavedContactId(err: unknown): number | null {
+  const { status, data } = statusAndData(err);
+  if (status !== 409 || data?.code !== "scan_already_saved") return null;
+  const contact = data.contact && typeof data.contact === "object" ? (data.contact as { id?: unknown }) : null;
+  const id = contact?.id;
+  return typeof id === "number" && Number.isInteger(id) && id > 0 ? id : null;
+}
+
+/**
+ * The server no longer holds the card this save names (its scan was deleted):
+ * 404 on GET /scans/{id}, or POST /contacts refusing the scan reference with
+ * 400 "Invalid scanId" / "Invalid cardImageUrl". The reviewed details can still
+ * be saved — without the card image — but only if the user chooses so.
+ */
+export function scanReferenceGone(err: unknown): boolean {
+  const { status, data } = statusAndData(err);
+  if (status === 404) return true;
+  return status === 400 && (data?.error === "Invalid scanId" || data?.error === "Invalid cardImageUrl");
+}

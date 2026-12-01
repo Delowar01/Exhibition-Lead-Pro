@@ -196,7 +196,7 @@ describe("a scan is read once and then waits for the user's review — the sync 
     expect(item(d, "s1")).toMatchObject({ status: "review", scanId: 1, owner: A, eventId: 5 });
     expect(item(d, "s1")!.extracted).toMatchObject({ firstName: "Card" });
     expect(d.uploaded).toEqual([]); // not finished: it waits for the user
-    expect(queueCounts(d.queue, A)).toEqual({ pending: 0, failed: 0, conflicts: 0, review: 1, queued: 1 });
+    expect(queueCounts(d.queue, A)).toEqual({ pending: 0, failed: 0, conflicts: 0, review: 1, queued: 0 });
   });
 
   it("a card waiting for review is never sent again — not by a later run, not by \"Sync now\", not after a restart", async () => {

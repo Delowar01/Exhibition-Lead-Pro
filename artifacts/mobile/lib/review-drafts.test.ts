@@ -48,7 +48,8 @@ describe("a card waiting for review — the model", () => {
     expect(syncTargets(q, A)).toEqual([]);
     expect(syncTargets(q, A, { now: NOW + 10 ** 9, force: true })).toEqual([]);
     expect(autoSyncCandidates(q, A)).toEqual([]);
-    expect(queueCounts(q, A)).toEqual({ pending: 0, failed: 0, conflicts: 0, review: 1, queued: 1 });
+    // Counted on its own, and NOT as queued work: a sync can do nothing for it.
+    expect(queueCounts(q, A)).toEqual({ pending: 0, failed: 0, conflicts: 0, review: 1, queued: 0 });
   });
 
   it("belongs to its account: another account neither sees, counts, completes nor replaces it", () => {
@@ -66,9 +67,11 @@ describe("a card waiting for review — the model", () => {
     expect(back[0]!.extracted).toMatchObject({ firstName: "Read" });
     const raw = JSON.stringify([
       { id: "a", kind: "scan", status: "review", owner: A, label: "", source: "card", createdAt: 1, attempts: 0 }, // no scan id
-      { id: "b", kind: "contact", status: "review", owner: A, label: "", source: "card", payload: { scanId: 7 }, createdAt: 1, attempts: 0 },
+      // A contact a person saved (this build stamps it) is never a review item.
+      { id: "b", kind: "contact", status: "review", owner: A, label: "", source: "card", payload: { scanId: 7 }, createdAt: 1, attempts: 0, reviewed: true },
+      { id: "c", kind: "contact", status: "review", owner: A, label: "", source: "manual", payload: { firstName: "typed" }, createdAt: 1, attempts: 0 },
     ]);
-    for (const it of parseStoredQueue(raw)) expect(it.status).toBe("pending");
+    for (const it of parseStoredQueue(raw)) expect(it.status, it.id).toBe("pending");
   });
 
   it("completing the review removes exactly the owner's review item and nothing else", () => {
@@ -199,10 +202,13 @@ describe("wiring: no screen and no sync path creates a contact from an unreviewe
 
   it("the review screen: an offline Save replaces the review item, an online Save asks the scan first and completes the review", () => {
     const review = read("../app/scan-review.tsx");
-    expect(review).toContain("reviewItemId ? await saveReviewedOffline(reviewItemId, payload, meta) : await enqueueContact(payload, meta)");
-    expect(review.indexOf("await getScan(scanId)")).toBeGreaterThan(0);
-    expect(review.indexOf("await getScan(scanId)")).toBeLessThan(review.indexOf("await createContact.mutateAsync({ data: payload });"));
-    expect(review).toMatch(/await createContact\.mutateAsync\(\{ data: payload \}\);\s*if \(reviewItemId\) await completeReview\(reviewItemId\);/);
+    expect(review).toContain("reviewItemId ? await saveReviewedOffline(reviewItemId, body, meta) : await enqueueContact(body, meta)");
+    // The online Save is saveReviewedOnline (lib/review-save.ts, tested on its own): scan first, then the contact.
+    expect(review).toContain("await saveReviewedOnline(body, { fromReviewQueue: reviewItemId !== null }, {");
+    expect(review).toContain("getScan: (id) => getScan(id),");
+    expect(review).toContain("createContact: (data) => createContact.mutateAsync({ data }),");
+    expect(review).not.toContain("createContact.mutateAsync({ data: payload })");
+    expect(review).toMatch(/case "saved":\s*if \(reviewItemId\) await completeReview\(reviewItemId\);/);
   });
 
   it("the Sync Center offers Review for such a card and passes its id to the review screen", () => {
