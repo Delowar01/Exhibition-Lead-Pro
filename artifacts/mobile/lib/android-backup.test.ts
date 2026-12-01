@@ -19,7 +19,8 @@ const app = JSON.parse(readFileSync(join(__dirname, "..", "app.json"), "utf8")) 
   expo: { android: { allowBackup?: boolean }; plugins: Array<string | [string, Record<string, unknown>]> };
 };
 
-const DOMAINS = ["root", "file", "database", "sharedpref", "external"];
+// Every domain of Android's data extraction rules, device-protected storage included.
+const DOMAINS = ["root", "file", "database", "sharedpref", "external", "device_root", "device_file", "device_database", "device_sharedpref"];
 
 describe("Android backup and device transfer are off for app data", () => {
   it("the manifest: allowBackup false, our exclude-everything extraction rules, no backup-content rules", () => {
@@ -50,6 +51,7 @@ describe("Android backup and device transfer are off for app data", () => {
       const body = xml.slice(xml.indexOf(`<${section}>`), xml.indexOf(`</${section}>`));
       expect(body.length, section).toBeGreaterThan(0);
       for (const domain of DOMAINS) expect(body, `${section} ${domain}`).toContain(`<exclude domain="${domain}" path="." />`);
+      expect(body.match(/<exclude /g)?.length, section).toBe(DOMAINS.length);
     }
   });
 

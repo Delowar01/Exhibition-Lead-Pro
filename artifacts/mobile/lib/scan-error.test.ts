@@ -114,7 +114,6 @@ describe("describeScanError", () => {
       "capture.errServer",
       "capture.captureFailed",
       "capture.keptForLater",
-      "capture.duplicateKept",
       "batch.keepForLater",
       "batch.retryOcr",
       "batch.readError",

@@ -206,6 +206,8 @@ export default function SyncScreen() {
                 hitSlop={6}
                 style={[styles.conflictBtn, { borderColor: colors.primary }]}
                 testID={`button-review-${item.id}`}
+                accessibilityRole="button"
+                accessibilityLabel={t("sync.reviewActionLabel", { name: title })}
               >
                 <Text style={[styles.conflictBtnText, { color: colors.primary }]}>{t("sync.reviewAction")}</Text>
               </Pressable>

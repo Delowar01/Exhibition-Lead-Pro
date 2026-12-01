@@ -22,7 +22,19 @@ const { AndroidConfig, withAndroidManifest, withDangerousMod } = require("expo/c
 
 const RULES_NAME = "no_app_data_extraction";
 const RULES_REF = `@xml/${RULES_NAME}`;
-const DOMAINS = ["root", "file", "database", "sharedpref", "external"];
+// Every domain Android defines, the device-protected storage (device_*, Android 7+
+// direct boot) included: nothing written there may be backed up or transferred either.
+const DOMAINS = [
+  "root",
+  "file",
+  "database",
+  "sharedpref",
+  "external",
+  "device_root",
+  "device_file",
+  "device_database",
+  "device_sharedpref",
+];
 
 /** Pure: the data extraction rules that exclude every domain from cloud backup and device transfer. */
 function dataExtractionRulesXml() {

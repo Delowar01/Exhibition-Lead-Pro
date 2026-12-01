@@ -419,7 +419,6 @@
     "alignFrame": "Align the {{label}} in the frame",
     "simulateScan": "Simulate a scan (web preview)",
     "rapidHint": "Tap to capture — read in the background, saved after your review",
-    "savedCount": "{{count}} saved",
     "toReviewCount_one": "{{count}} to review",
     "toReviewCount_other": "{{count}} to review",
     "readyForReview": "{{name}} — ready for review",
@@ -434,8 +433,7 @@
     "errPermission": "You don't have permission to scan cards. Ask your administrator.",
     "errNotEntitled": "Card scanning isn't included in your organization's plan. Ask your administrator.",
     "errLimit": "Your organization's plan limit has been reached. Ask your administrator.",
-    "keptForLater": "The photo was saved on this device and will be processed automatically.",
-    "duplicateKept": "This contact may already exist. The capture was saved — review it in Sync."
+    "keptForLater": "The photo was saved on this device and will be processed automatically."
   },
   "captureIntel": {
     "title": "Capture Intelligence",
@@ -1332,6 +1330,7 @@
     "toReviewSection": "TO REVIEW",
     "toReview": "To review",
     "reviewAction": "Review and save",
+    "reviewActionLabel": "Review and save {{name}}",
     "reviewHint": "Read from the card. Check it and save it — no contact is created before that.",
     "queued": "QUEUED",
     "needsOcr": " · needs OCR",

@@ -211,4 +211,19 @@ describe("wiring of the review fixes in the screens", () => {
     expect(home).toContain('t("sync.queuedItems", { count: queuedCount })');
     expect(home).toContain('t("home.reviewBanner", { count: reviewCount })');
   });
+
+  it("the Review button is announced as a button with the capture's name (EN / AR)", () => {
+    const button = sync.slice(sync.indexOf("testID={`button-review-${item.id}`}"), sync.indexOf('t("sync.reviewAction")}'));
+    expect(button).toContain('accessibilityRole="button"');
+    expect(button).toContain('accessibilityLabel={t("sync.reviewActionLabel", { name: title })}');
+    expect(en.sync.reviewActionLabel).toContain("{{name}}");
+    expect(ar.sync.reviewActionLabel).toContain("{{name}}");
+  });
+
+  it("the two unused sentences are gone from both languages", () => {
+    for (const key of ["savedCount", "duplicateKept"]) {
+      expect(key in en.capture, `en capture.${key}`).toBe(false);
+      expect(key in ar.capture, `ar capture.${key}`).toBe(false);
+    }
+  });
 });

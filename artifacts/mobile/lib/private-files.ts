@@ -34,10 +34,17 @@ type Trusted = Exclude<ClassifiedFileUrl, { kind: "rejected" }>;
  * session or the upload capability is never redirected: a redirect fails it
  * (RequestRedirect "error"), so neither credential can be carried to whatever
  * a redirect names. A legacy signed GCS URL carries no Lead Capture credential
- * and keeps the default. On Android the native downloader/uploader (OkHttp)
- * offers no such switch; there the API answers these routes directly (never a
- * redirect — test/contact-card-image-url.test.ts) and OkHttp drops the
- * Authorization header on a redirect to another host.
+ * and keeps the default.
+ *
+ * On Android the native downloader/uploader (OkHttp) and the native image
+ * loader offer no such switch: they FOLLOW a redirect. OkHttp then drops only
+ * the Authorization header, and only when the redirect goes to another host; it
+ * keeps every custom header — X-Storage-Capability included — and on a 307/308
+ * it re-sends the upload body. The protection there is therefore that the
+ * origin never redirects these routes: the API answers /api/scans/<id>/image
+ * and /api/files/* directly (test/contact-card-image-url.test.ts), and the
+ * post-deploy smoke check confirms that no 3xx comes back through the reverse
+ * proxy either.
  */
 export function redirectPolicy(target: Trusted): "error" | "follow" {
   return target.kind === "first_party" ? "error" : "follow";
