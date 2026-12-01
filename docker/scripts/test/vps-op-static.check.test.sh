@@ -56,6 +56,11 @@ mutpy "M16 outer wrapper light, the build string kept in a comment (review R9)" 
   "s=s.replace(a[0], a[0].replace('lcp build','lcp light'), 1).replace(a[1]+chr(10), '          # '+a[0]+chr(10)+a[1]+chr(10), 1)" "$OUTER" "$COMMENT_AT"
 mutpy "M17 in-command verify removed, kept in a comment (review R10)" $W \
   "s=s.replace(a[0], '', 1).replace(a[1]+chr(10), '          # '+a[0]+chr(10)+a[1]+chr(10), 1)" "$VERIFY" "$COMMENT_AT"
+mutpy "M23 lock proof neutralised: 'verify lcp build || true' (review R13)" $W "s=s.replace(a[0], '/usr/local/sbin/vps-op verify lcp build || true; ', 1)" "$VERIFY"
+mutpy "M24 an extra unbounded fetch after the bounded one (review R14)" $W \
+  "s=s.replace('timeout 5m git fetch --quiet origin develop;', 'timeout 5m git fetch --quiet origin develop; git -c core.hooksPath=/tmp fetch --quiet origin develop;', 1)"
+mutpy "M25 the deploy also run a second time, not exec'd (review R15)" $W \
+  "s=s.replace('exec bash docker/scripts/deploy-vps.sh', 'exec bash docker/scripts/deploy-vps.sh '+chr(39)+'\$GITHUB_SHA'+chr(39)+' develop; true; bash docker/scripts/deploy-vps.sh', 1)"
 mut "M18 the CI fetch unbounded"                            $W 's#timeout 5m git fetch --quiet origin develop#git fetch --quiet origin develop#'
 mut "M19 the deploy not exec'd (a stop would not reach it)"  $W 's#exec bash docker/scripts/deploy-vps.sh#bash docker/scripts/deploy-vps.sh#'
 mut "M20 the deploy job's timeout removed (the verify job keeps its own)" $W '/^    timeout-minutes: 55$/d'

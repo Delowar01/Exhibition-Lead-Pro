@@ -20,8 +20,9 @@
 #       proves the lock (`vps-op verify lcp build`) before the checkout, bounds its fetch
 #       (`timeout 5m`), execs the deploy, streams nothing (no `bash -s`), keeps the session
 #       alive, maps 75/64/70, and its job timeout covers the waits (≥ 50 min). Checked on
-#       the step's `run:` text with comment lines removed (review D-08); the timeout is read
-#       without a YAML library (review D-09) and a missing value fails.
+#       the step's `run:` text with comment lines removed (review D-08), and the remote command
+#       must equal a pinned template byte for byte (review RR-05); the timeout is read without a
+#       YAML library (review D-09) and a missing value fails.
 #   S8  backup-postgres.sh takes no vps-op lock (a fail-fast project lock could skip
 #       the nightly backup while a deploy runs)
 # Scope: .github/workflows, docker (except docker/scripts/test), ops, scripts, and
@@ -101,8 +102,16 @@ remote_ok=1
 [ "$nremote" = 1 ] || remote_ok=0
 grep -qF '"VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"' <<<"$remote" || remote_ok=0
 [ -n "$v" ] && [ -n "$f" ] && [ -n "$c" ] && [ -n "$x" ] && [ "$v" -lt "$f" ] && [ "$f" -lt "$c" ] && [ "$c" -lt "$x" ] || remote_ok=0
+# RR-05: the one remote command, byte-for-byte (variables literal) — substrings in order could still hide
+# `verify … || true`, a second unbounded fetch or a second, non-exec'd run of the deploy.
+EXPECTED_REMOTE="$(cat <<'EXPECTED'
+"VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"set -euo pipefail; /usr/local/sbin/vps-op verify lcp build || { echo 'vps-op: the build lock of this command is not provable — nothing changed' >&2; exit 64; }; cd '$VPS_DEPLOY_PATH'; timeout 5m git fetch --quiet origin develop; git -c advice.detachedHead=false checkout --quiet --detach '$GITHUB_SHA'; DEPLOY_PATH='$VPS_DEPLOY_PATH' exec bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop\"" \
+EXPECTED
+)"
 [ "$remote_ok" = 1 ] && ok "S7 deploy workflow (comments ignored): one remote command, whole of it under vps-op lcp build; verify, then the bounded fetch, the checkout and the exec'd deploy" \
   || bad "S7 deploy workflow remote command shape" "remote lines=$nremote verify@${v:-none} fetch@${f:-none} checkout@${c:-none} exec@${x:-none}"
+[ "$(sed 's/^[[:space:]]*//' <<<"$remote")" = "$EXPECTED_REMOTE" ] && ok "S7 the remote command is byte-identical to the pinned template" \
+  || bad "S7 the remote command differs from the pinned template" "update the template in this checker only together with a reviewed change of the command"
 grep -qE '(^|[^-])bash -s' <<<"$step" && bad "S7 deploy workflow streams a script (bash -s)" || ok "S7 deploy workflow streams nothing (no bash -s)"
 # timeout-minutes of the deploy job, read without a YAML library; missing or malformed → 0 → fail
 to="$(awk '/^jobs:[[:space:]]*$/{j=1; next} j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/{d=($0 ~ /^  deploy:/); next} j && /^[^ ]/{j=0} j && d && /^    timeout-minutes:[[:space:]]*[0-9]+[[:space:]]*(#.*)?$/{print $2; exit}' "$WF")"
