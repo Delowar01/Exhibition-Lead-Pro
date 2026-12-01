@@ -29,9 +29,9 @@
 // precondition `ifGenerationMatch: 0` is the sole numeric value in this file.
 // =============================================================================
 import { randomBytes, randomUUID } from "node:crypto";
-import { PassThrough, type Readable } from "node:stream";
+import { PassThrough, Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { Storage, type File, type StorageOptions } from "@google-cloud/storage";
+import { CRC32C, Storage, type File, type StorageOptions } from "@google-cloud/storage";
 import { StorageError, readAll, type DeleteOptions, type GetOptions, type ObjectHead, type ObjectStream, type PutOptions, type PutResult, type StorageDriver } from "./contract.js";
 import { HashingLimiter, assertBeforeDeadline, mapAbort, putSignal, toReadable, verifyExpected } from "./hashing.js";
 import { assertValidStorageKey, healthKey } from "./keys.js";
@@ -168,11 +168,23 @@ export class GcsStorageDriver implements StorageDriver {
     assertBeforeDeadline(opts.publishDeadline);
     const signal = putSignal(opts.timeoutMs);
     const customMetadata = opts.owner ? { [OWNER_METADATA_KEY]: opts.owner } : undefined;
+    // Upload integrity is checked HERE, not by the SDK (`validation: false`): on a checksum mismatch the SDK's own
+    // validation deletes the object through a File that carries no generation — a bare delete, which no code path
+    // may issue (Correction 6). The driver computes the crc32c of exactly the bytes it sends and compares it with
+    // the provider's crc32c of the stored object; a mismatch removes this write's own generation only.
+    const crc = new CRC32C();
+    const crcTap = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        crc.update(chunk);
+        cb(null, chunk);
+      },
+    });
     try {
       await pipeline(
         toReadable(source),
         limiter,
-        f.createWriteStream({ contentType: opts.contentType, resumable: false, metadata: { cacheControl: "private, max-age=0", ...(customMetadata ? { metadata: customMetadata } : {}) }, ...(preconditionOpts ? { preconditionOpts } : {}) }),
+        crcTap,
+        f.createWriteStream({ contentType: opts.contentType, resumable: false, validation: false, metadata: { cacheControl: "private, max-age=0", ...(customMetadata ? { metadata: customMetadata } : {}) }, ...(preconditionOpts ? { preconditionOpts } : {}) }),
         signal ? { signal } : {},
       );
     } catch (err) {
@@ -189,6 +201,10 @@ export class GcsStorageDriver implements StorageDriver {
     const generation = generationOf(f.metadata) ?? (await this.proveWrittenGeneration(key, opts.owner));
     const result: PutResult = { sizeBytes: limiter.size, sha256: limiter.sha256, generation };
     try {
+      // The provider reports the stored object's crc32c with every upload response (when a response carries none,
+      // e.g. a test double, there is nothing to compare; the caller's size / digest expectations still apply).
+      const stored = (f.metadata as { crc32c?: unknown } | undefined)?.crc32c;
+      if (typeof stored === "string" && stored !== crc.toString()) throw new StorageError("STORAGE_INTEGRITY", "the stored object's checksum disagrees with the bytes sent", undefined, "UPLOAD_CHECKSUM_MISMATCH");
       verifyExpected(result, opts);
     } catch (err) {
       // Our own generation only — never a bare delete.
