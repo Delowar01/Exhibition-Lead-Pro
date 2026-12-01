@@ -191,25 +191,28 @@ async function run() {
     victim.destroy(); // the consumer must bound the stall (routes/files.ts: the client / proxy; the migration: its idle bound)
     await sleep(200);
     say("ALIVE after collateral stall");
-  } else if (scenario === "migrate-concurrent") {
-    // migrate-storage --copy with two rows in flight: a healthy 1 MiB object served slowly, and a corrupted object
-    // whose (delayed) failure resets the SDK's connection pool while the healthy copy is mid-body. The stalled
-    // copy must be bounded (sourceIdleMs) so the run reaches its summary instead of waiting forever.
+  } else if (scenario === "migrate-concurrent" || scenario === "migrate-cascade") {
+    // migrate-storage --copy with copies in flight together. "migrate-concurrent": a healthy 1 MiB object served
+    // slowly, and a corrupted object whose (delayed) failure resets the SDK's connection pool while the healthy copy
+    // is mid-body. "migrate-cascade" adds a second healthy slow object that starts after that failure: tearing the
+    // stalled copy down would reset the pool again and stall it too (wave after wave). Expected: the stalled copy is
+    // bounded and detached (not torn down), copied again alone at the end, and the second healthy object never
+    // stalls — every healthy object is copied, only the corrupted one fails.
     const root = await mkdtemp(path.join(os.tmpdir(), "lcp-gcs-integrity-"));
     try {
       const target = new FsStorageDriver({ root, key: randomBytes(32) });
       await target.init();
       const { rows, adapter } = memoryInventory();
-      const behaviours = ["large-slowbody-hashed", "late-small-sdkcorrupt"];
+      const behaviours = scenario === "migrate-cascade" ? ["large-slowbody-hashed", "late-small-sdkcorrupt", "large-slowbody-hashed-second"] : ["large-slowbody-hashed", "late-small-sdkcorrupt"];
       const candidates: MigrationCandidate[] = behaviours.map((b, i) => ({ companyId: 1, kind: "export", entityType: "export_run", entityId: i + 1, reference: `/objects/exports/${TAG}-${b}`, legacyKey: `gs://fake-bucket/${name(b)}`, contentType: "text/csv" }));
       let n = 0;
       const tStart = Date.now();
-      const summary = await runMigration({ mode: "copy", source: driver, target, inventory: adapter, discover: async () => ({ candidates, unattributable: 0 }), limits: LIMITS, concurrency: 2, sourceIdleMs: 1500, newId: () => `00000000-0000-4000-8000-00000000000${++n}` });
-      say(`SUMMARY complete=${summary.complete} processed=${summary.processed} copied=${summary.counts.copied} failed=${summary.counts.failed} within_bound=${Date.now() - tStart < 10_000}`);
+      const summary = await runMigration({ mode: "copy", source: driver, target, inventory: adapter, discover: async () => ({ candidates, unattributable: 0 }), limits: LIMITS, concurrency: 2, sourceIdleMs: 2000, newId: () => `00000000-0000-4000-8000-00000000000${++n}` });
+      say(`SUMMARY complete=${summary.complete} processed=${summary.processed} copied=${summary.counts.copied} failed=${summary.counts.failed} retried=${summary.retried} within_bound=${Date.now() - tStart < 20_000}`);
       for (const [i, b] of behaviours.entries()) {
         const row = [...rows.values()].find((r) => r.entityId === i + 1)!;
         const item = summary.problems.find((p) => p.objectId === row.id);
-        say(`ROW[${b}] driver=${row.driver} outcome=${item ? `${item.status}:${item.code}` : "copied"}`);
+        say(`ROW[${b}] driver=${row.driver} outcome=${item ? `${item.status}:${item.code}:${item.reason ?? "-"}` : "copied"}${row.driver === "fs" ? ` sha_matches=${row.sha256 === sha(LARGE)}` : ""}`);
       }
       const all = await files(root);
       say(`FILES published=${all.filter((f) => !path.basename(f).startsWith(".tmp-")).length} tmp=${all.filter((f) => path.basename(f).startsWith(".tmp-")).length}`);
@@ -217,6 +220,11 @@ async function run() {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  } else if (scenario === "unsettled-exit") {
+    // the command's guard: a run whose event loop drains while it is still pending exits 1, never 0 ("complete")
+    const { guardUnsettledExit } = await import("../../src/storage/migration-cli.js");
+    guardUnsettledExit();
+    await new Promise(() => undefined); // never settles; nothing keeps the loop alive
   } else if (scenario === "fs-late-consumer") {
     // the FILESYSTEM driver under the same late-consumer pattern (no stand-in involved): a tampered object and an
     // object written under another key fail on their first read, while nobody is attached

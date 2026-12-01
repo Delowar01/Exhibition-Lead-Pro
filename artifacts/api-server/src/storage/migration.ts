@@ -78,6 +78,8 @@ export interface MigrationItem {
   kind: string;
   status: MigrationItemStatus;
   code?: string;
+  /** Sanitized reason code of a failure (e.g. TRANSFER_STALLED, PROVIDER_CHECKSUM_MISMATCH) — never a message, key or path. */
+  reason?: string;
   entityType?: string;
   entityId?: number;
 }
@@ -116,7 +118,10 @@ export interface MigrationOptions {
   batchSize?: number;
   /** copy mode: read back rows already marked migrated instead of trusting their existence. */
   recheckMigrated?: boolean;
-  /** copy mode: a source transfer that delivers nothing (no byte, end or error) for this long fails its row (default SOURCE_IDLE_MS). */
+  /**
+   * copy mode: a source transfer that delivers nothing (no byte, end or error) for this long fails its attempt
+   * (default SOURCE_IDLE_MS; an integer from SOURCE_IDLE_MIN_MS to SOURCE_IDLE_MAX_MS).
+   */
   sourceIdleMs?: number;
   newId?: () => string;
   log?: (event: string, data: Record<string, unknown>) => void;
@@ -143,6 +148,8 @@ export interface MigrationSummary {
   complete: boolean;
   /** Every non-OK item (ids / kinds / codes only). */
   problems: MigrationItem[];
+  /** copy mode: rows whose transfer stalled in the concurrent pass and were copied again, alone, at the end of the run. */
+  retried: number;
 }
 
 function emptyCounts(): Record<MigrationItemStatus, number> {
@@ -166,24 +173,37 @@ export async function digestStream(stream: Readable): Promise<{ sizeBytes: numbe
 
 async function readBack(driver: StorageDriver, key: string, maxBytes: number, idleMs?: number): Promise<{ sizeBytes: number; sha256: string }> {
   const { stream } = await driver.getStream(key, { maxBytes });
-  return digestStream(idleMs === undefined ? stream : boundSourceStall(stream, idleMs));
+  return digestStream(idleMs === undefined ? stream : boundSourceStall(stream, idleMs).stream);
 }
 
-/** Default bound on a silent source transfer during --copy (no byte, end or error for this long). */
+/** Default bound on a silent transfer during --copy (no byte, end or error for this long). */
 export const SOURCE_IDLE_MS = 60_000;
+export const SOURCE_IDLE_MIN_MS = 1_000;
+export const SOURCE_IDLE_MAX_MS = 3_600_000;
+
+interface BoundedSource {
+  stream: Readable;
+  /** The consumer gave up (the target write failed): let the provider transfer finish on its own, discarding the rest. */
+  release(): void;
+}
 
 /**
- * A source transfer that stops delivering — neither a byte, an end nor an error for `idleMs` — fails with
- * STORAGE_UNAVAILABLE / SOURCE_STALLED instead of being awaited forever. The provider SDK resets every
- * connection of its process-wide keep-alive pool whenever ONE of its downloads fails or is cancelled, and a
- * download that was mid-body on such a connection then neither ends nor errors. Unbounded, one corrupted
- * object stalled the concurrent copies: the run never reached its summary and the command exited 0 (the
- * "complete" code) once its database connections had gone idle, leaving a temporary file behind. Bounded,
- * the stalled row is reported as failed (its temporary file removed) and a later run copies it. The timer is
- * deliberately ref'd — it keeps the process alive until the stall has been reported — and is re-armed by
- * every chunk, so a slow but steady transfer is never cut off.
+ * Bounds a source transfer of --copy: when nothing passes for `idleMs` — neither a byte, an end nor an error —
+ * the attempt fails with STORAGE_UNAVAILABLE / TRANSFER_STALLED instead of being awaited forever (the timer is
+ * deliberately ref'd so the process stays alive until the stall is reported; every chunk re-arms it, so a slow
+ * but steady transfer is never cut off). Idle is measured as chunks passing to the target, so a target that stops
+ * pulling for the whole period is reported the same way.
+ *
+ * The provider SDK resets its process-wide keep-alive connection pool whenever ONE of its downloads fails or is
+ * torn down, and a download that was mid-body on that pool then neither ends nor errors — the usual cause of a
+ * stall. This bound therefore NEVER destroys the source: a stalled source is only detached (its connection is
+ * already gone, or is released when the process ends), and a source whose target gave up is drained to its end
+ * (its connection returns to the pool cleanly). Destroying it would reset the pool again and stall every other
+ * copy in flight, wave after wave.
  */
-function boundSourceStall(source: Readable, idleMs: number): Readable {
+function boundSourceStall(source: Readable, idleMs: number): BoundedSource {
+  let settled = false; // the source ended, failed or closed
+  let stalled = false;
   let timer: NodeJS.Timeout | null = null;
   const watched = new Transform({
     transform(chunk: Buffer, _enc, cb) {
@@ -191,20 +211,50 @@ function boundSourceStall(source: Readable, idleMs: number): Readable {
       cb(null, chunk);
     },
   });
+  // owned here like the drivers' read streams: the consumer receives the error through its own pipeline
+  watched.on("error", () => undefined);
   const disarm = () => {
     if (timer) clearTimeout(timer);
     timer = null;
   };
   timer = setTimeout(() => {
     timer = null;
-    watched.destroy(new StorageError("STORAGE_UNAVAILABLE", "source transfer stalled", undefined, "SOURCE_STALLED"));
+    stalled = true;
+    source.unpipe(watched);
+    source.pause();
+    watched.destroy(new StorageError("STORAGE_UNAVAILABLE", "transfer stalled", undefined, "TRANSFER_STALLED"));
   }, idleMs);
   watched.once("finish", disarm); // the source has delivered everything
   watched.once("close", disarm);
-  // attached at once: the source's errors flow into `watched` (and from there to the consumer); a failure of
-  // `watched` (the stall, or the consumer giving up) tears the source down
-  streamPipeline(source, watched, () => undefined);
-  return watched;
+  source.once("end", () => {
+    settled = true;
+  });
+  source.once("error", (err) => {
+    settled = true;
+    if (!watched.destroyed) watched.destroy(err);
+  });
+  source.once("close", () => {
+    settled = true;
+    if (!watched.destroyed && !watched.writableEnded) watched.destroy(new StorageError("STORAGE_UNAVAILABLE", "source closed before its end", undefined, "SOURCE_CLOSED"));
+  });
+  source.pipe(watched);
+  const release = () => {
+    if (settled || stalled || source.destroyed) return;
+    source.unpipe(watched);
+    if (!watched.destroyed) watched.destroy();
+    const stop = () => {
+      clearTimeout(drain);
+      source.removeListener("data", onData);
+      source.pause(); // a drain that stalls too is left detached, never destroyed
+    };
+    const drain = setTimeout(stop, idleMs);
+    const onData = () => drain.refresh();
+    source.once("end", stop);
+    source.once("close", stop);
+    source.on("data", onData);
+    source.resume(); // unpipe() paused it: flow again, keeping nothing
+  };
+  return { stream: watched, release };
 }
 
 async function pool<T>(items: T[], concurrency: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -262,6 +312,9 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
   const batchSize = Math.max(1, opts.batchSize ?? 200);
   const newId = opts.newId ?? randomUUID;
   const { mode } = opts;
+  if (opts.sourceIdleMs !== undefined && !(Number.isInteger(opts.sourceIdleMs) && opts.sourceIdleMs >= SOURCE_IDLE_MIN_MS && opts.sourceIdleMs <= SOURCE_IDLE_MAX_MS)) {
+    throw new Error(`sourceIdleMs must be an integer from ${SOURCE_IDLE_MIN_MS} to ${SOURCE_IDLE_MAX_MS}`);
+  }
 
   // 1. Discovery (pure) + duplicate grouping.
   const { candidates, unattributable } = await opts.discover();
@@ -302,6 +355,14 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
   // 3. Process inventory rows in id order, batch by batch, with bounded concurrency.
   let after: string | null = null;
   let processed = 0;
+  const record = (item: MigrationItem) => {
+    counts[item.status] += 1;
+    if (!OK_STATUSES.has(item.status)) problems.push(item);
+  };
+  // copy: a transfer that stalled is usually collateral damage — another download's failure made the provider SDK
+  // reset its shared connection pool while this one was mid-body. Such rows are copied again at the end, one at a
+  // time (nothing else in flight, so nothing can stall them), and only that outcome is counted.
+  const stalled: StorageObjectRow[] = [];
   for (;;) {
     const rows = await opts.inventory.listPending(after, batchSize);
     if (rows.length === 0) break;
@@ -309,10 +370,15 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
     await pool(rows, concurrency, async (row) => {
       const item = await processRow(opts, row);
       processed += 1;
-      counts[item.status] += 1;
-      if (!OK_STATUSES.has(item.status)) problems.push(item);
       log("migration.item", { ...item });
+      if (mode === "copy" && item.reason === "TRANSFER_STALLED") stalled.push(row);
+      else record(item);
     });
+  }
+  for (const row of stalled.sort((a, b) => (a.id < b.id ? -1 : 1))) {
+    const item = await processRow(opts, row);
+    log("migration.item", { ...item, retry: true });
+    record(item);
   }
 
   const complete = problems.length === 0 && unattributable === 0 && grouped.duplicates.length === 0;
@@ -332,6 +398,7 @@ export async function runMigration(opts: MigrationOptions): Promise<MigrationSum
     duplicateGroups: grouped.duplicates,
     complete,
     problems,
+    retried: stalled.length,
   };
   log("migration.summary", { ...summary, problems: problems.length, duplicateGroups: grouped.duplicates.length });
   return summary;
@@ -355,7 +422,7 @@ async function processRow(opts: MigrationOptions, row: StorageObjectRow): Promis
   const kind = row.kind as StorageKind;
   const limit = opts.limits[kind] ?? 100 * 1024 * 1024;
   const { mode, source, target, inventory } = opts;
-  const idleMs = opts.sourceIdleMs ?? SOURCE_IDLE_MS;
+  const idleMs = opts.sourceIdleMs ?? SOURCE_IDLE_MS; // validated by runMigration
   const migrated = row.driver === target.kind;
 
   try {
@@ -404,7 +471,14 @@ async function processRow(opts: MigrationOptions, row: StorageObjectRow): Promis
     }
 
     const { stream } = await source.getStream(row.legacyKey, { maxBytes: limit });
-    const put = await target.put(row.storageKey, boundSourceStall(stream, idleMs), { contentType, maxBytes: limit });
+    const bounded = boundSourceStall(stream, idleMs);
+    let put: Awaited<ReturnType<StorageDriver["put"]>>;
+    try {
+      put = await target.put(row.storageKey, bounded.stream, { contentType, maxBytes: limit });
+    } catch (err) {
+      bounded.release(); // e.g. a write refused before it read anything: never leave the transfer open
+      throw err;
+    }
     const back = await readBack(target, row.storageKey, limit);
     const sourceSizeKnown = head.sizeBytes != null;
     const mismatch =
@@ -422,6 +496,6 @@ async function processRow(opts: MigrationOptions, row: StorageObjectRow): Promis
     await inventory.update(row.id, { driver: target.kind, sha256: put.sha256, sizeBytes: put.sizeBytes, contentType });
     return { ...base, status: "copied" };
   } catch (err) {
-    return { ...base, status: "failed", code: err instanceof StorageError ? err.code : "ERROR" };
+    return { ...base, status: "failed", code: err instanceof StorageError ? err.code : "ERROR", ...(err instanceof StorageError && err.reason ? { reason: err.reason } : {}) };
   }
 }

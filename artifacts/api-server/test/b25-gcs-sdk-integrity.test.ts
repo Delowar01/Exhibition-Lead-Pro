@@ -147,12 +147,31 @@ describe(`GCS SDK download validation — real driver, real SDK, loopback stand-
     expectClean(r);
   }, 40_000);
 
-  it("migrate-storage --copy with two rows in flight: the corrupted object fails (STORAGE_INTEGRITY) and the healthy copy it stalled is bounded (STORAGE_UNAVAILABLE) — the run reaches its summary, publishes nothing and leaves no temporary file", async () => {
+  it("migrate-storage --copy with two rows in flight: the corrupted object fails (STORAGE_INTEGRITY / PROVIDER_CHECKSUM_MISMATCH); the healthy copy it stalled is bounded, detached and copied again alone — the run reaches its summary with no temporary file", async () => {
     const r = await child("migrate-concurrent");
-    expect(r.out).toContain("SUMMARY complete=false processed=2 copied=0 failed=2 within_bound=true");
-    expect(r.out).toContain("ROW[large-slowbody-hashed] driver=gcs outcome=failed:STORAGE_UNAVAILABLE");
-    expect(r.out).toContain("ROW[late-small-sdkcorrupt] driver=gcs outcome=failed:STORAGE_INTEGRITY");
-    expect(r.out).toContain("FILES published=0 tmp=0");
+    expect(r.out).toContain("SUMMARY complete=false processed=2 copied=1 failed=1 retried=1 within_bound=true");
+    expect(r.out).toContain("ROW[large-slowbody-hashed] driver=fs outcome=copied sha_matches=true");
+    expect(r.out).toContain("ROW[late-small-sdkcorrupt] driver=gcs outcome=failed:STORAGE_INTEGRITY:PROVIDER_CHECKSUM_MISMATCH");
+    expect(r.out).toContain("FILES published=1 tmp=0");
     expectClean(r);
+  }, 60_000);
+
+  it("migrate-storage --copy cascade (three rows, two in flight): detaching the stalled copy instead of tearing it down does not stall the next one — one retry, every healthy object copied", async () => {
+    const r = await child("migrate-cascade");
+    expect(r.out).toContain("SUMMARY complete=false processed=3 copied=2 failed=1 retried=1 within_bound=true");
+    expect(r.out).toContain("ROW[large-slowbody-hashed] driver=fs outcome=copied sha_matches=true");
+    expect(r.out).toContain("ROW[late-small-sdkcorrupt] driver=gcs outcome=failed:STORAGE_INTEGRITY:PROVIDER_CHECKSUM_MISMATCH");
+    expect(r.out).toContain("ROW[large-slowbody-hashed-second] driver=fs outcome=copied sha_matches=true");
+    expect(r.out).toContain("FILES published=2 tmp=0");
+    expectClean(r);
+  }, 60_000);
+
+  it("the migrate-storage exit guard: a run whose event loop drains while it is still pending exits 1 with a sanitized line, never 0 (the \"complete\" code)", async () => {
+    const r = await child("unsettled-exit");
+    expect(r.hung).toBe(false);
+    expect(r.out).toContain("MIGRATION_UNSETTLED");
+    expect(r.out).not.toContain("SCENARIO_DONE");
+    expect(r.out).toMatch(/^EXIT 1$/m);
+    expect(r.code).toBe(1);
   }, 40_000);
 });

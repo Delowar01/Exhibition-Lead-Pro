@@ -2,7 +2,7 @@
 // Batch 25 — legacy Google Cloud Storage → filesystem object migration command.
 //
 //   pnpm --filter @workspace/api-server run migrate-storage -- --dry-run
-//   pnpm --filter @workspace/api-server run migrate-storage -- --copy [--concurrency 4] [--batch 200] [--recheck]
+//   pnpm --filter @workspace/api-server run migrate-storage -- --copy [--concurrency 4] [--batch 200] [--recheck] [--source-idle-seconds 60]
 //   pnpm --filter @workspace/api-server run migrate-storage -- --verify
 //   ... [--out <summary.json>]
 //
@@ -22,6 +22,10 @@
 // duplicates, failures, unregistered / unmigrated rows in --verify), 1 usage /
 // configuration error. The JSON summary is sanitized (ids, kinds, counts,
 // error codes, 16-hex key hashes — no keys, paths, bucket names or contents).
+// A run that stops without settling (its event loop drained) exits 1, never 0.
+// --copy bounds every source transfer: one that delivers nothing for
+// --source-idle-seconds (default 60) fails its attempt; rows that stalled while
+// other copies were in flight are copied again, alone, at the end of the run.
 //
 // Required environment: DATABASE_URL, OBJECT_STORAGE_DRIVER=fs,
 // OBJECT_STORAGE_FS_ROOT, OBJECT_STORAGE_ENCRYPTION_KEY (target) and, for
@@ -35,13 +39,13 @@ import { pool } from "@workspace/db";
 import { config } from "../src/config.js";
 import { logger } from "../src/lib/logger.js";
 import { OBJECT_LIMITS } from "../src/services/storage.service.js";
-import { runMigration, type MigrationMode } from "../src/storage/migration.js";
-import { openMigrationDrivers, reportMigrationFailure } from "../src/storage/migration-cli.js";
+import { SOURCE_IDLE_MS, runMigration, type MigrationMode } from "../src/storage/migration.js";
+import { guardUnsettledExit, openMigrationDrivers, reportMigrationFailure } from "../src/storage/migration-cli.js";
 import { dbInventoryAdapter, discoverLegacyReferences } from "../src/storage/migration-db.js";
 
 function usage(msg?: string): never {
   if (msg) console.error(`error: ${msg}`);
-  console.error("usage: migrate-storage --dry-run | --copy | --verify [--concurrency N] [--batch N] [--recheck] [--out file.json]");
+  console.error("usage: migrate-storage --dry-run | --copy | --verify [--concurrency N] [--batch N] [--recheck] [--source-idle-seconds N] [--out file.json]");
   console.error("  --dry-run  read-only: discover, attribute, group duplicates and plan (no inventory or object writes)");
   console.error("  --copy     the only mutating mode: register, copy, verify, flip rows to the target driver");
   console.error("  --verify   read-only: prove migrated objects match the inventory; report unregistered / unmigrated rows");
@@ -57,6 +61,7 @@ async function main(): Promise<number> {
       concurrency: { type: "string" },
       batch: { type: "string" },
       recheck: { type: "boolean", default: false },
+      "source-idle-seconds": { type: "string" },
       out: { type: "string" },
     },
     strict: true,
@@ -68,6 +73,8 @@ async function main(): Promise<number> {
   const batch = values.batch ? Number(values.batch) : 200;
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 16) usage("--concurrency must be 1..16");
   if (!Number.isInteger(batch) || batch < 1 || batch > 5000) usage("--batch must be 1..5000");
+  const idleSeconds = values["source-idle-seconds"] !== undefined ? Number(values["source-idle-seconds"]) : SOURCE_IDLE_MS / 1000;
+  if (!Number.isInteger(idleSeconds) || idleSeconds < 5 || idleSeconds > 3600) usage("--source-idle-seconds must be 5..3600");
 
   if (config.objectStorage.driver !== "fs") usage(`the migration target must be the filesystem driver (OBJECT_STORAGE_DRIVER=fs); current driver: ${config.objectStorage.driver}`);
   if (config.objectStorage.legacyDelete) usage("OBJECT_STORAGE_LEGACY_DELETE must be off while migrating");
@@ -88,6 +95,7 @@ async function main(): Promise<number> {
     concurrency,
     batchSize: batch,
     recheckMigrated: values.recheck,
+    sourceIdleMs: idleSeconds * 1000,
     log: (event, data) => {
       if (event === "migration.item") {
         if (data.status !== "already" && data.status !== "verified") logger.info(data, event);
@@ -104,6 +112,8 @@ async function main(): Promise<number> {
   return summary.complete ? 0 : 2;
 }
 
+// Until main() settles, a drained event loop must not end the process with 0 (the "complete" code).
+guardUnsettledExit();
 main()
   .then(async (code) => {
     await pool.end().catch(() => undefined);
