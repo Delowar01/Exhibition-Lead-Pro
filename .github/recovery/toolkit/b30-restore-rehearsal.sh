@@ -28,7 +28,8 @@
 # single line is OBJECT_STORAGE_ENCRYPTION_KEY=<value>. The script never prints env values and removes the
 # file (shred when available) at the end. Every throwaway resource is removed on exit; a final residue
 # check must find none. Verdict: RESTORE VERIFIED only when every check passes, otherwise NOT VERIFIED.
-# Usage: B30_KEY_ENV_FILE=/dev/shm/b30.env bash b30-restore-rehearsal.sh <recovery-set directory>
+# Usage: B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set directory>
+#        (v1.4: a real run refuses outside the host coordinator's LCP build operation; the dry run needs no coordinator)
 #        B30_DRY_RUN=1 prints the plan after the local input checks and executes nothing.
 # Env NAMES (optional): DEPLOY_PATH (to resolve the running postgres image), B30_PG_IMAGE (override),
 # B30_DRY_RUN, B30_KEEP_KEY_FILE=1 (do not delete the owner's key env file).
@@ -36,6 +37,7 @@
 set -euo pipefail
 umask 077
 readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"
+readonly B30_VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator (vps-op v3); a fixed path, never from the environment
 readonly B30_LOCK_NAME=".b25-stage2b-copy.lock"
 readonly B30_IMAGE_LABEL="b25.stage2b.commit"
 readonly B30_IMAGE="cardscanner/migrate:b25-stage2b-${B30_PRODUCT_SHA:0:12}"
@@ -87,6 +89,10 @@ m_key_id="$(getm envelope_key_id)"; m_regular="$(getm archive_regular_files)"; m
 m_inv_line="$(grep -E '^inventory_' "$MANIFEST" | tr '\n' ' ' | sed 's/ $//')"
 [[ "$m_fp" =~ ^[0-9a-f]{32}$ ]] && [[ "$m_inv_active_fs" =~ ^[0-9]+$ ]] && [[ "$m_inv_migrated" =~ ^[0-9]+$ ]] && [[ "$m_key_id" =~ ^[0-9a-f]{16}$ ]] && [[ "$m_regular" =~ ^[0-9]+$ ]] && [[ "$m_unreg" =~ ^[0-9]+$ ]] || fail "manifest fields malformed"
 if [ "$DRY" != "1" ]; then
+  # v1.4: the rehearsal is heavy Docker work; it runs only inside the host coordinator's LCP build operation (an ANCESTOR
+  # process holds the host, lcp and build locks). No bypass; when this refuses, nothing has been started.
+  [ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp build </dev/null >/dev/null 2>&1 \
+    || fail "not inside the host coordinator's LCP build operation — run it as: /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set> (nothing started)"
   [ -n "$KEYENV" ] && [ -f "$KEYENV" ] && [ ! -L "$KEYENV" ] || fail "B30_KEY_ENV_FILE must name the owner's key env file (regular file)"
   [ "$(stat -c %a "$KEYENV")" = "600" ] || fail "key env file must be mode 600"
   # B31: EVERY line must be the single key assignment (no second variable can be smuggled into the containers)

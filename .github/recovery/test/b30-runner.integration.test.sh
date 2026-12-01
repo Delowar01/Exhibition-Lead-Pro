@@ -30,12 +30,20 @@
 # NOT verified here: the host's own sshd and network, the GitHub runner, the real API image (a labelled stand-in
 # container is the "api" service), the real migrate image (a stand-in built from its base image carries its tag and
 # label), live application traffic during a set run, hosted dispatch.
+# v1.4 (host coordinator vps-op v3): as in b30-runner.test.sh, the test re-runs itself in a private mount + PID namespace in
+# which /usr/local/sbin/vps-op is a wrapper around the contract TEST DOUBLE stub/vps-op (NOT the real coordinator; the
+# unprivileged host user is presented to it as the deploy identity leadpro) and /run/lock is a private lock directory.
+# Every host session — directly and over the local sshd of I10 — is started with the workflow's own remote command.
 # Usage: dockerd --host unix:///path/to/throwaway.sock --data-root <empty dir> --label b30.it.throwaway=true …   (once)
 #        B30_IT_CONFIRM=THROWAWAY_DAEMON_ONLY DOCKER_HOST=unix:///path/to/throwaway.sock bash .github/recovery/test/b30-runner.integration.test.sh
 # =============================================================================
 set -uo pipefail
-ROOT="$(git rev-parse --show-toplevel)"; REC="$ROOT/.github/recovery"; KIT="$REC/toolkit"
-PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"   # v1.3: the deployed product
+if [ "${B30_T_IN_NS:-}" != 1 ]; then
+  command -v unshare >/dev/null 2>&1 && [ "$(id -u)" = 0 ] || { echo "REFUSED - needs root and unshare (the coordinator double needs a private mount namespace); nothing was done"; exit 3; }
+  exec env B30_T_IN_NS=1 unshare --mount --pid --fork --mount-proc --propagation private bash "$0" "$@"
+fi
+ROOT="$(git rev-parse --show-toplevel)"; REC="$ROOT/.github/recovery"; KIT="$REC/toolkit"; STUB="$REC/test/stub"
+PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"   # the product pin of record (a re-pin changes this value only)
 PROJECT="card-scanner-pro"; VOLNAME="${PROJECT}_objectdata"; MIG_TAG="cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12}"
 NODE_IMG="${B30_IT_NODE_IMAGE:-node:24-bookworm-slim}"
 refuse() { echo "REFUSED - $*"; exit 3; }
@@ -89,6 +97,31 @@ cleanup() {
 }
 trap cleanup EXIT
 umask 077
+# ---- v1.4: the host coordinator inside this private namespace (test double; see the header) ----
+CO="$T/coordinator"; mkdir -p "$CO/sbin" "$CO/lock"; chmod 755 "$CO" "$CO/sbin" "$CO/lock"
+cp "$STUB/vps-op" "$CO/sbin/vps-op-double"; chmod 755 "$CO/sbin/vps-op-double"
+cat > "$CO/sbin/vps-op" <<'EOW'
+#!/bin/bash
+# TEST ONLY — never installed on a host. Inside the test's private mount namespace this file is /usr/local/sbin/vps-op:
+# it runs the contract test double (NOT the real coordinator) with the private lock directory bound at /run/lock, the
+# unprivileged host user presented as the deploy identity leadpro, a journal and short waits. Controls: lines
+# VPS_OP_DOUBLE_<NAME>=<value> in /run/lock/vps-op-test.controls.
+[ "$(id -u)" = 0 ] || export VPS_OP_DOUBLE_USER=leadpro
+export VPS_OP_LOCKDIR=/run/lock VPS_OP_DOUBLE_JOURNAL=/run/lock/vps-op-test.journal VPS_OP_DOUBLE_WAIT_CAP_S=2 VPS_OP_DOUBLE_POLL_S=1
+if [ -r /run/lock/vps-op-test.controls ]; then
+  while IFS='=' read -r k v; do case "$k" in VPS_OP_DOUBLE_[A-Z_]*) export "$k=$v";; esac; done < /run/lock/vps-op-test.controls
+fi
+exec /usr/local/sbin/vps-op-double "$@"
+EOW
+chmod 755 "$CO/sbin/vps-op"
+for l in host build lcp web cs erp po marcom; do : > "$CO/lock/vps-$l.lock"; chmod 644 "$CO/lock/vps-$l.lock"; done
+: > "$CO/lock/vps-op-test.journal"; chmod 666 "$CO/lock/vps-op-test.journal"; : > "$CO/lock/vps-op-test.controls"; chmod 644 "$CO/lock/vps-op-test.controls"
+mount --bind "$CO/sbin" /usr/local/sbin && mount --bind "$CO/lock" /run/lock || refuse "the coordinator double could not be bound inside the private namespace"
+journal() { cat /run/lock/vps-op-test.journal; }
+W="$ROOT/.github/workflows/b25-stage1-inspection.yml"
+WF_READ="$(sed -n "s/^          remote='\(.*\)'\$/\1/p" "$W")"
+WF_BUILD="$(sed -n "s/^          \[ \"\$MODE\" = b30_recovery_check \] || remote='\(.*\)'\$/\1/p" "$W")"
+[ -n "$WF_READ" ] && [ -n "$WF_BUILD" ] || refuse "the workflow's two remote commands were not found"
 # shellcheck source=/dev/null
 . "$REC/b30-runner-lib.sh"
 export -f b30_filter_summary b30_refuse
@@ -158,8 +191,10 @@ run_host() {
   { printf 'MODE=%q\n' "$mode"; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$SUMS_SHA"; printf 'QUIET_START=%q\n' "$qs"; printf 'QUIET_END=%q\n' "$qe"; printf 'B30_SET_PHASE=%q\n' "$phase"; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$PAYLOAD"; cat "$REC/b30-host-bootstrap.sh"; } > "$T/stream.sh"; chmod 644 "$T/stream.sh"
   local -a pre=(); [ -n "$RUN_AS" ] && pre=(setpriv --reuid "$RUN_AS" --regid "$(id -g "$RUN_AS")" --init-groups)
   local -a envv=(env -i "PATH=$PATH" "HOME=$HM" "BACKUP_DIR=$BK" "STATE_DIR=$ST" "TMPDIR=$HT" "DOCKER_HOST=$DOCKER_HOST" "$@")
-  if [ "$tr" = pipe ]; then cat "$T/stream.sh" | "${pre[@]}" "${envv[@]}" bash -s > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"
-  else "${pre[@]}" "${envv[@]}" bash -s < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
+  # v1.4: the workflow's remote command (check: the coordinator's read; set: its LCP build operation); REMOTE overrides it
+  local remote="${REMOTE:-}"; [ -n "$remote" ] || { [ "$mode" = b30_recovery_set ] && remote="$WF_BUILD" || remote="$WF_READ"; }
+  if [ "$tr" = pipe ]; then cat "$T/stream.sh" | "${pre[@]}" "${envv[@]}" bash -c "$remote" > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"
+  else "${pre[@]}" "${envv[@]}" bash -c "$remote" < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
   RAWOUT="$(cat "$T/host.out")"; OUT="$(b30_filter_summary < "$T/host.out")"; FRC=$?
 }
 val() { printf '%s\n' "$OUT" | grep -E "^$1=" | head -1 | cut -d= -f2-; }
@@ -307,12 +342,22 @@ PHASE_SET=postcopy; run_host b30_recovery_set 2026-11-07T14:00Z 2026-11-07T15:00
 tv "I11 a malformed phase is refused before anything runs: result / exit / no further set or dump" "REFUSED_bad_set_phase 1 $((ns + 1)) $((nd + 1))" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps)"
 tv "I11 volume and database unchanged" "$VOL0 $DB0" "$(voldigest) $(dbdigest)"
 
+echo "== I12. v1.4: the host coordinator with the real client — a set only inside the LCP build operation"
+ns="$(sets)"; nd="$(dumps)"; nl="$(ls "$LOGS" | wc -l | tr -d ' ')"
+for r in "bash -s" "/usr/local/sbin/vps-op lcp read -- bash -s"; do
+  REMOTE="$r" run_host b30_recovery_set 2026-11-08T14:00Z 2026-11-08T15:00Z pipe
+  tv "I12 set stream under '$r': refused before anything is created (result / exit / sets / dumps / logs / host temp dir)" "REFUSED_not_coordinated 1 $ns $nd $nl 0" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps) $(ls "$LOGS" | wc -l | tr -d ' ') $(hosttmp)"
+done
+: > /run/lock/vps-op-test.journal; run_host b30_recovery_set 2026-11-09T14:00Z 2026-11-09T15:00Z pipe
+tv "I12 under the workflow's command: result / exit / one more set and dump / journal: one LCP build start as leadpro, ended rc" "$EXPECT_RESULT $EXPECT_RC $((ns + 1)) $((nd + 1)) 1 1" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps) $(journal | grep -c "start project=lcp kind=build user=$([ "$HOSTUID" = 0 ] && echo root || echo leadpro) cmd=bash ") $(journal | grep -c "end project=lcp kind=build user=$([ "$HOSTUID" = 0 ] && echo root || echo leadpro) cmd=bash rc=$EXPECT_RC")"
+tv "I12 the journal holds no stream text and no path" 0 "$(journal | grep -cE 'B30_|MODE=|/opt|/tmp|/var')"
+tv "I12 volume and database unchanged" "$VOL0 $DB0" "$(voldigest) $(dbdigest)"
+
 echo "== I10. the workflow's own SSH-setup and host-session steps over a REAL SSH session to a local sshd"
-W="$ROOT/.github/workflows/b25-stage1-inspection.yml"
 if [ -n "$RUN_AS" ] && command -v sshd >/dev/null 2>&1 && command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
   step() { awk -v n="$1" 'index($0,"- name: " n)==7{p=1} p&&/^        run: \|/{r=1;next} r&&/^      - name:/{exit} r{sub(/^          /,""); print}' "$W"; }
   step "Install SSH key and pinned host key" > "$T/step-ssh.sh"; step "Recovery runner — host session" > "$T/step-host.sh"
-  t "I10 both steps extracted from the workflow" bash -c "grep -q 'StrictHostKeyChecking yes' '$T/step-ssh.sh' && grep -q \"^ssh vps 'bash -s' < \" '$T/step-host.sh'"
+  t "I10 both steps extracted from the workflow" bash -c "grep -q 'StrictHostKeyChecking yes' '$T/step-ssh.sh' && grep -q '^ssh vps \"\$remote\" < ' '$T/step-host.sh'"
   SD="$T/sshd"; RH="$T/runnerhome"; mkdir -p "$SD" "$RH"; chmod 711 "$SD"; chmod 700 "$RH"
   ssh-keygen -q -t ed25519 -N '' -C b30-it-host -f "$SD/hostkey"; ssh-keygen -q -t ed25519 -N '' -C b30-it-client -f "$SD/clientkey"
   cp "$SD/clientkey.pub" "$SD/authorized_keys"; chown "$RUN_AS" "$SD/authorized_keys"; chmod 600 "$SD/authorized_keys"
@@ -338,6 +383,7 @@ if [ -n "$RUN_AS" ] && command -v sshd >/dev/null 2>&1 && command -v ssh >/dev/n
         SOUT="$(cd "$ROOT" && env -i PATH="$SW:$PATH" HOME="$RH" RUNNER_TEMP="$T/rt" MODE="$1" IN_RECOVERY="$rec" IN_START="$2" IN_END="$3" VPS_DEPLOY_PATH="$APP" B30_PRODUCT_SHA="$PRODUCT_SHA" B30_SUMS_SHA256="$SUMS_SHA" bash "$T/step-host.sh" 2>&1)"; SRC=$?; }
       sline() { printf '%s\n' "$SOUT" | grep -cx -- "$1"; }
       sshow() { printf '%s\n' "$SOUT" | sed -E 's/^/     | /; s/b30-[0-9]{8}-[0-9]{6}/b30-<stamp>/'; }
+      : > /run/lock/vps-op-test.journal                                  # v1.4: the journal of the SSH sessions only
       run_step b30_recovery_check "" ""; sshow
       tv "I10 check mode over SSH: step exit / result line" "0 1" "$SRC $(sline 'B30_RUNNER_RESULT=CHECK_OK')"
       nd="$(dumps)"; ns="$(sets)"
@@ -356,6 +402,12 @@ if [ -n "$RUN_AS" ] && command -v sshd >/dev/null 2>&1 && command -v ssh >/dev/n
       tv "I10 nothing of the password, the fixture marker, the key id or a host path in that log" "0 0 0 0" "$(printf '%s\n' "$SOUT" | grep -c "$PGPW") $(printf '%s\n' "$SOUT" | grep -c "$MARK") $(printf '%s\n' "$SOUT" | grep -c "$KID") $(printf '%s\n' "$SOUT" | grep -c "$T")"
       run_step b30_recovery_set "$WS2" "$WE2"
       tv "I10 same window again over SSH: refused, step fails, no further set or dump" "1 1 $((ns + 1)) $((nd + 1))" "$SRC $(sline 'B30_RUNNER_RESULT=REFUSED_window_already_used') $(sets) $(dumps)"
+      # v1.4: the sessions above ran through the coordinator as the deploy identity; a busy coordinator ends the step with 75
+      tv "I10 v1.4 journal: the SSH sessions ran as leadpro — check as a read, sets as LCP build operations" "1 2" "$(journal | grep -c 'start project=lcp kind=read user=leadpro cmd=bash') $(journal | grep -c 'start project=lcp kind=build user=leadpro cmd=bash ')"
+      ( exec 7</run/lock/vps-lcp.lock; flock -x 7; sleep 30 ) & HOLD=$!; sleep 0.5
+      nl="$(ls "$LOGS" | wc -l | tr -d ' ')"; WS3="$(date -u +%Y-%m-%dT%H:%MZ)"; WE3="$(date -u -d '+50 min' +%Y-%m-%dT%H:%MZ)"
+      run_step b30_recovery_set "$WS3" "$WE3"; kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null
+      tv "I10 v1.4 another LCP operation running: step fails with the coordinator's 75 over SSH; no B30 line, no set, dump or log" "1 1 0 $((ns + 1)) $((nd + 1)) $nl" "$SRC $(printf '%s\n' "$SOUT" | grep -c '^::error::host coordinator busy (exit 75') $(printf '%s\n' "$SOUT" | grep -c '^B30_') $(sets) $(dumps) $(ls "$LOGS" | wc -l | tr -d ' ')"
     else echo "note - I10 skipped: the local sshd did not accept the session (is the B30_IT_RUN_AS account locked?)"; fi
   else echo "note - I10 skipped: the local sshd did not start"; fi
 else echo "note - I10 skipped: needs sshd, ssh, ssh-keygen, root and B30_IT_RUN_AS (the real SSH transport is then NOT covered by this run)"; fi

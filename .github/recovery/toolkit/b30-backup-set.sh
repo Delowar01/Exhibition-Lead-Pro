@@ -5,6 +5,9 @@
 # psql in pgq (the two corrections after the set run of 2026-11-22). The production backup script is unchanged.
 # Toolkit v1.3 = v1.2 + the A3 restore correction, re-pinned to the deployed product cd08c733 (schema fingerprint
 # fae275ef). In this script only the product commit and the schema fingerprint constants changed.
+# Toolkit v1.4 = v1.3 + the host coordinator (vps-op v3): a set (not CHECK_ONLY, not KEYID_ONLY) is created only inside
+# the LCP build operation (`/usr/local/sbin/vps-op lcp build -- …`), and the Stage 2B tooling of record is the re-pin
+# 5b26437 (B30_OPS_SHA, a manifest record).
 # Runs on the VPS as the deploy user ONLY after the owner's separate A2 authorization and inside a
 # declared quiet period (no uploads / branding changes / exports / deletions). Produces one NEW set
 # directory under the backup tree with:
@@ -35,9 +38,10 @@ umask 077
 # call of the repository's backup script. Under the recovery runner that stream is the host bootstrap itself.
 exec </dev/null
 readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"
-readonly B30_OPS_SHA="443fa16468e58eef1e4061cb02932b22eacc6698"
+readonly B30_OPS_SHA="5b26437ffb521810f2dda0d0b5f16ca28fc0b436"
 readonly B30_SCHEMA_FINGERPRINT="fae275efc409c5020a792a7fb0d59689"
 readonly B30_VOLUME="card-scanner-pro_objectdata"
+readonly B30_VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator (vps-op v3); a fixed path, never from the environment
 readonly B30_LOCK_NAME=".b25-stage2b-copy.lock"
 readonly B30_IMAGE_LABEL="b25.stage2b.commit"
 readonly B30_IMAGE="cardscanner/migrate:b25-stage2b-${B30_PRODUCT_SHA:0:12}"
@@ -111,6 +115,12 @@ if [ "${B30_KEYID_ONLY:-0}" = "1" ]; then
   log "B30_KEYID_ONLY=1 — nothing created; $hdr"
   exit 0
 fi
+
+# v1.4: a set is heavy Docker work (dump, archive and verification containers). It is created only inside the host
+# coordinator's LCP build operation: an ANCESTOR process must hold the host, lcp and build locks (`vps-op verify`). No
+# bypass and no fallback; when this refuses, nothing has been created.
+[ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp build >/dev/null 2>&1 \
+  || fail "not inside the host coordinator's LCP build operation — run it as: /usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh (nothing created)"
 
 SET="$BACKUP_DIR/recovery-sets/b30-$STAMP"
 [ ! -e "$SET" ] || fail "set directory already exists"

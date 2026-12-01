@@ -9,13 +9,29 @@
 # under a recording `gh` stub (GET only, synthetic registry JSON), and the REAL host-session step under an `ssh` stub.
 # The real Docker client, `docker compose exec` and PostgreSQL are covered by b30-runner.integration.test.sh (opt-in,
 # throwaway daemon only). Hosted dispatch is NOT verified by either.
+# v1.4 (host coordinator vps-op v3): the bootstrap and the toolkit call /usr/local/sbin/vps-op, a fixed path. The suite
+# re-runs itself in a private mount + PID namespace (unshare; as root, or through a user namespace) in which that path is
+# a wrapper around the contract TEST DOUBLE stub/vps-op (written from the vps-op v3 integration contract by the vps-op
+# integration workstream; NOT the real coordinator) and /run/lock is a private, empty lock directory. Nothing of it is
+# visible outside the namespace; without unshare the suite refuses.
 # Usage: bash .github/recovery/test/b30-runner.test.sh   (from any directory inside the repository checkout)
 # =============================================================================
 set -uo pipefail
+if [ "${B30_T_IN_NS:-}" != 1 ]; then
+  command -v unshare >/dev/null 2>&1 || { echo "REFUSED - unshare not found (the coordinator double needs a private mount namespace); nothing was done"; exit 3; }
+  NSOPT=(--mount --pid --fork --mount-proc --propagation private); [ "$(id -u)" = 0 ] || NSOPT=(--user --map-root-user "${NSOPT[@]}")
+  exec env B30_T_IN_NS=1 unshare "${NSOPT[@]}" bash "$0" "$@"
+fi
 ROOT="$(git rev-parse --show-toplevel)"; REC="$ROOT/.github/recovery"; KIT="$REC/toolkit"; STUB="$REC/test/stub"
-PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"          # v1.3: the deployed product (re-pin from 6a8dad1)
+# ---- pins of record (a re-pin to another release changes exactly these values) ----
+PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"          # the deployed product
 FP_PIN="fae275efc409c5020a792a7fb0d59689"                          # its schema fingerprint (0042 applied as the application role)
+OPS_SHA="5b26437ffb521810f2dda0d0b5f16ca28fc0b436"                # the Stage 2B tooling of record (manifest record; v1.4)
 RUNNER_REF="refs/heads/ops/b30-recovery-runner-cd08c733"           # the branch this runner is served from
+# ---- fixed history (never re-pinned) ----
+V13="de0f2b816c094fd885909a6683eb68d2cb897374"                     # v1.3: the runner this line's v1.4 change is measured against
+V13_PRODUCT="cd08c733ee0d1bd329eea59e96707fae42723b83"; V13_OPS="443fa16468e58eef1e4061cb02932b22eacc6698"
+V13_FP="fae275efc409c5020a792a7fb0d59689"; V13_BRANCH="ops/b30-recovery-runner-cd08c733"
 OLD_RUNNER_REF="refs/heads/ops/b30-recovery-runner"                # the 6a8dad1 runner (2b316ee) — never accepted here
 A3FIX="3225ce217ca3d2871b24e900138a2db86fee3ee2"                   # the A3 restore correction this line is based on
 T="$(mktemp -d)" && [ -n "$T" ] && [ -d "$T" ] || { echo "REFUSED - no temporary directory (is TMPDIR usable?); nothing was done"; exit 3; }   # every path below derives from T
@@ -27,9 +43,33 @@ has() { grep -qx -- "$2" <<<"$1"; }
 cleanup() { cd "$ROOT" 2>/dev/null; [ -d "$T/app" ] && git worktree remove --force "$T/app" >/dev/null 2>&1; rm -rf "$T"; }
 trap cleanup EXIT
 umask 077
+# ---- v1.4: the host coordinator inside this private namespace (test double; see the header) ----
+CO="$T/coordinator"; mkdir -p "$CO/sbin" "$CO/lock"; chmod 755 "$CO" "$CO/sbin" "$CO/lock"
+cp "$STUB/vps-op" "$CO/sbin/vps-op-double"; chmod 755 "$CO/sbin/vps-op-double"
+cat > "$CO/sbin/vps-op" <<'EOW'
+#!/bin/bash
+# TEST ONLY — never installed on a host. Inside the suite's private mount namespace this file is /usr/local/sbin/vps-op:
+# it runs the contract test double (NOT the real coordinator) with the private lock directory bound at /run/lock, a
+# simulated deploy identity (leadpro) for unprivileged users, a journal and short waits. Controls: lines
+# VPS_OP_DOUBLE_<NAME>=<value> in /run/lock/vps-op-test.controls.
+[ "$(id -u)" = 0 ] || export VPS_OP_DOUBLE_USER=leadpro
+export VPS_OP_LOCKDIR=/run/lock VPS_OP_DOUBLE_JOURNAL=/run/lock/vps-op-test.journal VPS_OP_DOUBLE_WAIT_CAP_S=2 VPS_OP_DOUBLE_POLL_S=1
+if [ -r /run/lock/vps-op-test.controls ]; then
+  while IFS='=' read -r k v; do case "$k" in VPS_OP_DOUBLE_[A-Z_]*) export "$k=$v";; esac; done < /run/lock/vps-op-test.controls
+fi
+exec /usr/local/sbin/vps-op-double "$@"
+EOW
+chmod 755 "$CO/sbin/vps-op"
+for l in host build lcp web cs erp po marcom; do : > "$CO/lock/vps-$l.lock"; chmod 644 "$CO/lock/vps-$l.lock"; done
+: > "$CO/lock/vps-op-test.journal"; chmod 666 "$CO/lock/vps-op-test.journal"
+mount --bind "$CO/sbin" /usr/local/sbin && mount --bind "$CO/lock" /run/lock \
+  || { echo "REFUSED - the coordinator double could not be bound inside the private namespace; nothing was done"; exit 3; }
+ctl() { printf '%s\n' "$@" > /run/lock/vps-op-test.controls; }      # test controls for the double (empty: none)
+journal() { cat /run/lock/vps-op-test.journal; }
+: > /run/lock/vps-op-test.controls
 
 echo "== A. statics"
-for f in "$REC/b30-runner-lib.sh" "$REC/b30-host-bootstrap.sh" "$KIT/b30-backup-set.sh" "$KIT/b30-restore-rehearsal.sh" "$KIT/b30-keyid-owner.sh" "$STUB/docker" "$0"; do t "bash -n $(basename "$f")" bash -n "$f"; done
+for f in "$REC/b30-runner-lib.sh" "$REC/b30-host-bootstrap.sh" "$KIT/b30-backup-set.sh" "$KIT/b30-restore-rehearsal.sh" "$KIT/b30-keyid-owner.sh" "$STUB/docker" "$STUB/vps-op" "$0"; do t "bash -n $(basename "$f")" bash -n "$f"; done
 W="$ROOT/.github/workflows/b25-stage1-inspection.yml"   # the REGISTERED path (workflow id 376505024), served by this branch
 WOLD="$ROOT/.github/workflows/b30-recovery-runner.yml"   # the first, unregistered path — must be absent
 REGP=".github/workflows/b25-stage1-inspection.yml"; OLDP=".github/workflows/b30-recovery-runner.yml"
@@ -61,7 +101,17 @@ tv "toolkit = 5 listed files + SHA256SUMS" "6" "$(ls -1 "$KIT" | wc -l | tr -d '
 tv "no \${{ inputs }} inside run blocks (inputs reach shells via env only)" "0" "$(awk '/^        run: \|/{r=1;next} /^      - name:/{r=0} r && /\$\{\{ *inputs\./' "$W" | wc -l | tr -d ' ')"
 tv "no \${{ secrets }} inside run blocks" "0" "$(awk '/^        run: \|/{r=1;next} /^      - name:/{r=0} r && /\$\{\{ *secrets\./' "$W" | wc -l | tr -d ' ')"
 t "strict host key checking, no ssh-keyscan command" bash -c "grep -q 'StrictHostKeyChecking yes' '$W' && ! grep -qE '^\s*ssh-keyscan' '$W'"
-t "ssh command is a constant (bash -s), stream built from %q assignments" bash -c "grep -q \"ssh vps 'bash -s' <\" '$W' && grep -q \"printf 'MODE=%q\" '$W' && grep -q \"printf 'B30_PAYLOAD_B64=%q\" '$W'"
+t "ssh command is one of two constants (v1.4: the coordinator's read / build), stream built from %q assignments" bash -c "grep -q 'ssh vps \"\$remote\" <' '$W' && grep -q \"printf 'MODE=%q\" '$W' && grep -q \"printf 'B30_PAYLOAD_B64=%q\" '$W'"
+echo "-- A v1.4: the host coordinator (vps-op v3)"
+WF_READ="$(sed -n "s/^          remote='\(.*\)'\$/\1/p" "$W")"
+WF_BUILD="$(sed -n "s/^          \[ \"\$MODE\" = b30_recovery_check \] || remote='\(.*\)'\$/\1/p" "$W")"
+tv "A v1.4 workflow: check mode runs under the coordinator's read kind" "/usr/local/sbin/vps-op lcp read -- bash -s" "$WF_READ"
+tv "A v1.4 workflow: set mode runs under the LCP build operation, waiting at most 900 s" "VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s" "$WF_BUILD"
+tv "A v1.4 the only coordinator setting in the workflow, the library, the bootstrap and the toolkit scripts is VPS_OP_BUILD_WAIT=900" "VPS_OP_BUILD_WAIT=900" "$(grep -ohE 'VPS_OP_[A-Z_]+(=[0-9]+)?' "$W" "$REC"/*.sh "$KIT"/*.sh | LC_ALL=C sort -u | paste -sd' ' -)"
+tv "A v1.4 no bypass, no emergency use, no other coordinator command in code lines" 0 "$(cat "$W" "$REC"/*.sh "$KIT"/*.sh | grep -v '^[[:space:]]*#' | grep -ciE 'bypass|vps-op"? +(emergency|status|host|(lcp|host) +(light|host))( |$)')"
+tv "A v1.4 the coordinator path is a fixed constant: bootstrap 1, set script 1, restore 1" "1 1 1" "$(grep -cxF 'VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator; a fixed path (a streamed variable of this name is replaced)' "$REC/b30-host-bootstrap.sh") $(grep -c '^readonly B30_VPS_OP="/usr/local/sbin/vps-op"' "$KIT/b30-backup-set.sh") $(grep -c '^readonly B30_VPS_OP="/usr/local/sbin/vps-op"' "$KIT/b30-restore-rehearsal.sh")"
+tv "A v1.4 proof of the LCP build operation asked once in each: bootstrap (set mode), set script, restore (real run)" "1 1 1" "$(grep -c '"\$VPS_OP" verify lcp build' "$REC/b30-host-bootstrap.sh") $(grep -c '"\$B30_VPS_OP" verify lcp build' "$KIT/b30-backup-set.sh") $(grep -c '"\$B30_VPS_OP" verify lcp build' "$KIT/b30-restore-rehearsal.sh")"
+tv "A v1.4 the workflow reports the coordinator's 75 / 64 / 70 as such" "1 1 1" "$(grep -c '75) echo "::error::host coordinator busy' "$W") $(grep -c '64) echo "::error::host coordinator refused' "$W") $(grep -c '70) echo "::error::host coordinator lock files are missing' "$W")"
 t "host stdout captured to a file and filtered; stderr discarded" bash -c "grep -q 'b30-summary.raw\" 2>/dev/null' '$W' && grep -q 'b30_filter_summary <' '$W'"
 t "runner removes its files always" bash -c "grep -q 'if: always()' '$W' && grep -q 'b30-stream.sh' '$W'"
 tv "bootstrap invokes the set run exactly once (no loop, no retry)" "1" "$(grep -cE '&& B30_SCRIPT_DIR="\$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="\$EXP_UNREG" bash \./b30-backup-set\.sh \)' "$REC/b30-host-bootstrap.sh")"
@@ -197,8 +247,12 @@ run_host() {
   { printf 'MODE=%q\n' "$mode"; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$pins"; printf 'QUIET_START=%q\n' "$qs"; printf 'QUIET_END=%q\n' "$qe"; printf 'B30_SET_PHASE=%q\n' "$phase"; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$payload"; cat "${BOOT_OVERRIDE:-$REC/b30-host-bootstrap.sh}"; } > "$T/stream.sh"
   : > "$T/stub.log"
   local -a hostenv=(env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" "$@")
-  if [ "${TRANSPORT:-file}" = pipe ]; then cat "$T/stream.sh" | "${hostenv[@]}" bash -s > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"
-  else "${hostenv[@]}" bash -s < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
+  # v1.4: the remote command the workflow gives the host (check: the coordinator's read; set: its LCP build operation);
+  # REMOTE overrides it (negative controls), REMOTE_PRE wraps it (a nested namespace without the coordinator)
+  local remote="${REMOTE:-}"; [ -n "$remote" ] || { [ "$mode" = b30_recovery_set ] && remote="$WF_BUILD" || remote="$WF_READ"; }
+  local -a pre=(); [ -z "${REMOTE_PRE:-}" ] || pre=(unshare --mount --propagation private sh -c 'mount --bind "$1" /usr/local/sbin && shift && exec "$@"' sh "$REMOTE_PRE")
+  if [ "${TRANSPORT:-file}" = pipe ]; then cat "$T/stream.sh" | "${pre[@]}" "${hostenv[@]}" bash -c "$remote" > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"
+  else "${pre[@]}" "${hostenv[@]}" bash -c "$remote" < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
   RAWOUT="$(cat "$T/host.out")"
   OUT="$(b30_filter_summary < "$T/host.out")"; FRC=$?
 }
@@ -384,7 +438,7 @@ if git -C "$ROOT" cat-file -e "$OLD:.github/recovery/b30-host-bootstrap.sh" 2>/d
   unset BOOT_OVERRIDE PAYLOAD_OVERRIDE PIN_OVERRIDE TRANSPORT
   git -C "$ROOT" worktree remove --force "$APP" >/dev/null 2>&1; rm -rf "$ST"
   PRODUCT_SHA="$SAVE_PRODUCT"; FP_PIN="$SAVE_FP"; APP="$SAVE_APP"; ST="$SAVE_ST"
-  tv "D23 the v1.3 pins are back in force after the negative control" "$PRODUCT_SHA $FP_PIN" "$(pin B30_PRODUCT_SHA) fae275efc409c5020a792a7fb0d59689"
+  tv "D23 the pins of record are back in force after the negative control" "$PRODUCT_SHA $FP_PIN" "$(pin B30_PRODUCT_SHA) $(sed -n 's/^readonly B30_SCHEMA_FINGERPRINT="\(.*\)"$/\1/p' "$KIT/b30-backup-set.sh")"
 else echo "note - commit $OLD not available in this checkout: negative control skipped"; fi
 
 echo "-- D24 a stream that arrives incomplete runs nothing (no partial session)"
@@ -394,7 +448,7 @@ run_cut() { # <bytes kept after the start of the bootstrap text> <transport> →
   { printf 'MODE=%q\n' b30_recovery_set; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$SUMS_SHA"; printf 'QUIET_START=%q\n' 2026-11-19T12:00Z; printf 'QUIET_END=%q\n' 2026-11-19T13:00Z; printf 'B30_SET_PHASE=%q\n' pre-copy; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$PAYLOAD"; } > "$T/pre.sh"
   pre="$(wc -c < "$T/pre.sh" | tr -d ' ')"; cat "$T/pre.sh" "$REC/b30-host-bootstrap.sh" | head -c "$((pre + keep))" > "$T/stream.sh"; : > "$T/stub.log"
   local -a hostenv=(env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA")
-  if [ "$tr" = pipe ]; then cat "$T/stream.sh" | "${hostenv[@]}" bash -s > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"; else "${hostenv[@]}" bash -s < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
+  if [ "$tr" = pipe ]; then cat "$T/stream.sh" | "${hostenv[@]}" bash -c "$WF_BUILD" > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"; else "${hostenv[@]}" bash -c "$WF_BUILD" < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
 }
 BSZ="$(wc -c < "$REC/b30-host-bootstrap.sh" | tr -d ' ')"
 # cut points: in the middle of the file; right after the line that starts the set run (where the session of 2026-11-22
@@ -427,6 +481,44 @@ for c in "b30_recovery_set|post|REFUSED_bad_set_phase" "b30_recovery_set|PRE-COP
 done
 echo "-- D28 no mutation of the fixture volume by D26–D27"
 tv "D28 volume digest unchanged" "$VOL0" "$(voldigest)"
+
+echo "-- D29 v1.4: a set refuses outside the coordinator's LCP build operation, before anything is created"
+cnts() { printf '%s %s %s' "$(ls -d "$BK"/recovery-sets/b30-2* 2>/dev/null | wc -l | tr -d ' ')" "$(ls "$BK"/leadcapture-*.sql.gz | wc -l | tr -d ' ')" "$(ls "$LOGS" | wc -l | tr -d ' ')"; }
+C0="$(cnts)"
+for r in "none|bash -s" "read|/usr/local/sbin/vps-op lcp read -- bash -s" "light|/usr/local/sbin/vps-op lcp light -- bash -s"; do
+  IFS='|' read -r rn rcmd <<<"$r"; nextsec; REMOTE="$rcmd" run_host b30_recovery_set 2026-11-26T12:00Z 2026-11-26T13:00Z
+  tv "D29 set stream under '$rn': refused / exit / client calls / sets, dumps, logs unchanged / host temp dir" "REFUSED_not_coordinated 1 0 $C0 0" "$(val B30_RUNNER_RESULT) $RC $(wc -l < "$T/stub.log" | tr -d ' ') $(cnts) $(hosttmp)"
+done
+mkdir -p "$T/nocoord"; chmod 755 "$T/nocoord"; REMOTE="bash -s" REMOTE_PRE="$T/nocoord" run_host b30_recovery_set 2026-11-26T12:00Z 2026-11-26T13:00Z
+tv "D29 set stream on a host without the coordinator: refused / exit / client calls / sets, dumps, logs unchanged" "REFUSED_no_coordinator 1 0 $C0" "$(val B30_RUNNER_RESULT) $RC $(wc -l < "$T/stub.log" | tr -d ' ') $(cnts)"
+REMOTE="bash -s" run_host b30_recovery_check "" ""; tv "D29 check mode needs no coordinator (read-only): result / exit" "CHECK_OK 0" "$(val B30_RUNNER_RESULT) $RC"
+echo "-- D30 v1.4: the coordinator journal — a set ran as the LCP build operation, a check as a read"
+: > /run/lock/vps-op-test.journal; nextsec; run_host b30_recovery_set 2026-11-27T12:00Z 2026-11-27T13:00Z
+tv "D30 set: result / journal start build / end rc=0 / no other start" "SET_VERIFIED 1 1 1" "$(val B30_RUNNER_RESULT) $(journal | grep -c 'start project=lcp kind=build user=root cmd=bash ') $(journal | grep -c 'end project=lcp kind=build user=root cmd=bash rc=0') $(journal | grep -c ' start ')"
+: > /run/lock/vps-op-test.journal; run_host b30_recovery_check "" ""
+tv "D30 check: result / journal start read / no build" "CHECK_OK 1 0" "$(val B30_RUNNER_RESULT) $(journal | grep -c 'start project=lcp kind=read user=root cmd=bash') $(journal | grep -c 'kind=build')"
+tv "D30 the journal holds no stream text and no path" 0 "$(journal | grep -cE 'B30_|MODE=|/opt|/tmp')"
+echo "-- D31 v1.4: the toolkit's set script refuses outside the LCP build operation (manual use), creates nothing"
+tk() { ( cd "$KIT" && env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" DEPLOY_PATH="$APP" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" KEEP=1000 "$@" ) > "$T/tk.out" 2>&1; }
+C0="$(cnts)"; tk bash ./b30-backup-set.sh; TKRC=$?
+tv "D31 plain run: exit 1, the coordinator message, sets / dumps / logs unchanged" "1 1 $C0" "$TKRC $(grep -c "ERROR: not inside the host coordinator's LCP build operation" "$T/tk.out") $(cnts)"
+tk /usr/local/sbin/vps-op lcp read -- bash ./b30-backup-set.sh; TKRC=$?
+tv "D31 under the read kind: exit 1, the coordinator message, nothing created" "1 1 $C0" "$TKRC $(grep -c "ERROR: not inside the host coordinator's LCP build operation" "$T/tk.out") $(cnts)"
+tk env B30_CHECK_ONLY=1 bash ./b30-backup-set.sh; tv "D31 CHECK_ONLY needs no coordinator (creates nothing)" "0 $C0" "$? $(cnts)"
+nextsec; tk /usr/local/sbin/vps-op lcp build -- bash ./b30-backup-set.sh; TKRC=$?
+tv "D31 the manual command of the README (vps-op lcp build -- bash b30-backup-set.sh): a verified set" "0 1" "$TKRC $(grep -c 'RECOVERY SET VERIFIED: b30-' "$T/tk.out")"
+D31SET="$(ls -dt "$BK"/recovery-sets/b30-2* | head -1)"
+printf '%s\n' "[b30-backup] 2026-11-30T12:00:00Z ERROR: not inside the host coordinator's LCP build operation — run it as: x" > "$T/c.log"
+tv "D31 the bootstrap's classifier maps the coordinator message to the class coordination" coordination "$(classify_error "$T/c.log")"
+echo "-- D32 v1.4: the restore rehearsal's real run refuses outside the LCP build operation before any docker call"
+rr() { ( cd "$KIT" && env -i PATH="$STUB:$PATH" HOME="$HM" TMPDIR="$HT" DEPLOY_PATH="$APP" B31_STUB_LOG="$T/stub.log" "$@" ) > "$T/rr.out" 2>&1; }
+: > "$T/stub.log"; rr bash ./b30-restore-rehearsal.sh "$D31SET"; RRRC=$?
+tv "D32 plain run: exit 1, the coordinator message, no docker call" "1 1 0" "$RRRC $(grep -c "ERROR: not inside the host coordinator's LCP build operation" "$T/rr.out") $(wc -l < "$T/stub.log" | tr -d ' ')"
+: > "$T/stub.log"; rr env B30_DRY_RUN=1 bash ./b30-restore-rehearsal.sh "$D31SET"
+tv "D32 the dry run needs no coordinator: exit / plan printed / no docker call" "0 1 0" "$? $(grep -c 'DRY RUN — nothing executed' "$T/rr.out") $(wc -l < "$T/stub.log" | tr -d ' ')"
+: > "$T/stub.log"; rr /usr/local/sbin/vps-op lcp build -- bash ./b30-restore-rehearsal.sh "$D31SET"
+tv "D32 under the LCP build operation the next check is reached (no key file given): exit / message / no docker call" "1 1 0" "$? $(grep -c "B30_KEY_ENV_FILE must name the owner's key env file" "$T/rr.out") $(wc -l < "$T/stub.log" | tr -d ' ')"
+tv "D33 no mutation of the fixture volume by D29–D32" "$VOL0" "$(voldigest)"
 
 echo "== E. registry / shared-id guard — the REAL workflow step under a recording gh stub (GET only; no network)"
 RS="$T/registry.sh"
@@ -522,14 +614,16 @@ mkfix; run_reg; t "E25 no self-dispatch and no Stage 2B mode in the extracted st
 echo "== F. host-session step — the REAL workflow step under an ssh stub (no network, no host)"
 HS="$T/hoststep.sh"
 awk '/name: Recovery runner — host session/{p=1} p&&/^        run: \|/{r=1;next} r&&/^      - name:/{exit} r{sub(/^          /,""); print}' "$W" > "$HS"
-f0_static() { head -1 "$HS" | grep -q 'set -euo pipefail' && [ "$(grep -cE '^[[:space:]]*ssh |(\|\||&&|;|\|) *ssh ' "$HS")" = 1 ] && grep -q "^ssh vps 'bash -s' < " "$HS" && grep -q 'b30_filter_summary <' "$HS" && grep -q 'grep -qx "B30_RUNNER_RESULT=\$want"' "$HS"; }
+f0_static() { head -1 "$HS" | grep -q 'set -euo pipefail' && [ "$(grep -cE '^[[:space:]]*ssh |(\|\||&&|;|\|) *ssh ' "$HS")" = 1 ] && grep -q '^ssh vps "$remote" < ' "$HS" && grep -q 'b30_filter_summary <' "$HS" && grep -q 'grep -qx "B30_RUNNER_RESULT=\$want"' "$HS"; }
 t "F0 host step extracted: one ssh call, the filter, the exact result test" f0_static
 tv "F0 the step has no loop, no retry, no second session and no GitHub call" 0 "$(grep -cE '(^|[ ;{(])(for|while|until) |(^|[ ;{(])gh |retry|sleep ' "$HS")"
 SSHS="$T/sshstub"; mkdir -p "$SSHS"; : > "$T/ssh.mode"; : > "$T/ssh.env"
 cat > "$SSHS/ssh" <<EOS
 #!/bin/bash
-# ssh stub: "ssh vps 'bash -s'" runs the remote shell locally; the stream reaches it through a pipe, as under sshd.
-[ \$# = 2 ] && [ "\$1" = vps ] && [ "\$2" = "bash -s" ] || exit 255
+# ssh stub: "ssh vps <remote>" runs the remote shell locally; the stream reaches it through a pipe, as under sshd.
+# v1.4: only the workflow's two coordinator commands are accepted (the remote shell runs the command string).
+[ \$# = 2 ] && [ "\$1" = vps ] || exit 255
+case "\$2" in "$WF_READ"|"$WF_BUILD") ;; *) exit 255;; esac
 extra=(); mapfile -t extra < "$T/ssh.env"
 case "\$(cat "$T/ssh.mode")" in
   no_result) cat >/dev/null; printf 'B30_MODE=b30_recovery_set\nB30_PRECONDITIONS=ok\nB30_SET_PHASE=pre-copy\n'; exit 0 ;;
@@ -537,7 +631,7 @@ case "\$(cat "$T/ssh.mode")" in
   no_host)   cat >/dev/null; exit 255 ;;
 esac
 : > "$T/stub.log"
-cat | env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" "\${extra[@]}" bash -s
+cat | env -i PATH="$STUB:$PATH" HOME="$HM" BACKUP_DIR="$BK" STATE_DIR="$ST" TMPDIR="$HT" B31_STUB_LOG="$T/stub.log" B31_FAKE_VOLUME="$VOL" B31_FAKE_DUMP_SQL="$DUMP" B31_FP="$FP_PIN" B31_INV="$INV" B31_PRODUCT_SHA="$PRODUCT_SHA" "\${extra[@]}" bash -c "\$2"
 EOS
 chmod 755 "$SSHS/ssh"
 # run_step <mode> <start> <end> [confirm_recovery] → SOUT (everything the step prints, i.e. what the GitHub log would hold), SRC
@@ -574,76 +668,110 @@ run_step b30_recovery_check "" "" "$B30_REQ_RECOVERY"
 tv "F12 check mode with a recovery confirmation: refused before any session" "1 0" "$SRC $([ -e "$T/rt/b30-stream.sh" ] && echo 1 || echo 0)"
 run_step b30_recovery_check "" ""
 tv "F13 check mode streams an empty phase and the summary is the check-mode summary" "0 1 1" "$SRC $(grep -cx "B30_SET_PHASE=''" "$T/rt/b30-stream.sh") $(sline 'B30_SET_PHASE=pre-copy')"
+echo "-- F14–F19 v1.4: the host coordinator's own exits reach the log as such; nothing ran on the host"
+: > /run/lock/vps-op-test.journal; nextsec; run_step b30_recovery_set 2026-11-28T12:00Z 2026-11-28T13:00Z
+tv "F14 set mode: step passes; the host session ran as the LCP build operation" "0 1 1" "$SRC $(sline 'B30_RUNNER_RESULT=SET_VERIFIED') $(journal | grep -c 'start project=lcp kind=build')"
+: > /run/lock/vps-op-test.journal; run_step b30_recovery_check "" ""
+tv "F14 check mode: step passes; the host session ran as a read" "0 1 1 0" "$SRC $(sline 'B30_RUNNER_RESULT=CHECK_OK') $(journal | grep -c 'start project=lcp kind=read') $(journal | grep -c 'kind=build')"
+C0="$(cnts)"
+( exec 7</run/lock/vps-lcp.lock; flock -x 7; sleep 30 ) & HOLD=$!; sleep 0.5
+run_step b30_recovery_set 2026-11-29T12:00Z 2026-11-29T13:00Z
+tv "F15 another LCP operation holds the lcp lock: step FAILS with the coordinator's 75; nothing ran (no result line; sets, dumps, logs unchanged)" "1 1 0 $C0" "$SRC $(printf '%s\n' "$SOUT" | grep -c '^::error::host coordinator busy (exit 75') $(printf '%s\n' "$SOUT" | grep -c '^B30_') $(cnts)"
+run_step b30_recovery_check "" ""
+tv "F15 a check is a read: never blocked by the held lcp lock" "0 1" "$SRC $(sline 'B30_RUNNER_RESULT=CHECK_OK')"
+kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null
+C0="$(cnts)"                                                                    # (the check just made wrote its own log)
+ctl VPS_OP_DOUBLE_NOW=04:20; run_step b30_recovery_set 2026-11-29T12:00Z 2026-11-29T13:00Z
+tv "F16 the protected period (04:15–05:15 UTC): 75, nothing ran" "1 1 $C0" "$SRC $(printf '%s\n' "$SOUT" | grep -c '^::error::host coordinator busy (exit 75') $(cnts)"
+( exec 6>"$BK/.backup.lock"; flock 6; sleep 30 ) & HOLD=$!; sleep 0.5
+ctl "VPS_OP_DOUBLE_BACKUP_LOCK=$BK/.backup.lock"; run_step b30_recovery_set 2026-11-29T12:00Z 2026-11-29T13:00Z
+tv "F17 the LCP backup lock is held (nightly dump): admission refused, 75, nothing ran" "1 1 $C0" "$SRC $(printf '%s\n' "$SOUT" | grep -c '^::error::host coordinator busy (exit 75') $(cnts)"
+kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null
+ctl VPS_OP_DOUBLE_USER=nobody; run_step b30_recovery_set 2026-11-29T12:00Z 2026-11-29T13:00Z
+tv "F18 an identity that may not coordinate lcp: 64, nothing ran" "1 1 $C0" "$SRC $(printf '%s\n' "$SOUT" | grep -c '^::error::host coordinator refused the session (exit 64') $(cnts)"
+ctl; mv /run/lock/vps-build.lock "$T/vps-build.lock.aside"; run_step b30_recovery_set 2026-11-29T12:00Z 2026-11-29T13:00Z
+tv "F19 a lock file missing: 70, nothing ran" "1 1 $C0" "$SRC $(printf '%s\n' "$SOUT" | grep -c '^::error::host coordinator lock files are missing (exit 70') $(cnts)"
+mv "$T/vps-build.lock.aside" /run/lock/vps-build.lock; : > /run/lock/vps-op-test.controls
+nextsec; run_step b30_recovery_set 2026-11-30T12:00Z 2026-11-30T13:00Z
+tv "F19 control: after each of them the same set runs normally" "0 1" "$SRC $(sline 'B30_RUNNER_RESULT=SET_VERIFIED')"
 tv "F8 fixture volume unchanged" "$VOL0" "$(voldigest)"
 
-echo "== R. v1.3 re-pin: the exact scope of the change against the A3 correction ($A3FIX) it is based on"
-if git -C "$ROOT" cat-file -e "$A3FIX^{commit}" 2>/dev/null; then
-  old() { git -C "$ROOT" show "$A3FIX:$1"; }
-  chg() { diff <(old "$1") "$ROOT/$1" | grep -E '^[<>] ' ; }                       # changed lines only, < old  > new
-  tv "R1 restore rehearsal: exactly one line changed, the product pin 6a8dad1 → cd08c733" \
-     '< readonly B30_PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"|> readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"' \
-     "$(chg .github/recovery/toolkit/b30-restore-rehearsal.sh | paste -sd'|' -)"
-  tv "R2 backup set: the product pin and the fingerprint changed, two header comment lines added, nothing else" \
-     '> # Toolkit v1.3 = v1.2 + the A3 restore correction, re-pinned to the deployed product cd08c733 (schema fingerprint|> # fae275ef). In this script only the product commit and the schema fingerprint constants changed.|< readonly B30_PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"|> readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"|< readonly B30_SCHEMA_FINGERPRINT="30c4ecbd867cd2cd59abcb58581ecb04"|> readonly B30_SCHEMA_FINGERPRINT="fae275efc409c5020a792a7fb0d59689"' \
-     "$(chg .github/recovery/toolkit/b30-backup-set.sh | paste -sd'|' -)"
-  t "R3 read-back helper and key-id script byte-identical to the A3 correction" bash -c "cd '$ROOT' && git diff --quiet $A3FIX -- .github/recovery/toolkit/b30-readback.ts .github/recovery/toolkit/b30-keyid-owner.sh .github/recovery/test/stub/docker"
-  tv "R4 B30_OPS_SHA (the manifest's ops_commit) unchanged" "$(old .github/recovery/toolkit/b30-backup-set.sh | grep -E '^readonly B30_OPS_SHA=')" "$(grep -E '^readonly B30_OPS_SHA=' "$KIT/b30-backup-set.sh")"
-  tv "R5 the migrate image tag both scripts derive from the pin" "cardscanner/migrate:b25-stage2b-cd08c733ee0d cardscanner/migrate:b25-stage2b-cd08c733ee0d" "$(for f in b30-backup-set.sh b30-restore-rehearsal.sh; do ( eval "$(grep -E '^readonly B30_PRODUCT_SHA=' "$KIT/$f")"; eval "$(grep -E '^readonly B30_IMAGE=' "$KIT/$f")"; printf '%s ' "$B30_IMAGE" ); done | sed 's/ $//')"
-  tv "R6 the image label name is unchanged in both scripts" "2" "$(grep -cxF 'readonly B30_IMAGE_LABEL="b25.stage2b.commit"' "$KIT/b30-backup-set.sh" "$KIT/b30-restore-rehearsal.sh" | awk -F: '{s+=$2} END{print s}')"
-  # the library: every rule but the phase selection is byte-identical (window values, guards, filter)
-  fnb() { awk -v f="$1" 'index($0, f "() {") == 1 { print; if ($0 ~ /}[[:space:]]*$/) exit; p = 1; next } p { print } p && /^}/ { exit }'; }
-  r7() { local x y; x="$(old .github/recovery/b30-runner-lib.sh | fnb "$1")"; y="$(fnb "$1" < "$REC/b30-runner-lib.sh")"; [ -n "$x" ] && [ "$x" = "$y" ]; }
-  for fn in b30_refuse b30_epoch b30_window_check b30_guard_identity b30_guard_scope b30_guard_pins b30_filter_summary; do
-    t "R7 runner library: $fn byte-identical" r7 "$fn"
-  done
-  for v in B30_MODE_CHECK B30_MODE_SET B30_REQ_RECOVERY B30_REQ_QUIET B30_REQ_PAUSED B30_TS_RE B30_MAX_WINDOW_MIN B30_MIN_REMAINING_MIN B30_EXCLUSIONS; do
-    tv "R8 runner library constant $v unchanged" "$(old .github/recovery/b30-runner-lib.sh | grep -E "^$v=")" "$(grep -E "^$v=" "$REC/b30-runner-lib.sh")"
-  done
-  # the library and the bootstrap: changed code lines (comments and blank lines left out) are the phase selection only
-  cat > "$T/r9.want" <<'WANT'
-> B30_REQ_RECOVERY_POST="CREATE_B30_POST_COPY_RECOVERY_SET"   # v1.3: a POST-COPY set (only after a verified Stage 2B copy)
-> b30_set_phase_of() {
->   case "${1-}" in
->     "$B30_REQ_RECOVERY") printf 'pre-copy\n' ;;
->     "$B30_REQ_RECOVERY_POST") printf 'post-copy\n' ;;
->     *) b30_refuse confirmation_mismatch_recovery; return 1 ;;
->   esac
-> }
-< [ "$IN_RECOVERY" = "$B30_REQ_RECOVERY" ] || { b30_refuse confirmation_mismatch_recovery; return 1; }
-< printf 'b30_inputs=ok b30_mode=%s\n' "$MODE"
-< local v
-> local v phase
-> phase="$(b30_set_phase_of "$IN_RECOVERY")" || { b30_refuse confirmation_mismatch_recovery; return 1; }
-> printf 'b30_inputs=ok b30_mode=%s b30_set_phase=%s\n' "$MODE" "$phase"
-WANT
-  # normalised: the lines of the old/new function bodies compared without their leading blanks, sorted
+echo "== R. v1.4: the exact scope of the change against v1.3 ($V13); pin values normalised on both sides"
+if git -C "$ROOT" cat-file -e "$V13^{commit}" 2>/dev/null; then
+  # the pin values (product commit and its 12-character image tag, Stage 2B tooling, fingerprint, branch) are replaced by
+  # names on both sides, so a later mechanical re-pin of this line (constants only) leaves every R test valid
+  nrm() { sed -e "s/$1/@PRODUCT@/g" -e "s/${1:0:12}/@PRODUCT12@/g" -e "s/$2/@OPS@/g" -e "s/$3/@FP@/g" -e "s#$4#@BRANCH@#g"; }
+  old() { git -C "$ROOT" show "$V13:$1" | nrm "$V13_PRODUCT" "$V13_OPS" "$V13_FP" "$V13_BRANCH"; }
+  new() { nrm "$PRODUCT_SHA" "$OPS_SHA" "$FP_PIN" "${RUNNER_REF#refs/heads/}" < "$ROOT/$1"; }
+  chg() { diff <(old "$1") <(new "$1") | grep -E '^[<>] '; }                    # changed lines only, < v1.3  > v1.4
+  # code lines only (comments and blank lines left out), leading blanks normalised, sorted
   codechg() { chg "$1" | grep -vE '^[<>] *#|^[<>] *$' | sed -E 's/^([<>]) +([^ ])/\1 \2/' | LC_ALL=C sort; }
-  tv "R9 runner library: removed / added code lines are exactly the phase selection" "$(sed -E 's/^([<>]) +([^ ])/\1 \2/' "$T/r9.want" | LC_ALL=C sort | sha256sum | cut -c1-16)" "$(codechg .github/recovery/b30-runner-lib.sh | sha256sum | cut -c1-16)"
-  cat > "$T/r10.want" <<'WANT'
-< ( cd "$KIT" && B30_CHECK_ONLY=1 B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED=4 bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; check_rc=$?
-< ( cd "$KIT" && B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED=4 bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; set_rc=$?
-< echo "mode=$MODE stamp=$STAMP product_pin=$B30_PRODUCT_SHA" >> "$RAW"
-< out "B30_KEEP=1000"; out "B30_EXPECTED_UNREGISTERED=4"; out "B30_SET_PHASE=pre-copy"
-> ( cd "$KIT" && B30_CHECK_ONLY=1 B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="$EXP_UNREG" bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; check_rc=$?
-> ( cd "$KIT" && B30_SCRIPT_DIR="$KIT" KEEP=1000 B30_EXPECTED_UNREGISTERED="$EXP_UNREG" bash ./b30-backup-set.sh ) </dev/null >>"$RAW" 2>&1; set_rc=$?
-> echo "mode=$MODE stamp=$STAMP product_pin=$B30_PRODUCT_SHA set_phase=$B30_SET_PHASE" >> "$RAW"
-> out "B30_KEEP=1000"; out "B30_EXPECTED_UNREGISTERED=$EXP_UNREG"; out "B30_SET_PHASE=$B30_SET_PHASE"
-> case "${B30_SET_PHASE:-}" in pre-copy) EXP_UNREG=4;; post-copy) EXP_UNREG=0;; *) finish REFUSED_bad_set_phase;; esac
-> [ -z "${B30_SET_PHASE:-}" ] || finish REFUSED_set_phase_in_check_mode
-> B30_SET_PHASE=pre-copy; EXP_UNREG=4
+  want() { sed -E 's/^([<>]) +([^ ])/\1 \2/' "$1" | LC_ALL=C sort | sha256sum | cut -c1-16; }
+  got() { codechg "$1" | sha256sum | cut -c1-16; }
+  cat > "$T/r1.want" <<'WANT'
+> readonly B30_VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator (vps-op v3); a fixed path, never from the environment
+>   [ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp build </dev/null >/dev/null 2>&1 \
+>     || fail "not inside the host coordinator's LCP build operation — run it as: /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set> (nothing started)"
 WANT
-  tv "R10 bootstrap: removed / added code lines are exactly the phase handling" "$(sed -E 's/^([<>]) +([^ ])/\1 \2/' "$T/r10.want" | LC_ALL=C sort | sha256sum | cut -c1-16)" "$(codechg .github/recovery/b30-host-bootstrap.sh | sha256sum | cut -c1-16)"
-  # the workflow: every step but the host session is unchanged; the host session step changes only by the phase
-  t "R11 workflow: guard, inputs, secrets, registry, SSH-setup and cleanup steps byte-identical to the A3 correction's" python3 -c "
+  tv "R1 restore rehearsal: changed code lines are exactly the coordinator constant and its check (real run only)" "$(want "$T/r1.want")" "$(got .github/recovery/toolkit/b30-restore-rehearsal.sh)"
+  cat > "$T/r2.want" <<'WANT'
+> readonly B30_VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator (vps-op v3); a fixed path, never from the environment
+> [ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp build >/dev/null 2>&1 \
+>   || fail "not inside the host coordinator's LCP build operation — run it as: /usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh (nothing created)"
+WANT
+  tv "R2 backup set: changed code lines are exactly the coordinator constant and its check before the set is created" "$(want "$T/r2.want")" "$(got .github/recovery/toolkit/b30-backup-set.sh)"
+  r2_order() { local a b; a="$(grep -n '"\$B30_VPS_OP" verify lcp build' "$KIT/b30-backup-set.sh" | cut -d: -f1)"; b="$(grep -n '^SET="\$BACKUP_DIR/recovery-sets/b30-\$STAMP"$' "$KIT/b30-backup-set.sh" | cut -d: -f1)"
+    c="$(grep -n '^if \[ "\${B30_CHECK_ONLY:-0}" = "1" \]; then' "$KIT/b30-backup-set.sh" | cut -d: -f1)"; [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$c" -lt "$a" ] && [ "$a" -lt "$b" ]; }
+  t "R2 the check sits after the CHECK_ONLY / KEYID_ONLY exits and before the set directory" r2_order
+  t "R3 read-back helper, key-id script and the docker stub byte-identical to v1.3" bash -c "cd '$ROOT' && git diff --quiet $V13 -- .github/recovery/toolkit/b30-readback.ts .github/recovery/toolkit/b30-keyid-owner.sh .github/recovery/test/stub/docker"
+  tv "R4 pins of record in the scripts: product (both), Stage 2B tooling, fingerprint" "$PRODUCT_SHA $PRODUCT_SHA $OPS_SHA $FP_PIN" "$(sed -n 's/^readonly B30_PRODUCT_SHA="\(.*\)"$/\1/p' "$KIT/b30-backup-set.sh") $(sed -n 's/^readonly B30_PRODUCT_SHA="\(.*\)"$/\1/p' "$KIT/b30-restore-rehearsal.sh") $(sed -n 's/^readonly B30_OPS_SHA="\(.*\)"$/\1/p' "$KIT/b30-backup-set.sh") $(sed -n 's/^readonly B30_SCHEMA_FINGERPRINT="\(.*\)"$/\1/p' "$KIT/b30-backup-set.sh")"
+  tv "R5 the migrate image tag both scripts derive from the pin" "cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12} cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12}" "$(for f in b30-backup-set.sh b30-restore-rehearsal.sh; do ( eval "$(grep -E '^readonly B30_PRODUCT_SHA=' "$KIT/$f")"; eval "$(grep -E '^readonly B30_IMAGE=' "$KIT/$f")"; printf '%s ' "$B30_IMAGE" ); done | sed 's/ $//')"
+  tv "R6 the image label name is unchanged in both scripts" "2" "$(grep -cxF 'readonly B30_IMAGE_LABEL="b25.stage2b.commit"' "$KIT/b30-backup-set.sh" "$KIT/b30-restore-rehearsal.sh" | awk -F: '{s+=$2} END{print s}')"
+  tv "R7 runner library: identical to v1.3 (pins normalised)" "" "$(chg .github/recovery/b30-runner-lib.sh)"
+  cat > "$T/r10.want" <<'WANT'
+> VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator; a fixed path (a streamed variable of this name is replaced)
+> [ -x "$VPS_OP" ] || finish REFUSED_no_coordinator
+> "$VPS_OP" verify lcp build </dev/null >/dev/null 2>&1 || finish REFUSED_not_coordinated
+< *"set directory already exists"*) echo set_exists;;         *) echo other;;
+> *"set directory already exists"*) echo set_exists;;         *"host coordinator"*) echo coordination;;
+> *) echo other;;
+WANT
+  tv "R10 bootstrap: changed code lines are exactly the coordinator proof (set mode) and the class coordination" "$(want "$T/r10.want")" "$(got .github/recovery/b30-host-bootstrap.sh)"
+  r10_order() { local a b c; a="$(grep -n 'EXP_UNREG=0;; \*) finish REFUSED_bad_set_phase;; esac$' "$REC/b30-host-bootstrap.sh" | cut -d: -f1)"; b="$(grep -n 'finish REFUSED_not_coordinated$' "$REC/b30-host-bootstrap.sh" | cut -d: -f1)"; c="$(grep -n '^else$' "$REC/b30-host-bootstrap.sh" | head -1 | cut -d: -f1)"
+    [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$b" = "$((a + 2))" ] && [ "$c" = "$((b + 1))" ]; }
+  t "R10 the proof is the last thing of the set-mode branch of the streamed-variable checks (before the payload, the log or anything else)" r10_order
+  # the workflow: every step but the host session is unchanged; the host session step changes only by the coordinator
+  t "R11 workflow: guard, inputs, secrets, registry, SSH-setup and cleanup steps byte-identical to v1.3's" python3 -c "
 import yaml,subprocess,sys
-a=yaml.safe_load(subprocess.run(['git','-C','$ROOT','show','$A3FIX:.github/workflows/b25-stage1-inspection.yml'],capture_output=True,text=True,check=True).stdout)['jobs']['recovery']['steps']
+a=yaml.safe_load(subprocess.run(['git','-C','$ROOT','show','$V13:.github/workflows/b25-stage1-inspection.yml'],capture_output=True,text=True,check=True).stdout)['jobs']['recovery']['steps']
 b=yaml.safe_load(open('$W'))['jobs']['recovery']['steps']
 assert len(a)==len(b)==8
 for i in (0,1,2,3,4,5,7): assert a[i]==b[i], i
 "
-  t "R12 merge structure: HEAD descends from the A3 correction and from the product pin" bash -c "cd '$ROOT' && git merge-base --is-ancestor $A3FIX HEAD && git merge-base --is-ancestor $PRODUCT_SHA HEAD"
-  t "R13 the branch differs from the product pin in exactly ALLOWED_FILES (the workflow's scope guard on this checkout)" bash -c "cd '$ROOT' && . '$REC/b30-runner-lib.sh' && b30_guard_scope $PRODUCT_SHA .github/recovery/ALLOWED_FILES | grep -q '^b30_scope=ok b30_changed_files=14\$'"
-else echo "note - commit $A3FIX not available in this checkout: section R skipped"; fi
+  step() { python3 -c "import yaml,sys; print(yaml.safe_load(sys.stdin)['jobs']['recovery']['steps'][6]['run'])"; }
+  cat > "$T/r11.want" <<'WANT'
+< ssh vps 'bash -s' < "$RUNNER_TEMP/b30-stream.sh" > "$RUNNER_TEMP/b30-summary.raw" 2>/dev/null || rc=$?
+> remote='/usr/local/sbin/vps-op lcp read -- bash -s'
+> [ "$MODE" = b30_recovery_check ] || remote='VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s'
+> ssh vps "$remote" < "$RUNNER_TEMP/b30-stream.sh" > "$RUNNER_TEMP/b30-summary.raw" 2>/dev/null || rc=$?
+< grep -qx "B30_RUNNER_RESULT=$want" "$RUNNER_TEMP/b30-summary.txt" || { echo "::error::the host did not report B30_RUNNER_RESULT=$want (ssh exit $rc)"; exit 1; }
+> if ! grep -qx "B30_RUNNER_RESULT=$want" "$RUNNER_TEMP/b30-summary.txt"; then
+> case "$rc" in
+> 75) echo "::error::host coordinator busy (exit 75: another LCP operation, the build lock, admission or the protected period) — nothing was run on the host; dispatch again in a later approved window";;
+> 64) echo "::error::host coordinator refused the session (exit 64: identity, nesting or usage) — nothing was run; fix the invocation before any new dispatch";;
+> 70) echo "::error::host coordinator lock files are missing (exit 70) — an infrastructure problem; nothing was run; stop";;
+> *)  echo "::error::the host did not report B30_RUNNER_RESULT=$want (ssh exit $rc)";;
+> esac
+> exit 1
+> fi
+WANT
+  r11_step() { diff <(git -C "$ROOT" show "$V13:.github/workflows/b25-stage1-inspection.yml" | step) <(step < "$W") | grep -E '^[<>] ' | grep -vE '^[<>] *#|^[<>] *$' | sed -E 's/^([<>]) +([^ ])/\1 \2/' | LC_ALL=C sort | sha256sum | cut -c1-16; }
+  tv "R11 host-session step: changed code lines are exactly the two coordinator commands and the report of its exits" "$(want "$T/r11.want")" "$(r11_step)"
+  t "R12 merge structure: HEAD descends from v1.3, from the A3 correction and from the product pin" bash -c "cd '$ROOT' && git merge-base --is-ancestor $V13 HEAD && git merge-base --is-ancestor $A3FIX HEAD && git merge-base --is-ancestor $PRODUCT_SHA HEAD"
+  t "R13 the branch differs from the product pin in exactly ALLOWED_FILES (the workflow's scope guard on this checkout)" bash -c "cd '$ROOT' && . '$REC/b30-runner-lib.sh' && b30_guard_scope $PRODUCT_SHA .github/recovery/ALLOWED_FILES | grep -q '^b30_scope=ok b30_changed_files=15\$'"
+  tv "R14 ALLOWED_FILES: v1.3's list plus the coordinator test double, nothing else" "> .github/recovery/test/stub/vps-op" "$(diff <(old .github/recovery/ALLOWED_FILES | grep -v '^#') <(grep -v '^#' "$REC/ALLOWED_FILES") | grep -E '^[<>] ' | paste -sd'|' -)"
+  tv "R15 the coordinator test double is byte-identical to the vps-op integration workstream's (sha256)" "9e1bd0576a500f55b924d1de9f727890b8dc91529e98a396a8c9199bee1dbed4" "$(sha256sum "$STUB/vps-op" | cut -c1-64)"
+else echo "note - commit $V13 not available in this checkout: section R skipped"; fi
 
 echo "== RESULT pass=$pass fail=$fail (stub suite; real Docker client / compose exec / PostgreSQL: b30-runner.integration.test.sh; hosted dispatch NOT verified)"
 [ "$fail" = 0 ]

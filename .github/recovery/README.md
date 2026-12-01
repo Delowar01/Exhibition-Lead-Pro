@@ -1,6 +1,6 @@
 # B30 recovery runner (ops/b30-recovery-runner-cd08c733)
 
-Hosted, owner-authorized execution of the reviewed recovery toolkit **v1.3** through a branch-specific GitHub Actions
+Hosted, owner-authorized execution of the reviewed recovery toolkit **v1.4** through a branch-specific GitHub Actions
 workflow served at the repository's **registered** workflow path `.github/workflows/b25-stage1-inspection.yml`
 (workflow id **376505024**). This branch = the locked product commit `cd08c733ee0d1bd329eea59e96707fae42723b83` +
 exactly the files listed in `ALLOWED_FILES`. Nothing here changes the product, the database, the Stage 2B tooling, the
@@ -15,6 +15,20 @@ addition: `confirm_recovery` selects the set phase — `CREATE_B30_PRE_COPY_RECO
 before) or `CREATE_B30_POST_COPY_RECOVERY_SET` (0, only after a verified Stage 2B copy). The runner maps the exact string
 to a constant (`B30_SET_PHASE=pre-copy|post-copy`), the host bootstrap re-validates it and passes 4 or 0 to both toolkit
 invocations; check mode is unchanged (every confirmation empty, pre-copy). Every guard below is unchanged.
+
+**v1.4 (host coordinator vps-op v3).** The VPS is shared; heavy work is coordinated by `/usr/local/sbin/vps-op` (v3,
+contract of 30 Nov 2026). The host session of a set is started as
+`VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s` (the LCP build operation: host lock shared, `lcp`
+lock exclusive and fail-fast, the host-wide build lock, admission and the protected period 04:15–05:15 UTC; the wait is
+at most 900 s, inside the job's 30 minutes); that of a check as `/usr/local/sbin/vps-op lcp read -- bash -s` (logged,
+never blocked). No other coordinator variable is set and the coordinator's emergency bypass is never used. In set mode
+the bootstrap refuses before anything is created unless `vps-op verify lcp build` proves that an ancestor holds the
+locks (`REFUSED_no_coordinator` / `REFUSED_not_coordinated`); the toolkit's set and restore scripts make the same check
+(failure class `coordination`). The coordinator's own exits are reported as such by the workflow, never as a set
+result: 75 = busy (nothing ran; dispatch again in a later approved window — the one-dispatch-per-UTC-day rule of the
+operator kit applies), 64 = refused (identity, nesting, usage; the SSH user must be an identity that may coordinate
+`lcp`, i.e. `leadpro`), 70 = lock files missing. The Stage 2B tooling of record (`B30_OPS_SHA`, a manifest record) is
+`5b26437`, the tooling re-pinned to `cd08c733`.
 
 ## Why the registered path (registration facts)
 GitHub registers a workflow — assigns the id that the dispatch API and the Actions UI resolve — only when the file
@@ -68,7 +82,8 @@ pre-copy, anything else fails).
 
 ## Host session
 The runner streams `MODE`, the pins, the window, the set phase and the base64 toolkit tar as `printf %q` assignments followed by
-`b30-host-bootstrap.sh` into `ssh vps 'bash -s'` (a constant command; no input text is ever executed). On the host the
+`b30-host-bootstrap.sh` into `ssh vps "$remote"`, where `$remote` is one of the two constant coordinator commands above
+(no input text is ever executed). On the host the
 bootstrap decodes the toolkit into a 700 temp dir (removed at the end), verifies the pinned SHA256SUMS and refuses extra
 entries, writes every toolkit line to a 600 log under `<backup dir>/recovery-sets/runner-logs/` (kept on success and
 failure), refuses a second set inside the same approved window, runs CHECK_ONLY once and (set mode) the set run once,
@@ -131,6 +146,15 @@ the object volume carry the stack's real names, so the test needs a **throwaway 
 these hold: an explicit confirmation, a non-default socket, a daemon started with `--label b30.it.throwaway=true`, no
 container / volume / user-defined network / `cardscanner/*` image in it, no stack directory on the machine. These are
 checks against a mistake, not a security boundary: never run it on a machine that hosts the stack.
+
+v1.4: both suites re-run themselves in a private mount + PID namespace (`unshare`; root, or a user namespace for the stub
+suite) in which `/usr/local/sbin/vps-op` is a wrapper around `test/stub/vps-op` — the contract TEST DOUBLE of vps-op v3
+written by the vps-op integration workstream from the integration contract (byte-identical copy, sha256
+`9e1bd0576a500f55…`); it is NOT the real coordinator — and `/run/lock` is a private lock directory. Every host session is
+started with the workflow's own remote command; the suites cover the refusals outside the LCP build operation, the
+read / build kinds in the coordinator journal, and the coordinator's 75 (another LCP operation, protected period, LCP
+backup lock), 64 (identity) and 70 (lock file missing) reaching the log as such. The real coordinator binary is NOT
+exercised by either suite.
 
 Not verified by either suite: the host's own sshd, network, Docker and Compose versions; the GitHub runner and its log
 masking; the real API and migrate images; live application traffic during a set run (a readiness request that touches

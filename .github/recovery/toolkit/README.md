@@ -1,4 +1,4 @@
-# Lead Capture Pro — Recovery Toolkit v1.3 (Batch 31 reviewed; Route B prechecks; standard-input and psql corrections; A3 restore correction; re-pinned to the deployed product cd08c733)
+# Lead Capture Pro — Recovery Toolkit v1.4 (Batch 31 reviewed; Route B prechecks; standard-input and psql corrections; A3 restore correction; re-pinned to the deployed product cd08c733; host coordinator vps-op v3)
 
 **What this is.** Four operator artefacts for the owner-controlled recovery baseline that must exist
 before the Stage 2B production copy: a recovery backup set (database dump + encrypted object-volume
@@ -25,6 +25,19 @@ is included unchanged. Between `6a8dad1` and `cd08c733` the product changed no s
 settings and dependencies; the schema adds the tables of 0040 and 0042. A set made with v1.2 (product `6a8dad1`) is not
 a v1.3 set: restore it with the toolkit it was made with (the restore script does not compare the manifest's product
 commit; the operator kit binds A3 to the set it recorded).
+
+**v1.4 — host coordinator (vps-op v3) and the Stage 2B tooling re-pin.** The VPS is shared and runs the coordinator
+`/usr/local/sbin/vps-op` (v3, contract of 30 Nov 2026). A set and a real restore rehearsal are heavy Docker work: they
+now run only inside the LCP build operation, `/usr/local/sbin/vps-op lcp build -- bash <script> …`. Before anything is
+created or started, each asks `vps-op verify lcp build` (an ANCESTOR process must hold the host, lcp and build locks)
+and refuses otherwise (`not inside the host coordinator's LCP build operation`; nothing created). There is no bypass
+and no fallback: the toolkit sets and reads no coordinator variable, and the coordinator's emergency bypass is never
+used. `B30_CHECK_ONLY=1`, `B30_KEYID_ONLY=1` and `B30_DRY_RUN=1` stay read-only and need no coordinator (they may be run
+as `vps-op lcp read -- …`). `B30_OPS_SHA` (a manifest record only) is now `5b26437ffb521810f2dda0d0b5f16ca28fc0b436`,
+the Stage 2B tooling re-pinned to `cd08c733` (branch `ops/b25-stage2b-migration-tooling-cd08c733`), which builds the
+migrate image `cardscanner/migrate:b25-stage2b-cd08c733ee0d`. **Re-pin to a later release** (same schema fingerprint):
+`B30_PRODUCT_SHA` in both scripts, `B30_OPS_SHA` in `b30-backup-set.sh` (the Stage 2B tooling re-pinned to that release)
+and, only if the schema changed, `B30_SCHEMA_FINGERPRINT`; then `SHA256SUMS` and the table below. Nothing else.
 
 **A3 correction (after the restore run of 2026-11-27).** `b30-restore-rehearsal.sh` only; the set, the
 other scripts and the set format are unchanged. That run restored the database and the archive correctly and
@@ -60,8 +73,8 @@ the API and migrate images). On the VPS, steps 3–6 have still never run.
 
 | file | role | sha256 |
 |---|---|---|
-| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `21e6fb48b91b16d55b7b21e1b6ef326f170b8a0a177080c1ddc3d02cec1c7965` |
-| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `878fa5417f03c4e8bdaf2c0aa775686a1ce6574fc8b0c441d78dfb0c1302b41b` |
+| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `b8d39571b526e16d929c35753578c9e734dfb1869e31bfa0aa3782ad1f46fabc` |
+| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `c02fc6af474e1071c6a8e4eeb139441267b01ce604b8e48786606ea5af997f2d` |
 | `b30-readback.ts` | read-only decrypt / read-back helper (runs inside the rehearsal) | `b50acc0695c0ef8811a4c3fea7a7ee7216fcd63705261f8d72357e40d074a27c` |
 | `b30-keyid-owner.sh` | A1 owner-side key-id check (owner's machine only) | `91e647ef84ca454dcd20e4d3939bb2bdf247601582002e1eff21e2f024d462d0` |
 
@@ -80,6 +93,8 @@ VPS side (deploy user, inside the product's docker compose project):
   is probed before use.
 - `postgres` and `api` services running; the named object volume `card-scanner-pro_objectdata`
   present; at least 512 MiB free on the backup filesystem.
+- The host coordinator `/usr/local/sbin/vps-op` (v3) installed, and the deploy user an identity that may coordinate
+  the `lcp` project (`leadpro`); otherwise the coordinator refuses with 64 and nothing runs.
 - No Stage 2B copy lock (`.b25-stage2b-copy.lock` in the deploy user's HOME); no
   `cardscanner/migrate` container running (quiet period).
 - A declared quiet period for the set run: no uploads, branding changes, exports or deletions.
@@ -117,13 +132,13 @@ failure the operator **STOPS** (no automatic retry, no second attempt without a 
    `bash b30-keyid-owner.sh <that file>`, compare the 16 hex characters with the VPS output, then
    delete the file. Report only MATCH / MISMATCH. MISMATCH or no offline copy → STOP (A2/A3 blocked).
 2. **A2 — recovery set.** `B30_CHECK_ONLY=1 bash b30-backup-set.sh` (preconditions, creates nothing),
-   then inside the quiet period `bash b30-backup-set.sh`. Expect `RECOVERY SET VERIFIED: b30-<stamp>`
+   then inside the quiet period `/usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh`. Expect `RECOVERY SET VERIFIED: b30-<stamp>`
    and exit 0. Keep the set directory; keep the console output as evidence.
 3. **A3 — disposable restore.** `B30_DRY_RUN=1 bash b30-restore-rehearsal.sh <set dir>` (plan only),
-   then `B30_KEY_ENV_FILE=/dev/shm/b30.env bash b30-restore-rehearsal.sh <set dir>`.
+   then `B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set dir>`.
    Expect `VERDICT: RESTORE VERIFIED` and exit 0. The key env file is shredded at the end.
 4. **Later, after a verified copy and still inside the maintenance window:** the POST-COPY set with
-   `B30_EXPECTED_UNREGISTERED=0 bash b30-backup-set.sh`, then its own A3 rehearsal (expected
+   `B30_EXPECTED_UNREGISTERED=0 /usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh`, then its own A3 rehearsal (expected
    classification `COMPLETE`).
 5. **Off-host durability** (separate approval): an encrypted, owner-controlled copy of the set off the
    VPS. A set that exists only on the VPS does not establish recovery from total VPS loss.
@@ -134,11 +149,13 @@ failure the operator **STOPS** (no automatic retry, no second attempt without a 
 # VPS, deploy user, from the toolkit directory
 B30_CHECK_ONLY=1 bash b30-backup-set.sh                 # preconditions only, creates nothing
 B30_KEYID_ONLY=1 bash b30-backup-set.sh                 # A1: envelope key id from ciphertext headers, creates nothing
-bash b30-backup-set.sh                                   # A2: pre-copy recovery set (expected unregistered 4)
-B30_EXPECTED_UNREGISTERED=0 bash b30-backup-set.sh       # post-copy recovery set (after a verified copy)
+/usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh                              # A2: pre-copy set (unregistered 4)
+B30_EXPECTED_UNREGISTERED=0 /usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh  # post-copy set (after a verified copy)
 B30_DRY_RUN=1 bash b30-restore-rehearsal.sh <set dir>    # plan only, nothing executed
 ( umask 077; printf 'OBJECT_STORAGE_ENCRYPTION_KEY=%s\n' "$(cat <offline key file>)" > /dev/shm/b30.env )
-B30_KEY_ENV_FILE=/dev/shm/b30.env bash b30-restore-rehearsal.sh <set dir>   # A3
+B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set dir>   # A3
+# vps-op exit 75 = busy (another LCP operation, the build lock, admission, the protected period 04:15-05:15 UTC):
+# nothing ran — try again later; 64 = refused (identity, nesting, usage); 70 = lock files missing: stop.
 
 # owner's machine only
 bash b30-keyid-owner.sh <file whose single line is the key value>   # prints 16 hex, nothing else

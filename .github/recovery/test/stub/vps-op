@@ -1,0 +1,175 @@
+#!/bin/bash
+# =============================================================================
+# TEST DOUBLE of the shared-VPS coordinator vps-op v3 — NOT the real coordinator.
+# =============================================================================
+# Written from the integration contract LCP_VPS_OP_V3_INTEGRATION_CONTRACT_20261130.md
+# (sha256 c1fe97d8…dd20) only; the real binary (sha256 5a464b49…bf5e), its source
+# and the v2 / v1 rollback copies were NOT available. It reproduces the contract's
+# observable behaviour so the LCP integration can be tested offline:
+#   vps-op <project> <read|light|build> [--] <command…>
+#   vps-op verify <project> <light|build>     0 only if an ANCESTOR holds the locks
+#   vps-op status | emergency open|close|status|check
+# * locks: flock on $VPS_OP_LOCKDIR/vps-{host,build,<project>}.lock (default /run/lock),
+#   held by THIS process while the command runs as a child with the descriptors closed;
+# * order: host SHARED (wait VPS_OP_HOST_WAIT, 600) → project EXCLUSIVE fail-fast (75)
+#   → disk ≥ 2 GB → [build] build lock EXCLUSIVE (wait VPS_OP_BUILD_WAIT, 1800) →
+#   admission (MemAvailable ≥ VPS_OP_BUILD_MIN_MEM_MB, PSI ≤ VPS_OP_MAX_PSI, the LCP
+#   backup lock not held) and the protected period (VPS_OP_BLACKOUT, default
+#   04:15-05:15, estimate 15 min for lcp) — waiting while the remaining wait allows;
+# * proof: verify / nesting walk the parent chain (PPid in /proc/<pid>/status) and
+#   read /proc/<pid>/fdinfo for "FLOCK ADVISORY WRITE|READ"; VPS_OP_ACTIVE is only a hint;
+# * nesting: inside another project → 64; inside exclusive host → 64; light→build
+#   upgrade takes only the build lock (+ admission); inside an LCP build → runs directly;
+# * codes: command's own, 64 refused / usage, 70 lock file missing, 75 busy / capacity /
+#   protected period (nothing run); INT / TERM / HUP stop the command, locks held until it ends;
+# * log: one journal line per start / end to $VPS_OP_DOUBLE_JOURNAL (never stdout /
+#   stderr on success; never arguments or environment).
+# Test-only controls (VPS_OP_DOUBLE_*): MODEL=v3|v2-relock|v2-hint (rollback models,
+# §8 of the design doc), USER (simulated identity), MEMAVAIL_MB, PSI, DISK_FREE_MB,
+# NOW (HH:MM clock), BACKUP_LOCK (LCP backup lock file), POLL_S, JOURNAL, DEPTH_LIMIT,
+# WAIT_CAP_S (caps every wait, so a test of the CI command's fixed 900 s does not take 900 s).
+# =============================================================================
+set -u
+LOCKDIR="${VPS_OP_LOCKDIR:-/run/lock}"
+MODEL="${VPS_OP_DOUBLE_MODEL:-v3}"
+JOURNAL="${VPS_OP_DOUBLE_JOURNAL:-/dev/null}"
+ME="${VPS_OP_DOUBLE_USER:-$(id -un)}"
+POLL="${VPS_OP_DOUBLE_POLL_S:-15}"
+PROJECTS="lcp web cs erp po marcom host"
+
+jlog() { printf '%s vps-op[%s] %s\n' "$(date -u +%FT%TZ)" "$$" "$*" >> "$JOURNAL"; }
+refuse() { echo "vps-op: $2" >&2; jlog "refused rc=$1 reason=$2"; exit "$1"; }
+
+# ── depth guard of the DOUBLE itself (only so a recursion test cannot run away) ─
+depth="${VPS_OP_DOUBLE_DEPTH:-0}"; export VPS_OP_DOUBLE_DEPTH=$((depth + 1))
+if [ "$depth" -ge "${VPS_OP_DOUBLE_DEPTH_LIMIT:-50}" ]; then jlog "DOUBLE-RECURSION-LIMIT depth=$depth"; echo "vps-op double: recursion limit $depth reached" >&2; exit 99; fi
+
+user_project() {  # identity → allowed project (contract §4)
+  case "$1" in root) echo '*';; leadpro) echo lcp;; eliteonedeskcs) echo cs;; eliteonedesk) echo web;;
+    eliteerp) echo erp;; eliteposta) echo po;; elitemarcom) echo marcom;; *) echo '';; esac
+}
+# ancestor_locks: "name:MODE" for every lock held by an ancestor (parent chain, not this process)
+ancestor_locks() {
+  local pid fd tgt name mode ppid
+  pid="$(awk '/^PPid:/{print $2}' /proc/$$/status)"
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null; do
+    for fd in /proc/"$pid"/fd/*; do
+      tgt="$(readlink "$fd" 2>/dev/null)" || continue
+      case "$tgt" in "$LOCKDIR"/vps-*.lock) ;; *) continue;; esac
+      name="${tgt##*/vps-}"; name="${name%.lock}"
+      mode="$(grep -oE 'FLOCK +ADVISORY +(WRITE|READ)' "/proc/$pid/fdinfo/${fd##*/}" 2>/dev/null | awk '{print $3}' | head -1)"
+      [ -n "$mode" ] && echo "$name:$mode"
+    done
+    pid="$(awk '/^PPid:/{print $2}' /proc/"$pid"/status 2>/dev/null)"
+  done | sort -u
+}
+has() { grep -qx "$1" <<<"$2"; }
+
+minutes_now() { local t="${VPS_OP_DOUBLE_NOW:-$(date -u +%H:%M)}"; echo $(( 10#${t%:*} * 60 + 10#${t#*:} )); }
+in_or_into_blackout() {  # 0 = refused now; prints minutes until the period ends
+  local b="${VPS_OP_BLACKOUT:-04:15-05:15}" s e now est
+  s=$(( 10#${b:0:2} * 60 + 10#${b:3:2} )); e=$(( 10#${b:6:2} * 60 + 10#${b:9:2} )); now="$(minutes_now)"
+  est=15; [ -n "${VPS_OP_BUILD_EST_MIN:-}" ] && [ "${VPS_OP_BUILD_EST_MIN}" -gt "$est" ] && est="$VPS_OP_BUILD_EST_MIN"
+  if { [ "$now" -ge "$s" ] && [ "$now" -lt "$e" ]; } || { [ "$now" -lt "$s" ] && [ $((now + est)) -gt "$s" ]; }; then
+    echo $(( e - now )); return 0; fi
+  return 1
+}
+admission_ok() {
+  local mem psi
+  mem="${VPS_OP_DOUBLE_MEMAVAIL_MB:-$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)}"
+  psi="${VPS_OP_DOUBLE_PSI:-0}"
+  [ "$mem" -ge "${VPS_OP_BUILD_MIN_MEM_MB:-3840}" ] || { ADM_REASON="MemAvailable ${mem} MB below ${VPS_OP_BUILD_MIN_MEM_MB:-3840}"; return 1; }
+  [ "$psi" -le "${VPS_OP_MAX_PSI:-10}" ] || { ADM_REASON="memory pressure $psi"; return 1; }
+  if [ -n "${VPS_OP_DOUBLE_BACKUP_LOCK:-}" ] && [ -e "$VPS_OP_DOUBLE_BACKUP_LOCK" ]; then
+    flock -n -s "$VPS_OP_DOUBLE_BACKUP_LOCK" true 2>/dev/null || { ADM_REASON="LCP backup lock held"; return 1; }
+  fi
+  return 0
+}
+
+# ── subcommands ──────────────────────────────────────────────────────────────
+case "${1:-}" in
+  verify)
+    [ "$MODEL" = v3 ] || { echo "vps-op: unknown command verify" >&2; exit 64; }   # v2 / v1: no verify subcommand (assumed usage error)
+    p="${2:-}"; k="${3:-}"; [[ " $PROJECTS " == *" $p "* ]] && [[ "$k" =~ ^(light|build)$ ]] || exit 64
+    L="$(ancestor_locks)"
+    { has "host:READ" "$L" || has "host:WRITE" "$L"; } && has "$p:WRITE" "$L" || exit 1
+    [ "$k" = light ] || has "build:WRITE" "$L" || exit 1
+    exit 0;;
+  status) ancestor_locks; exit 0;;
+  emergency)
+    case "${2:-}" in
+      status) [ -e "${VPS_OP_DOUBLE_EMERGENCY_FILE:-/nonexistent}" ] && echo open || echo closed; exit 0;;
+      open|close|check) [ "$ME" = root ] || refuse 64 "emergency ${2} is root only"
+        [ "$2" = check ] && { [ -e "${VPS_OP_DOUBLE_EMERGENCY_FILE:-/nonexistent}" ] || refuse 64 "no emergency window"; jlog "WARNING emergency bypass project=${3:-} script=${4:-}"; exit 0; }
+        exit 0;;
+      *) exit 64;;
+    esac;;
+esac
+
+P="${1:-}"; K="${2:-}"; shift 2 2>/dev/null || refuse 64 "usage"
+[ "${1:-}" = "--" ] && shift
+[[ " $PROJECTS " == *" $P "* ]] || refuse 64 "unknown project"
+[[ "$K" =~ ^(read|light|build|host)$ ]] || refuse 64 "unknown kind"
+[ $# -gt 0 ] || refuse 64 "no command"
+allowed="$(user_project "$ME")"
+[ "$allowed" = '*' ] || [ "$allowed" = "$P" ] || refuse 64 "user $ME may not coordinate $P"
+{ [ "$K" != host ] && [ "$P" != host ]; } || [ "$ME" = root ] || refuse 64 "host maintenance is root only"
+CMDNAME="$(basename "$1")"; [ $# -gt 1 ] && [[ "$2" != -* ]] && CMDNAME="$CMDNAME:$(basename "$2")"
+
+run_child() {  # the command as a child, lock descriptors closed, stdin kept; INT/TERM/HUP stop it first
+  local rc
+  "$@" 0<&0 197>&- 198>&- 199>&- &
+  CPID=$!
+  trap 'kill -TERM "$CPID" 2>/dev/null' INT TERM HUP
+  while :; do wait "$CPID"; rc=$?; kill -0 "$CPID" 2>/dev/null || break; done
+  trap - INT TERM HUP
+  jlog "end project=$P kind=$K user=$ME cmd=$CMDNAME rc=$rc"
+  exit "$rc"
+}
+
+if [ "$K" = read ]; then jlog "start project=$P kind=read user=$ME cmd=$CMDNAME"; run_child "$@"; fi
+
+# ── nesting (proof by descriptors, never by the hint) ────────────────────────
+L="$(ancestor_locks)"
+NEST=none
+if [ "$MODEL" = v2-hint ] && [ "${VPS_OP_ACTIVE:-}" = "$P:$K" ]; then NEST=hint-trusted; fi
+if [ "$MODEL" = v3 ] && [ -n "$L" ]; then
+  has "host:WRITE" "$L" && refuse 64 "nested inside exclusive host maintenance"
+  for o in $PROJECTS; do [ "$o" = host ] && continue; [ "$o" != "$P" ] && has "$o:WRITE" "$L" && refuse 64 "nested inside another project's operation ($o)"; done
+  if has "$P:WRITE" "$L"; then
+    if [ "$K" = light ] || has "build:WRITE" "$L"; then NEST=direct; else NEST=upgrade; fi
+  fi
+fi
+if [ "$NEST" = direct ] || [ "$NEST" = hint-trusted ]; then
+  jlog "start project=$P kind=$K user=$ME cmd=$CMDNAME nested=$NEST"; run_child "$@"
+fi
+
+for f in host build "$P"; do [ -e "$LOCKDIR/vps-$f.lock" ] || refuse 70 "lock file $LOCKDIR/vps-$f.lock missing"; done
+start=$(date +%s)
+cap() { local w="$1" c="${VPS_OP_DOUBLE_WAIT_CAP_S:-}"; [ -n "$c" ] && [ "$c" -lt "$w" ] && w="$c"; echo "$w"; }
+if [ "$NEST" = none ]; then
+  exec 197<"$LOCKDIR/vps-host.lock" || refuse 70 "cannot open the host lock"
+  flock -s -w "$(cap "${VPS_OP_HOST_WAIT:-600}")" 197 || refuse 75 "host maintenance holds the host lock"
+  exec 198<"$LOCKDIR/vps-$P.lock" || refuse 70 "cannot open the project lock"
+  flock -x -n 198 || refuse 75 "another $P operation is running"
+  [ "${VPS_OP_DOUBLE_DISK_FREE_MB:-999999}" -ge 2048 ] || refuse 75 "less than 2 GB free"
+fi
+if [ "$K" = build ]; then
+  deadline=$(( start + $(cap "${VPS_OP_BUILD_WAIT:-1800}") ))
+  exec 199<"$LOCKDIR/vps-build.lock" || refuse 70 "cannot open the build lock"
+  left=$(( deadline - $(date +%s) )); [ "$left" -lt 0 ] && left=0
+  flock -x -w "$left" 199 || refuse 75 "the host-wide build lock was not free within the wait"
+  while :; do
+    if until_end="$(in_or_into_blackout)"; then
+      left=$(( deadline - $(date +%s) ))
+      [ $(( until_end * 60 )) -le "$left" ] || refuse 75 "protected period"
+      sleep "${VPS_OP_DOUBLE_POLL_S:-30}"; continue
+    fi
+    admission_ok && break
+    [ "$(date +%s)" -lt "$deadline" ] || refuse 75 "build admission: $ADM_REASON"
+    sleep "$POLL"
+  done
+fi
+[ "$MODEL" = v2-hint ] && export VPS_OP_ACTIVE="$P:$K"
+jlog "start project=$P kind=$K user=$ME cmd=$CMDNAME waited=$(( $(date +%s) - start ))s nested=$NEST"
+run_child "$@"

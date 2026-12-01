@@ -1,10 +1,14 @@
 # =============================================================================
-# B30 RECOVERY RUNNER (ops/b30-recovery-runner-cd08c733) — hosted execution of the REVIEWED recovery toolkit (v1.3)
+# B30 RECOVERY RUNNER (ops/b30-recovery-runner-cd08c733) — hosted execution of the REVIEWED recovery toolkit (v1.4)
 #
 # v1.3 = the runner of ops/b30-recovery-runner (2b316ee) + the A3 restore correction (3225ce2), re-pinned to the deployed
 # product cd08c733 (schema fingerprint fae275ef; migrate image cardscanner/migrate:b25-stage2b-cd08c733ee0d, label
 # b25.stage2b.commit = the product commit), served from its own branch; the typed recovery confirmation now selects a
 # PRE-COPY or a POST-COPY set. ops/b30-recovery-runner itself stays at 2b316ee.
+# v1.4 = v1.3 + the host coordinator (vps-op v3, contract of 30 Nov 2026): the host session of a set runs as
+# `VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s`, that of a check as `/usr/local/sbin/vps-op lcp read --
+# bash -s`; the bootstrap and the toolkit refuse a set outside the LCP build operation; exit 64 / 70 / 75 of the
+# coordinator are reported as such (nothing ran). The Stage 2B tooling of record (a manifest record) is 5b26437.
 #
 # REGISTRATION (verified repository behaviour): GitHub registers a workflow only when its file exists on the default
 # branch or has produced a run. Merely pushing a workflow_dispatch-only file to a new non-default branch does NOT
@@ -91,8 +95,8 @@ env:
   B30_WORKFLOW_PATH: .github/workflows/b25-stage1-inspection.yml
   # pins: the runner library, the host bootstrap and the toolkit's SHA256SUMS (which in turn pins the five toolkit files)
   B30_LIB_SHA256: 18cb41853a0c71ce962f31bac59f25f48c037a1a36ef61818464f7f9663c615f
-  B30_BOOTSTRAP_SHA256: 7f0074f07872947e48a59ae659e6d9edd79c4d78db5d8573ca610cb9e7bb7ec3
-  B30_SUMS_SHA256: 9209e74cbe7de535af0d421b22de81a2e1346b05b79d7005154a1bc366092bb1
+  B30_BOOTSTRAP_SHA256: bbd1f748de15bf3cc4528411e0d9bbc72e91c2e4c6009dccb379a32770b6670a
+  B30_SUMS_SHA256: 0372828a76d4dc2ab0d3de34f5c4b5d28886b27b37baa2a6b1ba64111a479d7b
 
 jobs:
   recovery:
@@ -307,13 +311,27 @@ jobs:
             cat .github/recovery/b30-host-bootstrap.sh
           } > "$RUNNER_TEMP/b30-stream.sh"
           rc=0
-          ssh vps 'bash -s' < "$RUNNER_TEMP/b30-stream.sh" > "$RUNNER_TEMP/b30-summary.raw" 2>/dev/null || rc=$?
+          # v1.4: the host coordinator (vps-op v3 on the shared host). A set is heavy Docker work: it runs inside the LCP
+          # build operation and waits at most 900 s on the build lock and admission (inside this job's 30 minutes); a
+          # check is read-only: logged, never blocked. These two are the only remote commands; no other coordinator variable.
+          remote='/usr/local/sbin/vps-op lcp read -- bash -s'
+          [ "$MODE" = b30_recovery_check ] || remote='VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s'
+          ssh vps "$remote" < "$RUNNER_TEMP/b30-stream.sh" > "$RUNNER_TEMP/b30-summary.raw" 2>/dev/null || rc=$?
           if ! b30_filter_summary < "$RUNNER_TEMP/b30-summary.raw" > "$RUNNER_TEMP/b30-summary.txt"; then
             echo "::error::the host returned a line outside the allow-list; nothing of it is printed"; exit 1
           fi
           cat "$RUNNER_TEMP/b30-summary.txt"
           want=SET_VERIFIED; [ "$MODE" = b30_recovery_check ] && want=CHECK_OK
-          grep -qx "B30_RUNNER_RESULT=$want" "$RUNNER_TEMP/b30-summary.txt" || { echo "::error::the host did not report B30_RUNNER_RESULT=$want (ssh exit $rc)"; exit 1; }
+          if ! grep -qx "B30_RUNNER_RESULT=$want" "$RUNNER_TEMP/b30-summary.txt"; then
+            # the bootstrap itself exits 0, 1 or 2 only: 64, 70 and 75 are the coordinator's own (nothing of the stream ran)
+            case "$rc" in
+              75) echo "::error::host coordinator busy (exit 75: another LCP operation, the build lock, admission or the protected period) — nothing was run on the host; dispatch again in a later approved window";;
+              64) echo "::error::host coordinator refused the session (exit 64: identity, nesting or usage) — nothing was run; fix the invocation before any new dispatch";;
+              70) echo "::error::host coordinator lock files are missing (exit 70) — an infrastructure problem; nothing was run; stop";;
+              *)  echo "::error::the host did not report B30_RUNNER_RESULT=$want (ssh exit $rc)";;
+            esac
+            exit 1
+          fi
           [ "$rc" = 0 ] || { echo "::error::host session exit $rc"; exit 1; }
 
       - name: Remove runner-side files (always)

@@ -13,6 +13,11 @@
 #                             B30_EXPECTED_UNREGISTERED=4 for B30_SET_PHASE=pre-copy, 0 for post-copy), one set per
 #                             approved window, no retry. v1.3: the phase arrives as a streamed constant chosen on the
 #                             runner from the typed confirmation; it is re-validated here (check mode: empty, pre-copy).
+# HOST COORDINATOR (v1.4, vps-op v3 on the shared host): the runner starts this stream as
+#   set mode:   VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s   (heavy Docker work: one build at a time)
+#   check mode: /usr/local/sbin/vps-op lcp read -- bash -s                          (read-only; logged, never blocked)
+# A set refuses here, before anything is created, unless an ANCESTOR process provably holds the host, lcp and build
+# locks (`vps-op verify lcp build`). No bypass: the coordinator's emergency bypass is never used by the runner.
 # STANDARD INPUT: this file is read by `bash -s` from the SSH session's standard input. Read one command at a time, a
 # child that inherits that stream and reads it (docker compose exec keeps standard input attached, also with -T) takes
 # the rest of this file: the shell then ends with exit 0 and no result line. Therefore (1) the whole body is one
@@ -25,6 +30,7 @@
 set -uo pipefail
 umask 077
 b30_bootstrap() {
+VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator; a fixed path (a streamed variable of this name is replaced)
 BACKUP_DIR="${BACKUP_DIR:-/opt/lead-capture-pro/backups/postgres}"   # default identical to the repository's backup script
 if [ -n "${DEPLOY_PATH:-}" ]; then export DEPLOY_PATH; else unset DEPLOY_PATH; fi
 STAMP="$(date -u +%Y%m%d-%H%M%S)"
@@ -50,6 +56,8 @@ if [ "$MODE" = b30_recovery_set ]; then
   [[ "${QUIET_START:-}" =~ $TS_RE ]] && [[ "${QUIET_END:-}" =~ $TS_RE ]] || finish REFUSED_bad_window
   [[ "${QUIET_START}" < "${QUIET_END}" ]] || finish REFUSED_bad_window
   case "${B30_SET_PHASE:-}" in pre-copy) EXP_UNREG=4;; post-copy) EXP_UNREG=0;; *) finish REFUSED_bad_set_phase;; esac
+  [ -x "$VPS_OP" ] || finish REFUSED_no_coordinator
+  "$VPS_OP" verify lcp build </dev/null >/dev/null 2>&1 || finish REFUSED_not_coordinated
 else
   [ -z "${QUIET_START:-}${QUIET_END:-}" ] || finish REFUSED_window_in_check_mode
   [ -z "${B30_SET_PHASE:-}" ] || finish REFUSED_set_phase_in_check_mode
@@ -111,7 +119,8 @@ classify_error() {
     *"no new dump"*|*"no sidecar"*|*"gzip"*|*"completion marker"*|*"sidecar mismatch"*|*"suspiciously small"*|*"unexpected dump header"*|*"checksum"*) echo dump_invalid;;
     *"fingerprint unreadable"*|*"inventory counts unreadable"*) echo db_facts;;
     *"archive failed"*|*"archive missing"*) echo archive;;      *"header scan failed"*) echo header_scan;;
-    *"set directory already exists"*) echo set_exists;;         *) echo other;;
+    *"set directory already exists"*) echo set_exists;;         *"host coordinator"*) echo coordination;;
+    *) echo other;;
   esac
 }
 num_first() { grep -oE "$2=[0-9]+" "$1" | head -1 | cut -d= -f2; }

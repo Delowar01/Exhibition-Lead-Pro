@@ -6,6 +6,7 @@
 .github/recovery/test/b30-runner.integration.test.sh
 .github/recovery/test/b30-runner.test.sh
 .github/recovery/test/stub/docker
+.github/recovery/test/stub/vps-op
 .github/recovery/toolkit/README.md
 .github/recovery/toolkit/SHA256SUMS
 .github/recovery/toolkit/b30-backup-set.sh
