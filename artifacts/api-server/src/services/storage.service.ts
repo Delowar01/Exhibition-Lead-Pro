@@ -105,7 +105,7 @@ import { isNativeHandle, legacyLocation, mirrorLocation } from "../storage/legac
 import { bump, storageCounters } from "../storage/metrics.js";
 import { getLegacyDriver, getMirrorDriver, getPrimaryDriver, storageConfigured, storageMode } from "../storage/registry.js";
 import { sanitizeStorageError } from "../storage/log-safety.js";
-import { VerifyingStream, needsVerification } from "../storage/verify.js";
+import { VerifyingStream } from "../storage/verify.js";
 import { getQueue } from "../lib/jobs/queue.js";
 
 export { isNativeHandle, legacyLocation } from "../storage/legacy.js";
@@ -997,11 +997,17 @@ export async function locateCopies(row: StorageObjectRow): Promise<LocatedCopy[]
  * natively written GCS object) is verified against the inventory size / digest
  * while it streams; the filesystem driver authenticates its own envelope. A
  * row with no stored digest (pre-B25 legacy object not yet copied + verified)
- * streams on provider-level integrity only.
+ * streams on provider-level integrity only — but EVERY bucket copy still goes
+ * through the verifier, which holds back its final chunk until the provider
+ * stream has ended cleanly: the SDK checks a download (crc32c / md5) only after
+ * its last byte, so without the hold-back a corrupted copy of such a row reached
+ * the client complete (all Content-Length bytes) before the failure arrived; now
+ * it can only end as a truncated transfer. Cost: one chunk (≤ 64 KiB) held and
+ * one chunk interval of first-byte latency.
  */
 function verifiedStream(row: StorageObjectRow, copy: LocatedCopy, source: Readable): Readable {
   const expected = { sizeBytes: row.sizeBytes, sha256: row.sha256 };
-  if (copy.driver.kind !== "gcs" || !needsVerification(expected)) return source;
+  if (copy.driver.kind !== "gcs") return source;
   const verifier = new VerifyingStream(expected);
   // Registered BEFORE any consumer: counted and logged synchronously with the
   // stream error, so a mismatch is observable the moment the consumer fails.

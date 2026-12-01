@@ -2,16 +2,19 @@
 // driver talks to the loopback stand-in (helpers/gcs-emulator.mjs) with the provider's integrity headers, so the
 // SDK's own end-of-download validation runs. Companion of b25-gcs-sdk-integrity.test.ts (driver level).
 //
-// routes/files.ts opens the object, then awaits its file-name lookup (a database query) before pipeline() attaches.
-// A row without a stored size / digest (the shape migrate-storage --copy registers before the copy is verified, and
-// keeps when the copy fails) is streamed without the VerifyingStream, so the route holds the driver's stream itself.
-// The "window" scenario makes the timing deterministic: the stand-in holds the object's metadata answer until the
-// test has locked document_versions (the file-name lookup's table) — the lock is taken after the route's live-
-// association check, which runs before the object is opened — then the whole small corrupted download and its
-// failed validation land while the route waits for the lock. Before the driver fix that terminated the API process.
+// routes/files.ts used to open the object and then await its file-name lookup (a database query) before pipeline()
+// attached; a row without a stored size / digest (the shape migrate-storage --copy registers before the copy is
+// verified, and keeps when the copy fails) was streamed raw. The "window" scenario makes the timing deterministic:
+// the stand-in holds the object's metadata answer until the test has locked document_versions, then the whole small
+// corrupted download and its failed validation land at once. With the route and driver as they were, the file-name
+// lookup waited for the lock with the failed stream unowned and the API process terminated. Now the route resolves
+// the file name before it opens the object, the driver owns its stream's error, and every GCS-served copy passes
+// through the VerifyingStream, which releases the final chunk only after the SDK's own validation passed — so an
+// unverified corrupted row can no longer reach the client as a complete 200 either.
 //
-// Enable with B25_GCS_INTEGRITY_HTTP_PROOF=1 (DATABASE_URL + SESSION_SECRET exported, a LOCAL database). Optional
-// fixed ports: B25_GCS_INTEGRITY_API_PORT / B25_GCS_INTEGRITY_EMU_PORT. No credentials, no network beyond 127.0.0.1.
+// Enable with B25_GCS_INTEGRITY_HTTP_PROOF=1 and a LOCAL database in DATABASE_URL (+ SESSION_SECRET); without both it
+// is skipped. Optional fixed ports: B25_GCS_INTEGRITY_API_PORT / B25_GCS_INTEGRITY_EMU_PORT. No credentials, no
+// network beyond 127.0.0.1.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -21,10 +24,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { db, companiesTable, subscriptionsTable, usersTable, sessionsTable, storageObjectsTable, documentsTable, documentVersionsTable, auditLogsTable, loginAttemptsTable } from "@workspace/db";
-import { hashPassword } from "../src/lib/auth.js";
+import type * as DbModule from "@workspace/db";
 
-const enabled = process.env.B25_GCS_INTEGRITY_HTTP_PROOF === "1";
+// the database module and the API's auth helper are imported only when enabled: both need the environment
+const enabled = process.env.B25_GCS_INTEGRITY_HTTP_PROOF === "1" && !!process.env.DATABASE_URL;
+let dbm: typeof DbModule;
 const here = path.dirname(fileURLToPath(import.meta.url));
 const helpers = path.join(here, "helpers");
 const pkg = path.join(here, "..");
@@ -99,6 +103,7 @@ async function until(cond: (s: Stats) => boolean, boundMs = 10_000): Promise<boo
  * digest (a migrated or natively written copy), otherwise both are unknown (registered, copy not verified yet).
  */
 async function seedObject(behaviour: string, verified: boolean) {
+  const { db, documentsTable, documentVersionsTable, storageObjectsTable } = dbm;
   const id = crypto.randomUUID();
   const reference = `/objects/uploads/${id}`;
   const name = `tenants/${companyId}/documents/${id}-${behaviour}-row`;
@@ -113,6 +118,9 @@ async function seedObject(behaviour: string, verified: boolean) {
 
 beforeAll(async () => {
   if (!enabled) return;
+  dbm = await import("@workspace/db");
+  const { hashPassword } = await import("../src/lib/auth.js");
+  const { db, companiesTable, subscriptionsTable, usersTable } = dbm;
   emuPort = Number(process.env.B25_GCS_INTEGRITY_EMU_PORT) || (await freePort());
   apiPort = Number(process.env.B25_GCS_INTEGRITY_API_PORT) || (await freePort());
   emulator = spawn(process.execPath, [path.join(helpers, "gcs-emulator.mjs")], { env: { ...process.env, EMU_PORT: String(emuPort), EMU_ROW_ID: "row" }, stdio: ["ignore", "pipe", "pipe"] });
@@ -153,6 +161,7 @@ afterAll(async () => {
   emulator?.kill();
   if (api && api.exitCode === null) await Promise.race([once(api, "close"), sleep(5000)]);
   if (companyId) {
+    const { db, documentVersionsTable, documentsTable, storageObjectsTable, auditLogsTable, usersTable, sessionsTable, loginAttemptsTable, subscriptionsTable, companiesTable } = dbm;
     await db.delete(documentVersionsTable).where(eq(documentVersionsTable.companyId, companyId));
     await db.delete(documentsTable).where(eq(documentsTable.companyId, companyId));
     await db.delete(storageObjectsTable).where(eq(storageObjectsTable.companyId, companyId));
@@ -174,7 +183,8 @@ run(`GCS SDK download validation — HTTP route proof: GET /api/files/:id throug
     expect(apiLog).not.toMatch(/Unhandled 'error' event|Emitted 'error' event|triggerUncaughtException/);
   };
 
-  it("window: the corrupted download of an unverified row fails while the route awaits its file-name lookup — the API process survives, the client gets no file, and the API serves the next request", async () => {
+  it("window: the corrupted download of an unverified row fails the moment the object is opened (file-name lookup held) — the API process survives, the client gets no file, and the API serves the next request", async () => {
+    const { db } = dbm;
     const { id, name } = await seedObject("holdmeta-small-sdkcorrupt", false);
     const pending = request("GET", `/api/files/${id}`);
     expect(await until((s) => (s.metadata[name] ?? 0) >= 1)).toBe(true); // the route is inside openObject (metadata held)
@@ -200,10 +210,11 @@ run(`GCS SDK download validation — HTTP route proof: GET /api/files/:id throug
     await alive();
   }, 30_000);
 
-  it("an unverified row whose provider copy is corrupted, the route already streaming when the provider answers: the API survives (what the client receives is recorded, not asserted: the SDK reports the mismatch only after the last byte)", async () => {
+  it("an unverified row whose provider copy is corrupted, the route already streaming when the provider answers: the SDK reports the mismatch only after the last byte, and the final chunk is withheld until then — a truncated transfer, never a complete 200; the API survives", async () => {
     const { id } = await seedObject("late-small-sdkcorrupt", false);
     const r = await request("GET", `/api/files/${id}`);
-    console.log(`[unverified corrupted, ordinary timing] status=${r.status} content-length=${r.contentLength ?? "-"} bytes=${r.bytes} ended=${r.ended} error=${r.error ?? "-"} sha_is_stored=${r.sha === SMALL_SHA}`);
+    expect(r.ended && r.status === 200 && r.bytes === SMALL.length).toBe(false);
+    expect(r.bytes).toBeLessThan(SMALL.length);
     expect(r.sha).not.toBe(SMALL_SHA);
     await alive();
   }, 30_000);
