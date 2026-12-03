@@ -25,6 +25,9 @@
 #       YAML library (review D-09) and a missing value fails.
 #   S8  backup-postgres.sh takes no vps-op lock (a fail-fast project lock could skip
 #       the nightly backup while a deploy runs)
+#   S9  deploy-vps.sh: on_stop waits for the stopped step through stop_wait (bounded poll of
+#       /proc), and neither on_stop nor stop_wait calls bash's `wait` builtin (it was seen
+#       to block for ever after the step had ended, with the coordinator's locks held)
 # Scope: .github/workflows, docker (except docker/scripts/test), ops, scripts, and
 # every --kit directory given (sealed kits are checked, never edited).
 # =============================================================================
@@ -124,6 +127,16 @@ grep -qE '^ *255\) .*UNKNOWN' <<<"$step" && ok "S7 exit 255 says the outcome is 
 
 # S8
 grep -qE 'vps-op|VPS_OP_' "$ROOT/docker/scripts/backup-postgres.sh" && bad "S8 backup-postgres.sh must not take a vps-op lock" || ok "S8 backup-postgres.sh takes no vps-op lock"
+
+# S9 — function bodies read without executing anything; comment text ignored (a '#' at a word start)
+fbody() { awk -v n="$1" '$0 ~ ("^" n "\\(\\) *\\{") {f=1} f {print} f && /^}/ {exit}' "$DEPLOY" | sed -E 's/(^|[[:space:]])#.*$//'; }
+calls_wait() { grep -qE '(^|[;&|({!]|[[:space:]](then|do|else))[[:space:]]*((builtin|command|eval)[[:space:]]+)*wait([[:space:]]|;|$)' <<<"$1"; }
+os="$(fbody on_stop)"; sw="$(fbody stop_wait)"
+if [ -z "$os" ] || [ -z "$sw" ]; then bad "S9 on_stop / stop_wait not found in deploy-vps.sh"
+elif ! grep -qE '^[[:space:]]*stop_wait "\$STEP_PID"' <<<"$os"; then bad "S9 on_stop does not wait for the step through stop_wait"
+elif ! grep -q 'STOP_WAIT_S' <<<"$sw"; then bad "S9 stop_wait is not bounded by STOP_WAIT_S"
+elif calls_wait "$os" || calls_wait "$sw"; then bad "S9 on_stop / stop_wait call bash's wait builtin" "$(calls_wait "$os" && echo on_stop) $(calls_wait "$sw" && echo stop_wait)"
+else ok "S9 on_stop waits for the step through stop_wait (bounded /proc poll); neither calls bash's wait builtin"; fi
 
 echo; echo "vps-op static checks: $pass passed, $failn failed (nothing executed)"
 [ "$failn" = 0 ]

@@ -198,13 +198,34 @@ step_failed() {  # <description> <exit status>
 }
 
 ROLLING_BACK=0
+# stop_wait <pid>: on_stop waits for a stopped child without bash's `wait`
+# builtin. In tests, `wait` there sometimes blocked for ever although the step
+# had already ended (mostly when the step and this script were signalled at the
+# same time), and the coordinator's locks stayed held. /proc is polled instead;
+# a zombie counts as ended. Bounded by the step's KILL bound (GNU timeout also
+# arms --kill-after when it is signalled itself) plus 5 s. STOP_WAIT_S is
+# T_KILL in whole seconds, rounded up (N[.N][s|m|h|d]); any other value: 60.
+STOP_WAIT_S=60
+if [[ "$T_KILL" =~ ^([0-9]{1,6})(\.([0-9]{0,6})[0-9]*)?([smhd]?)$ ]]; then
+  STOP_WAIT_F="${BASH_REMATCH[3]-}000000"
+  case "${BASH_REMATCH[4]-}" in m) STOP_WAIT_S=60;; h) STOP_WAIT_S=3600;; d) STOP_WAIT_S=86400;; *) STOP_WAIT_S=1;; esac
+  STOP_WAIT_S=$(( ((10#${BASH_REMATCH[1]} * 1000000 + 10#${STOP_WAIT_F:0:6}) * STOP_WAIT_S + 999999) / 1000000 ))
+fi
+stop_wait() {  # <pid>
+  local n=0 st
+  while [ "$n" -lt $(( (STOP_WAIT_S + 5) * 4 )) ]; do
+    { IFS= read -r st < "/proc/$1/stat"; } 2>/dev/null || return 0   # ended and reaped
+    st="${st##*) }"; case "${st%% *}" in Z|X) return 0;; esac         # ended, not yet reaped
+    sleep 0.25; n=$((n + 1))
+  done
+}
 on_stop() {  # <signal> <exit status>
   trap '' INT TERM HUP
   set +e
   echo "[deploy] ERROR: stop requested ($1) at stage '$STAGE' — stopping the running step" >&2
   if [ -n "$STEP_PID" ]; then
     kill -TERM -- "-$STEP_PID" 2>/dev/null; kill -TERM "$STEP_PID" 2>/dev/null
-    wait "$STEP_PID" 2>/dev/null          # timeout escalates to KILL after T_KILL
+    stop_wait "$STEP_PID"                 # timeout escalates to KILL after T_KILL
   fi
   # A stop in the instant between starting a step and recording its pid
   # (review RR-02): stop every other child of this shell, and wait for it —
@@ -212,7 +233,7 @@ on_stop() {  # <signal> <exit status>
   local kid
   if command -v pgrep >/dev/null 2>&1; then
     for kid in $(pgrep -P $$ 2>/dev/null); do [ "$kid" = "$TEE_PID" ] && continue; kill -TERM -- "-$kid" 2>/dev/null; kill -TERM "$kid" 2>/dev/null; done
-    for kid in $(pgrep -P $$ 2>/dev/null); do [ "$kid" = "$TEE_PID" ] && continue; wait "$kid" 2>/dev/null; done
+    for kid in $(pgrep -P $$ 2>/dev/null); do [ "$kid" = "$TEE_PID" ] && continue; stop_wait "$kid"; done
   fi
   if [ "$ROLLING_BACK" = 1 ]; then
     STACK_UNKNOWN="the stop came during the automatic rollback to $PREV_GOOD"

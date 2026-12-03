@@ -61,6 +61,9 @@ mutpy "M24 an extra unbounded fetch after the bounded one (review R14)" $W \
   "s=s.replace('timeout 5m git fetch --quiet origin develop;', 'timeout 5m git fetch --quiet origin develop; git -c core.hooksPath=/tmp fetch --quiet origin develop;', 1)"
 mutpy "M25 the deploy also run a second time, not exec'd (review R15)" $W \
   "s=s.replace('exec bash docker/scripts/deploy-vps.sh', 'exec bash docker/scripts/deploy-vps.sh '+chr(39)+'\$GITHUB_SHA'+chr(39)+' develop; true; bash docker/scripts/deploy-vps.sh', 1)"
+mut "M26 on_stop waits for the step with bash's wait builtin again" $D 's/^    stop_wait "\$STEP_PID" /    wait "$STEP_PID" 2>\/dev\/null /'
+mut "M26b stop_wait itself calls 'command wait'"           $D 's/^  local n=0 st$/  local n=0 st; command wait "$1" 2>\/dev\/null/'
+mut "M26c the other-children loop waits with bash's wait"  $D 's/continue; stop_wait "\$kid"; done/continue; wait "$kid" 2>\/dev\/null; done/'
 mut "M18 the CI fetch unbounded"                            $W 's#timeout 5m git fetch --quiet origin develop#git fetch --quiet origin develop#'
 mut "M19 the deploy not exec'd (a stop would not reach it)"  $W 's#exec bash docker/scripts/deploy-vps.sh#bash docker/scripts/deploy-vps.sh#'
 mut "M20 the deploy job's timeout removed (the verify job keeps its own)" $W '/^    timeout-minutes: 55$/d'

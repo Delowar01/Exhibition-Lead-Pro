@@ -172,12 +172,14 @@ The review's F-21 bypass is closed.
   aimed at the script, or at its process group, would not reach it. Each step therefore runs as a background job
   whose pid the script keeps. On INT/TERM/HUP the script forwards the stop to the step's group and to any other
   child it has (a stop can land before a step's pid is recorded), never to the log writer. It waits for the step
-  (timeout escalates to KILL after 60 s) and then exits 130/143/129.
+  (timeout escalates to KILL after 60 s) by polling `/proc`, never with bash's `wait` builtin, which was seen to
+  block for ever after the step had ended (most often when the step and the script are signalled at once), and
+  then exits 130/143/129. That wait is bounded by the kill bound plus 5 s.
 * **Exit is bounded.** While a redirected step runs (`… > file`, `… >&2`), bash keeps a saved copy of the log pipe,
   and a stop exits inside that redirection. The exit handler therefore closes every descriptor that still leads
   into the log pipe, so the log writer ends at once with the log complete, and waits for it at most 5 s more. A
-  stopped run ends within the step's kill bound plus about 5 s. The coordinator's locks are held until then, and
-  never longer.
+  stopped run ends within the step's kill bound plus about 5 s (10 s at most). The coordinator's locks are held
+  until then, and never longer.
 * **What a stop leaves behind:**
   - before the stack stage (preconditions, fetch, checkout, builds, the one-off checks): HEAD is restored to
     `current-deploy.sha`. Nothing running was touched. After a build, the `:latest` image tags may already
@@ -283,15 +285,16 @@ The review's F-21 bypass is closed.
 
 | Suite | What it covers | Total when written |
 | --- | --- | --- |
-| `docker/scripts/test/vps-op-static.check.sh` (runs in CI) | guard bytes and identity, line 3, no bypass / tuning variables, the remote command byte-identical to a pinned template (from the run text without comments), the job timeout without a YAML library | 19 |
-| `docker/scripts/test/vps-op-static.check.test.sh` | 33 mutations, each must fail the checker | 33 |
-| `docker/scripts/test/vps-op-v3.test.sh` | G (guard and contract probes), F (bounded steps), P (lost session, host log), W (the workflow's own run block), S (stops under **both** stop models of the double, including stops during redirected steps; the pid race; fetch bound; early failures; `set -e` exits; a failed rollback), X (contract example 2, for comparison), R (v2 models, breaker, v2.1 candidate), B (backup vs deploy), L (through the wrapper) | 104 |
+| `docker/scripts/test/vps-op-static.check.sh` (runs in CI) | guard bytes and identity, line 3, no bypass / tuning variables, the remote command byte-identical to a pinned template (from the run text without comments), the job timeout without a YAML library, on_stop without bash's `wait` (S9) | 20 |
+| `docker/scripts/test/vps-op-static.check.test.sh` | 36 mutations, each must fail the checker | 36 |
+| `docker/scripts/test/vps-op-v3.test.sh` | G (guard and contract probes), F (bounded steps), P (lost session, host log), W (the workflow's own run block), S (stops under **both** stop models of the double, including stops during redirected steps; the pid race; fetch bound; early failures; `set -e` exits; a failed rollback; S14 a stop stress under a third, children-first model), X (contract example 2, for comparison), R (v2 models, breaker, v2.1 candidate), B (backup vs deploy), L (through the wrapper) | 106 |
 | `ops/host/test/lcp-compose.test.sh` | the wrapper's allow-list, pinning, env snapshot, raw env_file check and policy, including the reviews' probes | 73 |
 
 Proven only against the double's models (not against the real coordinator): the lock, admission, protected-period
 and nesting outcomes (G2–G14, W2–W7, B1–B3, R1–R6) and the stop cases (G10, S1–S4, S8, S9: the step is stopped
-and the coordinator ends promptly, under both the group and the direct-child stop model). Independent of the
-coordinator model, given that the guard passes: F, P, G15–G17, W1/W8, S5/S6, S10–S13, L and the static checks.
+and the coordinator ends promptly, under both the group and the direct-child stop model; S14: repeated stops under
+the children-first model). Independent of the coordinator model, given that the guard passes: F, P, G15–G17,
+W1/W8, S5/S6, S10–S13, L and the static checks.
 
 **Host acceptance checklist** (an authorized window, as `leadpro`, harmless probe bodies only; never the real
 deploy body; **never `integrate_guard.sh test` with v3**). Record every output, failed ones included.

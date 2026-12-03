@@ -16,7 +16,9 @@
 #   protected-period tests deterministic; VPS_OP_DOUBLE_WAIT_CAP_S caps the waits.
 # * Stop requests are tested under BOTH stop models of the double (VPS_OP_DOUBLE_STOP=
 #   group: the whole process group of the command is signalled, the default; child: only
-#   the direct child) — the real behaviour is host test H-04b.
+#   the direct child) — the real behaviour is host test H-04b. S14 adds a stop stress under
+#   children-first (the command's children, then the command — a v3 r2 build operation's order).
+#   LCP_TEST_STOP_STRESS_N sets its stops per path (default 12).
 #   bash docker/scripts/test/vps-op-v3.test.sh
 # =============================================================================
 set -uo pipefail
@@ -281,6 +283,18 @@ for m in group child; do   # review RR-01: a stop while a REDIRECTED step runs (
   tv "S9 [$m] TERM during a rollback build (>&2): ends within 15 s, step stopped, locks free, exit 143, the stack state reported as unknown (never 'settled')" \
      "yes 1 gone free 143 1 0" "$VP_ENDED $([ "$VP_END_S" -le 15 ] && echo 1) $STEP_AT_EXIT $LOCKS_AFTER $RC $(grep -c 'STACK STATE UNKNOWN' <<<"$OUT") $(grep -c '(settled)' <<<"$OUT")"
 done
+# S14 stop stress: the step and the script are signalled almost at once (children-first). With bash's `wait` in
+# on_stop, about a third of these stops left the script blocked for ever after the step had ended, with the locks held.
+SN="${LCP_TEST_STOP_STRESS_N:-12}"
+for how in manual ci; do
+  hung=0; wrong=0
+  for _ in $(seq 1 "$SN"); do
+    reset; stop_run "$how" children-first 'sleep 3017' STUB_HANG_BUILD_SHA="$C2"
+    if [ "$VP_ENDED" = no ]; then hung=$((hung + 1)); elif [ "$STEP_AT_EXIT $LOCKS_AFTER $RC" != "gone free 143" ]; then wrong=$((wrong + 1)); fi
+  done
+  tv "S14 [$how] $SN TERM stops during a hung build (children-first): none still running 20 s after the stop; each ended with the step gone, locks free, exit 143" \
+     "0 0" "$hung $wrong"
+done
 reset; dep STUB_FAIL_CHECKOUT_SHA="$C2"
 tv "S10 a 'set -e' exit (the script's own checkout fails) still ends with the final-state line (review RR-04)" "1 1" "$RC $(grep -c '^\[deploy\] final state' <<<"$OUT")"
 reset; dep STUB_UNHEALTHY_ALL=1
@@ -289,9 +303,9 @@ t  "S12 ROLLING_BACK=1 is set before the rollback's checkout of the previous com
 # RR-02: a stop in the instant before the step's pid is recorded — on_stop must still stop the step, and never the logger.
 { echo '#!/bin/bash'; echo 'set -euo pipefail'
   echo "APP_DIR='$T/app' STATE_DIR='$T/env' PREV_GOOD='$C1' SHA='$C2' STAGE=images ROLLING_BACK=0 STEP_PID='' FINAL_PRINTED=0 STACK_UNKNOWN=''"
-  echo "HEALTH_URL='http://127.0.0.1:18080' DEPLOY_LOG='$T/h.log'   # the variables the extracted functions use"
+  echo "HEALTH_URL='http://127.0.0.1:18080' DEPLOY_LOG='$T/h.log' STOP_WAIT_S=60   # the variables the extracted functions use"
   echo "exec > >(trap '' INT TERM HUP; exec tee -a '$T/h.log' /dev/null) 2>&1; TEE_PID=\$!"
-  awk '/^(final_state|restore_head|on_stop)\(\) *\{/{f=1} f{print} f && /^}/{f=0}' "$DEPLOY"
+  awk '/^(final_state|restore_head|stop_wait|on_stop)\(\) *\{/{f=1} f{print} f && /^}/{f=0}' "$DEPLOY"
   echo "trap 'on_stop TERM 143' TERM"
   echo "timeout 60 sleep 3016 &      # a running step whose pid was NOT recorded in STEP_PID"
   echo "echo ready > '$T/h.ready'; while :; do sleep 0.2; done"; } > "$T/harness.sh"

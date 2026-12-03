@@ -30,7 +30,9 @@
 # NOW (HH:MM clock), BACKUP_LOCK (LCP backup lock file), POLL_S, JOURNAL, DEPTH_LIMIT,
 # STOP=group|child (how a stop reaches the command: group = the command runs in its own
 # process group and INT/TERM/HUP signal that whole group, the default; child = only the direct
-# child is signalled — the two plausible readings of §9; the real behaviour is host test H-04b),
+# child is signalled — the two plausible readings of §9; the real behaviour is host test H-04b;
+# children-first = the command's own children are signalled, then the command: the order of a v3 r2
+# build operation, which reaches the step and the script almost at once),
 # WAIT_CAP_S (caps every wait, so a test of the CI command's fixed 900 s does not take 900 s).
 # =============================================================================
 set -u
@@ -129,6 +131,10 @@ run_child() {  # the command as a child, lock descriptors closed, stdin kept; IN
     "$@" 0<&0 197>&- 198>&- 199>&- &
     CPID=$!
     trap 'kill -TERM "$CPID" 2>/dev/null' INT TERM HUP
+  elif [ "$STOP_MODEL" = children-first ]; then
+    "$@" 0<&0 197>&- 198>&- 199>&- &
+    CPID=$!
+    trap 'pkill -TERM -P "$CPID" 2>/dev/null; kill -TERM "$CPID" 2>/dev/null' INT TERM HUP
   else   # group: own process group (setsid), the stop goes to the whole group
     setsid "$@" 0<&0 197>&- 198>&- 199>&- &
     CPID=$!
