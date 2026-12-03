@@ -191,6 +191,16 @@ cost allowances sized for Gemini are reached that much sooner. Therefore: `0042`
 then the deployment without a Claude key, then the owner saves an explicit policy
 (model per provider, spending limits), and only then is the key configured.
 
+**Restricted acceptance mode (release that contains it).** Without it, any key — Gemini or
+Claude — serves every company the moment it is installed. With it, the activation order
+is: (1) save restricted acceptance mode **on**, with the allow-list holding only the
+synthetic acceptance company (or empty), together with the explicit policy above —
+before **any** key; (2) install the key; (3) live acceptance on the listed company only;
+(4) widen the list company by company, each addition confirmed; (5) lift the restriction
+last, by an owner decision. Every step is a Settings save (confirmed, audited, no
+restart); the procedure is `docs/AI_PROVIDER_OPERATIONS.md` §2a. A rollback to a release
+without the mode ignores it — disable the providers or remove the keys first.
+
 ### 4.3 Merge and retarget order
 
 Every push to `develop` deploys. Each wave is one fast-forward push of an existing commit;

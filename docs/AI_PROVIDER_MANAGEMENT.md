@@ -33,6 +33,7 @@ that fallback.
 | Monthly spending limit, per provider | US dollars per calendar month across the whole platform; empty = no limit (§6.3). |
 | Alert threshold | Platform owners are notified at this share of a limit, and again when it is reached. |
 | Company overrides | Pin a company to one provider (optionally one of its models). |
+| Restricted acceptance mode + allow-list | While on, AI serves **only** the listed companies — every provider, every feature; every other company is refused (§5a). Off while nothing has been saved. |
 
 Shown, read-only, per provider: whether a key is on the server and what the provider last
 said about it (§11), the model price, and month-to-date requests, failures, requests served
@@ -48,6 +49,8 @@ Gemini key keeps running on Gemini exactly as before until a Claude key is confi
 ```
 feature function (extractCardData, scoreLead, composeEmail, …)        lib/ai.ts
   └─ callJson / callJsonWithMeta — the ONE execution seam
+       0. restricted acceptance mode — company not on the allow-list
+          → 403 AI_TENANT_NOT_AUTHORIZED                    services/platform-ai.service.ts
        1. AI rate limit
        2. tenant gates (enabled, feature flag)              services/ai.service.ts
           → resolve the provider chain                      services/platform-ai.service.ts
@@ -146,6 +149,51 @@ code or NFC."* instead of *"could not read the card, retake the photo"*. This in
 provider **timeout**, which used to answer 502 with the retake message. The failed scan
 and its image are kept, so **Reprocess OCR** recovers it later. Manual, QR and NFC
 capture do not use AI and are not affected by any provider state.
+
+## 5a. Restricted acceptance mode (who may use AI at all)
+
+Two fields of the policy: `acceptanceRestricted` (boolean) and `allowedCompanyIds`
+(existing companies, each once, at most 200). Stored in the same `platform_settings`
+document — **no schema change**. While the mode is on:
+
+- The **first** gate of the execution seam (`platformAi.assertTenantAuthorized`, step 0
+  above) refuses a request whose company is not on the list — and a request without a
+  company — with `403 AI_TENANT_NOT_AUTHORIZED`, *"AI is not enabled for your organization
+  yet."* It runs before the rate limiter, the tenant gates, provider resolution, the
+  duplicate cache, the platform spending limit, the budget reservation, the provider and
+  its fallback, for every feature and every provider (the test provider included). Nothing
+  is counted, reserved, called or billed, and no ledger row is written. One WARN log line
+  carries the feature, the company id and the code — never the list or a name.
+- Callers keep their existing handling of a 403 from the seam: card capture answers 403
+  (with the capture sentence; the scan row is marked failed and its quota released, as for
+  `AI_DISABLED`); enrichment, scan re-scoring and the Sales Copilot answer 403 (the Copilot
+  stores no "unavailable" draft for it); insights, workflow, executive summaries and the
+  Assistant return their deterministic result (200, `source: "deterministic"`); background
+  lead scoring is skipped (logged at INFO, no score written, nothing retried); queued
+  batches record the entity as failed once (`maxAttempts` 1).
+- `GET /ai/health` tells a company about itself only: `configured: false`,
+  `status: "not_authorized"`. The list is visible to the Platform Owner only
+  (`GET /platform/ai/providers` → `policy.acceptanceRestricted`, `policy.allowedCompanies`).
+- The Platform Owner firewall is unchanged: tenant AI routes stay closed to platform
+  operators whatever the list says.
+
+**Saving.** Every change of the mode or the list needs the confirmation (409
+`AI_POLICY_CONFIRMATION_REQUIRED` with what it does, in both directions — restricting
+refuses companies, widening and lifting let them spend); an empty list with the mode on
+is announced like disabling both providers. A company added to the list must exist
+(`POLICY_ALLOWED_COMPANY_UNKNOWN`); one listed before and deleted since is dropped by the
+next save and named in its audit row (`droppedAllowedCompanies`). Both fields may be left
+out of a save and are then **kept** as stored, so a client that predates the mode cannot
+lift it; lifting it is an explicit `acceptanceRestricted: false`.
+
+**Reading.** A document saved before the mode existed reads as unrestricted (backward
+compatible). A stored flag that is present but not a boolean reads as **on**, and list
+entries that are not company ids are dropped: a damaged document can only narrow who is
+served. If the policy cannot be read and none is cached, AI fails closed (503).
+
+**Limits.** The policy is cached per process for 10 s, so another API process applies a
+change within that time (the process that saved it at once). A release without the mode
+ignores the fields — rolling back to one while keys are installed serves every company.
 
 ## 6. Accounting
 
@@ -289,6 +337,7 @@ changes behaviour.
 | `503 AI_PROVIDER_UNAVAILABLE` | Card reading: the provider (and the fallback where allowed) did not answer, rejected the key, or its account is stopped. | "AI card reading is temporarily unavailable. You can still add the contact manually, or capture it by QR code or NFC." |
 | `503 AI_PLATFORM_LIMIT_REACHED` | The provider's monthly platform limit is reached. | "AI is not available right now: the platform's monthly AI spending limit has been reached." — on the capture paths followed by "You can still add contacts manually, by QR code or by NFC." |
 | `503 AI_MODEL_UNPRICED` | §6.4 | "AI is not available right now. Please contact your administrator." |
+| `403 AI_TENANT_NOT_AUTHORIZED` | Restricted acceptance mode is on and the company is not on the allow-list (§5a). Nothing reserved, called or recorded. | "AI is not enabled for your organization yet." — on the capture paths followed by "You can still add contacts manually, by QR code or by NFC." Web: a plain notice ("AI is not enabled yet"). Mobile: `capture.errAiNotAuthorized`, `assistant.sendFailedNotAuthorized`, the pre-scan notice `capture.aiNotAuthorized*` and `sync.problem.aiNotAuthorized`, in English and Arabic. |
 | `429 AI_BUDGET_EXCEEDED`, `429 AI_RATE_LIMITED`, `403 AI_DISABLED`, `403 AI_FEATURE_DISABLED` | Unchanged | Unchanged |
 | `502` | Card reading failed for another reason (refusal, rejected request, unusable answer) | "Could not read the card. Please retake the photo." (existing) |
 
@@ -400,6 +449,10 @@ All local, on synthetic data, with mocked or simulated providers. No billable ca
 | `api-server/test/unit-ai-production-gating.test.ts` (5) | With the test engine disabled as in production: no test provider, no test model in any catalog, a stored test model ignored, a `stub-…` model name routed to the real adapter. |
 | `api-server/test/ai-provider-management.test.ts` (53) | Live local API: access control, validation, confirmation, versioning, concurrency, audit, stale overrides; Claude and Gemini each serving; switching without a restart; both enable / disable states; overrides; every fallback and non-fallback case with ledger rows; budgets and limits across attempts; alerts; holds released; unpriced model; every feature family on each provider; provenance after a fallback; durability across processes. |
 | `web-app/src/lib/ai-providers.test.ts` (18) | Exact limit conversion, dirty rule, wording of every state, refused-save handling. |
+| `api-server/test/unit-ai-tenant-allowlist.test.ts` (26) | Restricted acceptance mode: the rule, tolerant read (narrow only), strict save and "kept when left out", confirmations, existing companies, audit; the seam refuses an unlisted company for every feature before rate limit, gates, dedup, limits, reservation, provider and fallback, with no ledger row; fail closed when the policy is unreadable; logging. |
+| `api-server/test/ai-tenant-allowlist.test.ts` (18) | Live local API: RBAC, confirmation, audit, 409 stale version, validation; listed company served, other refused on scan, enrichment, Copilot, insights, workflow, executive, Assistant, background scoring and a Copilot batch; no ledger row or reservation; fallback never reached; rate window not consumed; narrowing, empty list, lifting; cross-tenant 404; Platform Owner firewall. |
+| `web-app/src/lib/ai-allowlist.test.ts`, `src/components/platform/access-card.test.tsx` | The allow-list form ⇄ policy, dirty rule, wording; the card rendered; the calm notice for `AI_TENANT_NOT_AUTHORIZED`. |
+| `mobile/lib/ai-not-authorized.test.ts` | The new code on every screen (capture, scan actions, Assistant, sync, pre-scan notice), EN and AR. |
 | `web-app/e2e/zj-ai-providers.spec.ts` (17) | The page end to end: readiness, prices, save, reload, every confirmation, limits, usage, overrides, conflict, failed refresh, read-only storage state, tenant page, access, desktop / tablet / phone / dark. |
 | `mobile/lib/scan-error.test.ts`, `no-bundled-secrets.test.ts` | New code mapping in EN and AR; no AI key, SDK or endpoint in the app. |
 
