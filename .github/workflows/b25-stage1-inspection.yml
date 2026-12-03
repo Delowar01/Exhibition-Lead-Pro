@@ -1,5 +1,5 @@
 # =============================================================================
-# B30 RECOVERY RUNNER (ops/b30-recovery-runner-096d7506) — hosted execution of the REVIEWED recovery toolkit (v1.4)
+# B30 RECOVERY RUNNER (ops/b30-recovery-runner-096d7506) — hosted execution of the REVIEWED recovery toolkit (v1.5)
 #
 # v1.3 = the runner of ops/b30-recovery-runner (2b316ee) + the A3 restore correction (3225ce2), re-pinned to the deployed
 # product cd08c733 (schema fingerprint fae275ef; migrate image cardscanner/migrate:b25-stage2b-cd08c733ee0d, label
@@ -9,6 +9,11 @@
 # `VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s`, that of a check as `/usr/local/sbin/vps-op lcp read --
 # bash -s`; the bootstrap and the toolkit refuse a set outside the LCP build operation; exit 64 / 70 / 75 of the
 # coordinator are reported as such (nothing ran). The Stage 2B tooling of record (a manifest record) is 5b26437.
+# v1.5 = v1.4 + the coordinator kind of the vps-op integration specification (B30 runner = light): the host session of a
+# set runs as `/usr/local/sbin/vps-op lcp light -- bash -s` (pg_dump and tar, no image build: no build lock, no
+# admission; another LCP operation gives 75 at once); a check stays `/usr/local/sbin/vps-op lcp read -- bash -s`. The
+# bootstrap and the toolkit prove the operation with `vps-op verify lcp light` (an LCP build operation satisfies it
+# too). No coordinator variable is set.
 #
 # REGISTRATION (verified repository behaviour): GitHub registers a workflow only when its file exists on the default
 # branch or has produced a run. Merely pushing a workflow_dispatch-only file to a new non-default branch does NOT
@@ -95,8 +100,8 @@ env:
   B30_WORKFLOW_PATH: .github/workflows/b25-stage1-inspection.yml
   # pins: the runner library, the host bootstrap and the toolkit's SHA256SUMS (which in turn pins the five toolkit files)
   B30_LIB_SHA256: e8343afcd2e909f818324a1c875bdb68679645ead203367cf133b9a119d9d67e
-  B30_BOOTSTRAP_SHA256: bbd1f748de15bf3cc4528411e0d9bbc72e91c2e4c6009dccb379a32770b6670a
-  B30_SUMS_SHA256: 09e12ef16b6a4d940218ea42ba2c9510cb8b9acee84187e1056f8bc805b33bf6
+  B30_BOOTSTRAP_SHA256: 81d5efa693ff4cb55e5e32e406849f97aec1f7e6c35dbb0f7c5154eb5c34d0fb
+  B30_SUMS_SHA256: a75f2eef688018e12c9d205cf7f07f7c3bdf6d48d44ef951467e3a3d267894ec
 
 jobs:
   recovery:
@@ -104,7 +109,8 @@ jobs:
     if: github.ref == 'refs/heads/ops/b30-recovery-runner-096d7506' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # v1.4: the coordinator's worst-case waits before a set starts (host lock 600 s, build lock 900 s, admission 900 s)
-    # plus the set itself and the steps before it; a job limit that cut a running set would end it INCOMPLETE
+    # plus the set itself and the steps before it; a job limit that cut a running set would end it INCOMPLETE.
+    # v1.5: a set is light (at most the host lock, 600 s); this limit and the minimum window are kept as a margin
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
@@ -313,11 +319,11 @@ jobs:
             cat .github/recovery/b30-host-bootstrap.sh
           } > "$RUNNER_TEMP/b30-stream.sh"
           rc=0
-          # v1.4: the host coordinator (vps-op v3 on the shared host). A set is heavy Docker work: it runs inside the LCP
-          # build operation and waits at most 900 s on the build lock and admission (inside this job's 30 minutes); a
-          # check is read-only: logged, never blocked. These two are the only remote commands; no other coordinator variable.
+          # v1.5: the host coordinator (vps-op v3 on the shared host). A set (pg_dump and tar, no image build) runs as an
+          # LCP light operation: host lock shared, lcp lock exclusive and fail-fast (another LCP operation: 75 at once);
+          # a check is read-only: logged, never blocked. These two are the only remote commands; no coordinator variable.
           remote='/usr/local/sbin/vps-op lcp read -- bash -s'
-          [ "$MODE" = b30_recovery_check ] || remote='VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s'
+          [ "$MODE" = b30_recovery_check ] || remote='/usr/local/sbin/vps-op lcp light -- bash -s'
           ssh vps "$remote" < "$RUNNER_TEMP/b30-stream.sh" > "$RUNNER_TEMP/b30-summary.raw" 2>/dev/null || rc=$?
           if ! b30_filter_summary < "$RUNNER_TEMP/b30-summary.raw" > "$RUNNER_TEMP/b30-summary.txt"; then
             echo "::error::the host returned a line outside the allow-list; nothing of it is printed"; exit 1
@@ -327,7 +333,7 @@ jobs:
           if ! grep -qx "B30_RUNNER_RESULT=$want" "$RUNNER_TEMP/b30-summary.txt"; then
             # the bootstrap itself exits 0, 1 or 2 only: 64, 70 and 75 are the coordinator's own (nothing of the stream ran)
             case "$rc" in
-              75) echo "::error::host coordinator busy (exit 75: another LCP operation, the build lock, admission or the protected period) — nothing was run on the host; dispatch again in a later approved window";;
+              75) echo "::error::host coordinator busy (exit 75: another LCP operation, host maintenance or less than 2 GB free disk) — nothing was run on the host; dispatch again in a later approved window";;
               64) echo "::error::host coordinator refused the session (exit 64: identity, nesting or usage) — nothing was run; fix the invocation before any new dispatch";;
               70) echo "::error::host coordinator lock files are missing (exit 70) — an infrastructure problem; nothing was run; stop";;
               *)  echo "::error::the host did not report B30_RUNNER_RESULT=$want (ssh exit $rc)";;

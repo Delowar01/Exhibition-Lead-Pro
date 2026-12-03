@@ -34,6 +34,7 @@
 # which /usr/local/sbin/vps-op is a wrapper around the contract TEST DOUBLE stub/vps-op (NOT the real coordinator; the
 # unprivileged host user is presented to it as the deploy identity leadpro) and /run/lock is a private lock directory.
 # Every host session — directly and over the local sshd of I10 — is started with the workflow's own remote command.
+# v1.5: a set is an LCP light operation (the vps-op integration specification); a check stays a read.
 # Usage: dockerd --host unix:///path/to/throwaway.sock --data-root <empty dir> --label b30.it.throwaway=true …   (once)
 #        B30_IT_CONFIRM=THROWAWAY_DAEMON_ONLY DOCKER_HOST=unix:///path/to/throwaway.sock bash .github/recovery/test/b30-runner.integration.test.sh
 # =============================================================================
@@ -120,8 +121,8 @@ mount --bind "$CO/sbin" /usr/local/sbin && mount --bind "$CO/lock" /run/lock || 
 journal() { cat /run/lock/vps-op-test.journal; }
 W="$ROOT/.github/workflows/b25-stage1-inspection.yml"
 WF_READ="$(sed -n "s/^          remote='\(.*\)'\$/\1/p" "$W")"
-WF_BUILD="$(sed -n "s/^          \[ \"\$MODE\" = b30_recovery_check \] || remote='\(.*\)'\$/\1/p" "$W")"
-[ -n "$WF_READ" ] && [ -n "$WF_BUILD" ] || refuse "the workflow's two remote commands were not found"
+WF_SET="$(sed -n "s/^          \[ \"\$MODE\" = b30_recovery_check \] || remote='\(.*\)'\$/\1/p" "$W")"
+[ -n "$WF_READ" ] && [ -n "$WF_SET" ] || refuse "the workflow's two remote commands were not found"
 # shellcheck source=/dev/null
 . "$REC/b30-runner-lib.sh"
 export -f b30_filter_summary b30_refuse
@@ -191,8 +192,8 @@ run_host() {
   { printf 'MODE=%q\n' "$mode"; printf 'B30_PRODUCT_SHA=%q\n' "$PRODUCT_SHA"; printf 'B30_SUMS_SHA256=%q\n' "$SUMS_SHA"; printf 'QUIET_START=%q\n' "$qs"; printf 'QUIET_END=%q\n' "$qe"; printf 'B30_SET_PHASE=%q\n' "$phase"; printf 'DEPLOY_PATH=%q\n' "$APP"; printf 'B30_PAYLOAD_B64=%q\n' "$PAYLOAD"; cat "$REC/b30-host-bootstrap.sh"; } > "$T/stream.sh"; chmod 644 "$T/stream.sh"
   local -a pre=(); [ -n "$RUN_AS" ] && pre=(setpriv --reuid "$RUN_AS" --regid "$(id -g "$RUN_AS")" --init-groups)
   local -a envv=(env -i "PATH=$PATH" "HOME=$HM" "BACKUP_DIR=$BK" "STATE_DIR=$ST" "TMPDIR=$HT" "DOCKER_HOST=$DOCKER_HOST" "$@")
-  # v1.4: the workflow's remote command (check: the coordinator's read; set: its LCP build operation); REMOTE overrides it
-  local remote="${REMOTE:-}"; [ -n "$remote" ] || { [ "$mode" = b30_recovery_set ] && remote="$WF_BUILD" || remote="$WF_READ"; }
+  # v1.5: the workflow's remote command (check: the coordinator's read; set: an LCP light operation); REMOTE overrides it
+  local remote="${REMOTE:-}"; [ -n "$remote" ] || { [ "$mode" = b30_recovery_set ] && remote="$WF_SET" || remote="$WF_READ"; }
   if [ "$tr" = pipe ]; then cat "$T/stream.sh" | "${pre[@]}" "${envv[@]}" bash -c "$remote" > "$T/host.out" 2>"$T/host.err"; RC="${PIPESTATUS[1]}"
   else "${pre[@]}" "${envv[@]}" bash -c "$remote" < "$T/stream.sh" > "$T/host.out" 2>"$T/host.err"; RC=$?; fi
   RAWOUT="$(cat "$T/host.out")"; OUT="$(b30_filter_summary < "$T/host.out")"; FRC=$?
@@ -342,14 +343,14 @@ PHASE_SET=postcopy; run_host b30_recovery_set 2026-11-07T14:00Z 2026-11-07T15:00
 tv "I11 a malformed phase is refused before anything runs: result / exit / no further set or dump" "REFUSED_bad_set_phase 1 $((ns + 1)) $((nd + 1))" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps)"
 tv "I11 volume and database unchanged" "$VOL0 $DB0" "$(voldigest) $(dbdigest)"
 
-echo "== I12. v1.4: the host coordinator with the real client — a set only inside the LCP build operation"
+echo "== I12. v1.4/v1.5: the host coordinator with the real client — a set only inside an LCP operation (light)"
 ns="$(sets)"; nd="$(dumps)"; nl="$(ls "$LOGS" | wc -l | tr -d ' ')"
 for r in "bash -s" "/usr/local/sbin/vps-op lcp read -- bash -s"; do
   REMOTE="$r" run_host b30_recovery_set 2026-11-08T14:00Z 2026-11-08T15:00Z pipe
   tv "I12 set stream under '$r': refused before anything is created (result / exit / sets / dumps / logs / host temp dir)" "REFUSED_not_coordinated 1 $ns $nd $nl 0" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps) $(ls "$LOGS" | wc -l | tr -d ' ') $(hosttmp)"
 done
 : > /run/lock/vps-op-test.journal; run_host b30_recovery_set 2026-11-09T14:00Z 2026-11-09T15:00Z pipe
-tv "I12 under the workflow's command: result / exit / one more set and dump / journal: one LCP build start as leadpro, ended rc" "$EXPECT_RESULT $EXPECT_RC $((ns + 1)) $((nd + 1)) 1 1" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps) $(journal | grep -c "start project=lcp kind=build user=$([ "$HOSTUID" = 0 ] && echo root || echo leadpro) cmd=bash ") $(journal | grep -c "end project=lcp kind=build user=$([ "$HOSTUID" = 0 ] && echo root || echo leadpro) cmd=bash rc=$EXPECT_RC")"
+tv "I12 under the workflow's command: result / exit / one more set and dump / journal: one LCP light start as leadpro, ended rc" "$EXPECT_RESULT $EXPECT_RC $((ns + 1)) $((nd + 1)) 1 1" "$(val B30_RUNNER_RESULT) $RC $(sets) $(dumps) $(journal | grep -c "start project=lcp kind=light user=$([ "$HOSTUID" = 0 ] && echo root || echo leadpro) cmd=bash ") $(journal | grep -c "end project=lcp kind=light user=$([ "$HOSTUID" = 0 ] && echo root || echo leadpro) cmd=bash rc=$EXPECT_RC")"
 tv "I12 the journal holds no stream text and no path" 0 "$(journal | grep -cE 'B30_|MODE=|/opt|/tmp|/var')"
 tv "I12 volume and database unchanged" "$VOL0 $DB0" "$(voldigest) $(dbdigest)"
 
@@ -403,7 +404,7 @@ if [ -n "$RUN_AS" ] && command -v sshd >/dev/null 2>&1 && command -v ssh >/dev/n
       run_step b30_recovery_set "$WS2" "$WE2"
       tv "I10 same window again over SSH: refused, step fails, no further set or dump" "1 1 $((ns + 1)) $((nd + 1))" "$SRC $(sline 'B30_RUNNER_RESULT=REFUSED_window_already_used') $(sets) $(dumps)"
       # v1.4: the sessions above ran through the coordinator as the deploy identity; a busy coordinator ends the step with 75
-      tv "I10 v1.4 journal: the SSH sessions ran as leadpro — check as a read, sets as LCP build operations" "1 2" "$(journal | grep -c 'start project=lcp kind=read user=leadpro cmd=bash') $(journal | grep -c 'start project=lcp kind=build user=leadpro cmd=bash ')"
+      tv "I10 v1.5 journal: the SSH sessions ran as leadpro — check as a read, sets as LCP light operations, no build" "1 2 0" "$(journal | grep -c 'start project=lcp kind=read user=leadpro cmd=bash') $(journal | grep -c 'start project=lcp kind=light user=leadpro cmd=bash ') $(journal | grep -c 'kind=build')"
       ( exec 7</run/lock/vps-lcp.lock; flock -x 7; sleep 30 ) & HOLD=$!; sleep 0.5
       nl="$(ls "$LOGS" | wc -l | tr -d ' ')"; WS3="$(date -u +%Y-%m-%dT%H:%MZ)"; WE3="$(date -u -d '+50 min' +%Y-%m-%dT%H:%MZ)"
       run_step b30_recovery_set "$WS3" "$WE3"; kill "$HOLD" 2>/dev/null; wait "$HOLD" 2>/dev/null

@@ -1,4 +1,4 @@
-# Lead Capture Pro — Recovery Toolkit v1.4 (Batch 31 reviewed; Route B prechecks; standard-input and psql corrections; A3 restore correction; re-pinned to the deployed product cd08c733; host coordinator vps-op v3)
+# Lead Capture Pro — Recovery Toolkit v1.5 (Batch 31 reviewed; Route B prechecks; standard-input and psql corrections; A3 restore correction; re-pinned to the deployed product cd08c733; host coordinator vps-op v3, LCP light operations)
 
 **Re-pin of record (mechanical, constants only).** Product `096d7506a66b5332336274f666159a723036e2f4`, schema fingerprint `fae275efc409c5020a792a7fb0d59689`, Stage 2B tooling of record `cb54afaf07ca0b0a20229da8de567f1a4611de35`, migrate image `cardscanner/migrate:b25-stage2b-096d7506a66b`, branch `ops/b30-recovery-runner-096d7506`; re-pinned from `d8ce2e4f1c6c` (product `cd08c733ee0d`) by b30-repin-to-release.sh. Every statement below about earlier versions is history.
 
@@ -41,6 +41,17 @@ migrate image `cardscanner/migrate:b25-stage2b-cd08c733ee0d`. **Re-pin to a late
 `B30_PRODUCT_SHA` in both scripts, `B30_OPS_SHA` in `b30-backup-set.sh` (the Stage 2B tooling re-pinned to that release)
 and, only if the schema changed, `B30_SCHEMA_FINGERPRINT`; then `SHA256SUMS` and the table below. Nothing else.
 
+**v1.5 — the coordinator kind of the vps-op integration specification.** A set (pg_dump and tar) and a restore
+rehearsal (throwaway containers) build no image, so they run as LCP **light** operations,
+`/usr/local/sbin/vps-op lcp light -- bash <script> …` (host lock shared, `lcp` lock exclusive and fail-fast; no build
+lock, no admission, no protected-period rule; another LCP operation gives 75 at once). The proof is now
+`vps-op verify lcp light` (an ANCESTOR holds the host and lcp locks); an LCP build operation satisfies it too, so a
+set or rehearsal started under `vps-op lcp build` still runs. The refusal reads `not inside an LCP operation of the
+host coordinator` (nothing created / started). No backup path waits for the build lock. A set started while the
+nightly dump holds the LCP backup lock is no longer held back by admission: the product's dump refuses
+(`backup_running`) and the incomplete set is kept for review, as in v1.3 — start a set inside the approved window
+only, never at 03:00–04:00 UTC.
+
 **A3 correction (after the restore run of 2026-11-27).** `b30-restore-rehearsal.sh` only; the set, the
 other scripts and the set format are unchanged. That run restored the database and the archive correctly and
 failed two checks, both reproduced offline with a real Docker daemon:
@@ -75,8 +86,8 @@ the API and migrate images). On the VPS, steps 3–6 have still never run.
 
 | file | role | sha256 |
 |---|---|---|
-| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `9da5b2377fca769944fe23ca8a99e08251a9eb9f2b83cfc8caa25668a15a3f96` |
-| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `4270706dbbec4c8ba684c998b0e07921b79d16519d64bb5a221d67539e0e5b0a` |
+| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `66cf473ce35735845481fe667616df30c555005373429227a94a5dcc1c5296a8` |
+| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `1f99b655031aacb54903e9ba0a9a4e84a41c45df6728bf2e93f2d74b18eb10d6` |
 | `b30-readback.ts` | read-only decrypt / read-back helper (runs inside the rehearsal) | `b50acc0695c0ef8811a4c3fea7a7ee7216fcd63705261f8d72357e40d074a27c` |
 | `b30-keyid-owner.sh` | A1 owner-side key-id check (owner's machine only) | `91e647ef84ca454dcd20e4d3939bb2bdf247601582002e1eff21e2f024d462d0` |
 
@@ -134,13 +145,13 @@ failure the operator **STOPS** (no automatic retry, no second attempt without a 
    `bash b30-keyid-owner.sh <that file>`, compare the 16 hex characters with the VPS output, then
    delete the file. Report only MATCH / MISMATCH. MISMATCH or no offline copy → STOP (A2/A3 blocked).
 2. **A2 — recovery set.** `B30_CHECK_ONLY=1 bash b30-backup-set.sh` (preconditions, creates nothing),
-   then inside the quiet period `/usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh`. Expect `RECOVERY SET VERIFIED: b30-<stamp>`
+   then inside the quiet period `/usr/local/sbin/vps-op lcp light -- bash b30-backup-set.sh`. Expect `RECOVERY SET VERIFIED: b30-<stamp>`
    and exit 0. Keep the set directory; keep the console output as evidence.
 3. **A3 — disposable restore.** `B30_DRY_RUN=1 bash b30-restore-rehearsal.sh <set dir>` (plan only),
-   then `B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set dir>`.
+   then `B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp light -- bash b30-restore-rehearsal.sh <set dir>`.
    Expect `VERDICT: RESTORE VERIFIED` and exit 0. The key env file is shredded at the end.
 4. **Later, after a verified copy and still inside the maintenance window:** the POST-COPY set with
-   `B30_EXPECTED_UNREGISTERED=0 /usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh`, then its own A3 rehearsal (expected
+   `B30_EXPECTED_UNREGISTERED=0 /usr/local/sbin/vps-op lcp light -- bash b30-backup-set.sh`, then its own A3 rehearsal (expected
    classification `COMPLETE`).
 5. **Off-host durability** (separate approval): an encrypted, owner-controlled copy of the set off the
    VPS. A set that exists only on the VPS does not establish recovery from total VPS loss.
@@ -151,12 +162,12 @@ failure the operator **STOPS** (no automatic retry, no second attempt without a 
 # VPS, deploy user, from the toolkit directory
 B30_CHECK_ONLY=1 bash b30-backup-set.sh                 # preconditions only, creates nothing
 B30_KEYID_ONLY=1 bash b30-backup-set.sh                 # A1: envelope key id from ciphertext headers, creates nothing
-/usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh                              # A2: pre-copy set (unregistered 4)
-B30_EXPECTED_UNREGISTERED=0 /usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh  # post-copy set (after a verified copy)
+/usr/local/sbin/vps-op lcp light -- bash b30-backup-set.sh                              # A2: pre-copy set (unregistered 4)
+B30_EXPECTED_UNREGISTERED=0 /usr/local/sbin/vps-op lcp light -- bash b30-backup-set.sh  # post-copy set (after a verified copy)
 B30_DRY_RUN=1 bash b30-restore-rehearsal.sh <set dir>    # plan only, nothing executed
 ( umask 077; printf 'OBJECT_STORAGE_ENCRYPTION_KEY=%s\n' "$(cat <offline key file>)" > /dev/shm/b30.env )
-B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set dir>   # A3
-# vps-op exit 75 = busy (another LCP operation, the build lock, admission, the protected period 04:15-05:15 UTC):
+B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp light -- bash b30-restore-rehearsal.sh <set dir>   # A3
+# vps-op exit 75 = busy (another LCP operation, host maintenance, less than 2 GB free disk):
 # nothing ran — try again later; 64 = refused (identity, nesting, usage); 70 = lock files missing: stop.
 
 # owner's machine only

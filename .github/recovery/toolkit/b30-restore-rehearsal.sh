@@ -28,8 +28,9 @@
 # single line is OBJECT_STORAGE_ENCRYPTION_KEY=<value>. The script never prints env values and removes the
 # file (shred when available) at the end. Every throwaway resource is removed on exit; a final residue
 # check must find none. Verdict: RESTORE VERIFIED only when every check passes, otherwise NOT VERIFIED.
-# Usage: B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set directory>
-#        (v1.4: a real run refuses outside the host coordinator's LCP build operation; the dry run needs no coordinator)
+# Usage: B30_KEY_ENV_FILE=/dev/shm/b30.env /usr/local/sbin/vps-op lcp light -- bash b30-restore-rehearsal.sh <set directory>
+#        (v1.4/v1.5: a real run refuses outside an LCP operation of the host coordinator — light, or build; the dry run
+#        needs no coordinator)
 #        B30_DRY_RUN=1 prints the plan after the local input checks and executes nothing.
 # Env NAMES (optional): DEPLOY_PATH (to resolve the running postgres image), B30_PG_IMAGE (override),
 # B30_DRY_RUN, B30_KEEP_KEY_FILE=1 (do not delete the owner's key env file).
@@ -89,10 +90,11 @@ m_key_id="$(getm envelope_key_id)"; m_regular="$(getm archive_regular_files)"; m
 m_inv_line="$(grep -E '^inventory_' "$MANIFEST" | tr '\n' ' ' | sed 's/ $//')"
 [[ "$m_fp" =~ ^[0-9a-f]{32}$ ]] && [[ "$m_inv_active_fs" =~ ^[0-9]+$ ]] && [[ "$m_inv_migrated" =~ ^[0-9]+$ ]] && [[ "$m_key_id" =~ ^[0-9a-f]{16}$ ]] && [[ "$m_regular" =~ ^[0-9]+$ ]] && [[ "$m_unreg" =~ ^[0-9]+$ ]] || fail "manifest fields malformed"
 if [ "$DRY" != "1" ]; then
-  # v1.4: the rehearsal is heavy Docker work; it runs only inside the host coordinator's LCP build operation (an ANCESTOR
-  # process holds the host, lcp and build locks). No bypass; when this refuses, nothing has been started.
-  [ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp build </dev/null >/dev/null 2>&1 \
-    || fail "not inside the host coordinator's LCP build operation — run it as: /usr/local/sbin/vps-op lcp build -- bash b30-restore-rehearsal.sh <set> (nothing started)"
+  # v1.4/v1.5: the rehearsal (throwaway containers, no image build) runs only inside an LCP operation of the host
+  # coordinator (an ANCESTOR process holds the host and lcp locks: `verify lcp light`, which an LCP build operation also
+  # satisfies). No bypass; when this refuses, nothing has been started.
+  [ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp light </dev/null >/dev/null 2>&1 \
+    || fail "not inside an LCP operation of the host coordinator — run it as: /usr/local/sbin/vps-op lcp light -- bash b30-restore-rehearsal.sh <set> (nothing started)"
   [ -n "$KEYENV" ] && [ -f "$KEYENV" ] && [ ! -L "$KEYENV" ] || fail "B30_KEY_ENV_FILE must name the owner's key env file (regular file)"
   [ "$(stat -c %a "$KEYENV")" = "600" ] || fail "key env file must be mode 600"
   # B31: EVERY line must be the single key assignment (no second variable can be smuggled into the containers)

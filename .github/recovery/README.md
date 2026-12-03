@@ -1,6 +1,6 @@
 # B30 recovery runner (ops/b30-recovery-runner-096d7506)
 
-Hosted, owner-authorized execution of the reviewed recovery toolkit **v1.4** through a branch-specific GitHub Actions
+Hosted, owner-authorized execution of the reviewed recovery toolkit **v1.5** through a branch-specific GitHub Actions
 workflow served at the repository's **registered** workflow path `.github/workflows/b25-stage1-inspection.yml`
 (workflow id **376505024**). This branch = the locked product commit `096d7506a66b5332336274f666159a723036e2f4` +
 exactly the files listed in `ALLOWED_FILES`. Nothing here changes the product, the database, the Stage 2B tooling, the
@@ -29,6 +29,16 @@ result: 75 = busy (nothing ran; dispatch again in a later approved window — th
 operator kit applies), 64 = refused (identity, nesting, usage; the SSH user must be an identity that may coordinate
 `lcp`, i.e. `leadpro`), 70 = lock files missing. The Stage 2B tooling of record (`B30_OPS_SHA`, a manifest record) is
 `5b26437`, the tooling re-pinned to `cd08c733`.
+
+**v1.5 (the coordinator kind of the vps-op integration specification).** A set is pg_dump and tar, no image build:
+its host session is now `/usr/local/sbin/vps-op lcp light -- bash -s` (host lock shared, `lcp` lock exclusive and
+fail-fast; no build lock, no admission, no protected-period rule, no coordinator variable); a check stays
+`/usr/local/sbin/vps-op lcp read -- bash -s`. The bootstrap and the toolkit prove the operation with
+`vps-op verify lcp light` (an LCP build operation satisfies it too). Exit 75 now means another LCP operation, host
+maintenance or less than 2 GB free disk. The worst-case wait before a set starts is the host lock (600 s); the
+minimum window left at dispatch (50 minutes) and the job limit (55 minutes) of v1.4 are kept unchanged as a margin.
+A set started while the nightly dump holds the LCP backup lock fails closed as in v1.3 (`backup_running`, the
+incomplete set kept) instead of waiting in admission.
 
 **Re-pin of record (mechanical, constants only).** Product `096d7506a66b5332336274f666159a723036e2f4`, schema fingerprint `fae275efc409c5020a792a7fb0d59689`, Stage 2B tooling of record `cb54afaf07ca0b0a20229da8de567f1a4611de35`, migrate image `cardscanner/migrate:b25-stage2b-096d7506a66b`, branch `ops/b30-recovery-runner-096d7506`; re-pinned from `d8ce2e4f1c6c` (product `cd08c733ee0d`) by b30-repin-to-release.sh. Every statement below about earlier versions is history.
 
@@ -158,7 +168,10 @@ written by the vps-op integration workstream from the integration contract (byte
 started with the workflow's own remote command; the suites cover the refusals outside the LCP build operation, the
 read / build kinds in the coordinator journal, and the coordinator's 75 (another LCP operation, protected period, LCP
 backup lock), 64 (identity) and 70 (lock file missing) reaching the log as such. The real coordinator binary is NOT
-exercised by either suite.
+exercised by either suite. v1.5: the suites prove a set under the light kind (journal), the refusals with no
+coordinator and under read, a manual set and rehearsal under light and under build, the 75 of a held lcp lock and of
+less than 2 GB free disk, that the protected period does not hold back a light session, and the nightly-dump case
+failing closed in the toolkit (`backup_running`).
 
 Not verified by either suite: the host's own sshd, network, Docker and Compose versions; the GitHub runner and its log
 masking; the real API and migrate images; live application traffic during a set run (a readiness request that touches

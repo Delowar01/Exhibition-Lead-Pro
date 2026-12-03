@@ -8,6 +8,9 @@
 # Toolkit v1.4 = v1.3 + the host coordinator (vps-op v3): a set (not CHECK_ONLY, not KEYID_ONLY) is created only inside
 # the LCP build operation (`/usr/local/sbin/vps-op lcp build -- …`), and the Stage 2B tooling of record is the re-pin
 # 5b26437 (B30_OPS_SHA, a manifest record).
+# Toolkit v1.5 = v1.4 with the coordinator kind of the vps-op integration specification: a set (pg_dump and tar, no
+# image build) is an LCP light operation (`/usr/local/sbin/vps-op lcp light -- …`); the proof is `verify lcp light`,
+# which an LCP build operation also satisfies.
 # Runs on the VPS as the deploy user ONLY after the owner's separate A2 authorization and inside a
 # declared quiet period (no uploads / branding changes / exports / deletions). Produces one NEW set
 # directory under the backup tree with:
@@ -116,11 +119,11 @@ if [ "${B30_KEYID_ONLY:-0}" = "1" ]; then
   exit 0
 fi
 
-# v1.4: a set is heavy Docker work (dump, archive and verification containers). It is created only inside the host
-# coordinator's LCP build operation: an ANCESTOR process must hold the host, lcp and build locks (`vps-op verify`). No
-# bypass and no fallback; when this refuses, nothing has been created.
-[ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp build >/dev/null 2>&1 \
-  || fail "not inside the host coordinator's LCP build operation — run it as: /usr/local/sbin/vps-op lcp build -- bash b30-backup-set.sh (nothing created)"
+# v1.4/v1.5: a set (dump, archive and verification containers; no image build) is created only inside an LCP operation
+# of the host coordinator: an ANCESTOR process must hold the host and lcp locks (`vps-op verify lcp light`; an LCP build
+# operation satisfies it too). No bypass and no fallback; when this refuses, nothing has been created.
+[ -x "$B30_VPS_OP" ] && "$B30_VPS_OP" verify lcp light >/dev/null 2>&1 \
+  || fail "not inside an LCP operation of the host coordinator — run it as: /usr/local/sbin/vps-op lcp light -- bash b30-backup-set.sh (nothing created)"
 
 SET="$BACKUP_DIR/recovery-sets/b30-$STAMP"
 [ ! -e "$SET" ] || fail "set directory already exists"
