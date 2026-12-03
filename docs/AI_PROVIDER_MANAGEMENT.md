@@ -230,8 +230,10 @@ able to widen access — and dropped from that document by its next save. Nothin
 migrated: the branch was never released, and a restriction is saved explicitly under its
 own key (§2a of `AI_PROVIDER_OPERATIONS.md`).
 
-**Limits.** The restriction is cached per process for 10 s, so another API process applies
-a change within that time (the process that saved it at once). A release without the mode
+**Limits.** The restriction is cached per process for 10 s, so every API process applies
+a change within that time: usually at once in the process that saved it, but a read already
+in flight during the save can keep the previous value cached there too, for up to 10 s.
+The confirmation dialog's "It applies at once" means without a restart or deployment. A release without the mode
 does not apply it — rolling back to one while keys are installed serves every company.
 Hence the operational rule: before any application rollback, disable the providers or
 remove the keys; after a roll-forward or any backup restore, and before enabling any

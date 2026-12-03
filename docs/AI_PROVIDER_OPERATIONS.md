@@ -32,7 +32,7 @@ Two different things are configured in two different places:
 | --- | --- | --- |
 | **The keys** (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) | VPS runtime env file | Restart of the `api` container |
 | **Which provider serves requests** — enabled, primary, fallback, model, limits, company overrides | Platform → Settings → AI Providers | **No.** Applies to the next request |
-| **Which companies may use AI at all** — restricted acceptance mode and its allow-list | Platform → Settings → AI Providers | **No.** Applies to the next request |
+| **Which companies may use AI at all** — restricted acceptance mode and its allow-list | Platform → Settings → AI Providers | **No.** Applies within 10 seconds (each API process caches it for up to 10 s) |
 
 A provider without a key is skipped, whatever the settings say. A provider the Platform
 Owner disabled is not used, whatever keys exist. While restricted acceptance mode is on, a
@@ -74,7 +74,7 @@ A release that predates it neither reads nor rewrites that row.
    the provider policy only) and confirm. The dialog says what the change does ("AI
    serves only the 1 company on the allow-list…"). One audit row
    `platform.ai_acceptance_restriction.update` is written.
-4. Check, still before any key: `GET /api/platform/ai/providers` shows
+4. Wait 10 seconds (each API process caches the restriction for up to 10 s), then check, still before any key: `GET /api/platform/ai/providers` shows
    `policy.acceptanceRestricted: true`, the intended `policy.allowedCompanies` and
    `restriction.damaged: false`; the top of the page carries the note "Restricted
    acceptance mode is on: AI serves only the 1 company on the allow-list…". As any other
@@ -96,7 +96,7 @@ scoring on a new contact is skipped (the contact keeps no score).
 
 **Widening, step by step.** Add companies to the allow-list (each addition is confirmed:
 "N companies will be added… their AI requests will be served… and billed") — they are
-served from their next request. Removing a company refuses it again at once. While the
+served within 10 seconds. Removing a company refuses it again within 10 seconds. While the
 mode is off the list applies to nobody, so it may be prepared without a confirmation;
 switching the mode on then announces it.
 
@@ -104,7 +104,7 @@ switching the mode on then announces it.
 able to use AI". Do this only by an owner decision, with spending limits in place (§7).
 
 **Kill switch.** Switching the mode on with an **empty** list closes AI for every company
-at once, without a restart (the confirmation is titled "Turn AI off for every company?"
+within 10 seconds, without a restart (the confirmation is titled "Turn AI off for every company?"
 where a provider could serve). Disabling both providers does the same.
 
 **Damaged setting.** If the stored restriction is not exactly what the application writes
