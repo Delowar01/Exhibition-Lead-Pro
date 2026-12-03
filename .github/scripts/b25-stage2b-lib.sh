@@ -1,7 +1,7 @@
 #!/bin/bash
 # =============================================================================
 # B25 STAGE 2B — legacy bucket → encrypted filesystem migration tooling: CONTRACT LIBRARY
-# (ops/b25-stage2b-migration-tooling; streamed over SSH stdin after b25-stage1-purge-lib.sh and b25-stage1-apply-lib.sh
+# (ops/b25-stage2b-migration-tooling-096d7506; streamed over SSH stdin after b25-stage1-purge-lib.sh and b25-stage1-apply-lib.sh
 # and BEFORE b25-stage2b-apply.sh / b25-stage1-apply.sh; never written to the VPS filesystem).
 #
 # The two-class protected model (design §6): every storage row outside the Stage 1 exception is EXACTLY one of
@@ -14,12 +14,16 @@
 # four export originals) and MIGRATION_PENDING (= unregistered ∪ legacy source: nothing copied yet).
 # Constants only: no input, secret or environment value selects a row, a key, a bucket or a path. Nothing here deletes.
 # =============================================================================
-# the Stage 2B product commit = the approved mobile R1/R2 head (develop after its authorized fast-forward); the branch guard
-# compares this line verbatim with the workflow pin, so it carries no trailing comment
-readonly STAGE2B_PRODUCT_SHA="6a8dad1fe161dc1b31041794e5e3532e9f13327c"
+# the Stage 2B product commit = the release head 096d7506 (develop after the release that follows cd08c733; it descends from
+# the former pins 6a8dad1 and cd08c733, keeps lib/db identical to cd08c733 and changes migrate-storage only additively:
+# bounded source transfers, a lone retry pass, reason / retried / retrySkipped in the summary); the branch guard compares
+# this line verbatim with the workflow pin, so it carries no trailing comment
+readonly STAGE2B_PRODUCT_SHA="096d7506a66b5332336274f666159a723036e2f4"
 # the Stage 2A ops commit whose libraries this branch streams unchanged (guard + tests); compared verbatim as well
 readonly STAGE2B_STAGE2A_OPS_SHA="66807b5b67c4a6471e85b42306730b5a4a80d5c3"
-readonly S2B_BASE_SCHEMA_FINGERPRINT="30c4ecbd867cd2cd59abcb58581ecb04"
+# the schema of 096d7506 = the deployed schema of cd08c733 (lib/db unchanged): 30c4ecbd (6a8dad1) + 0040_plan_builder_versions.sql
+# (c36a8a2d) + 0042_platform_settings.sql
+readonly S2B_BASE_SCHEMA_FINGERPRINT="fae275efc409c5020a792a7fb0d59689"
 # 2026-10-23 RECORD — immutable historical evidence of the hosted state verified by the Stage 2A deploy verifiers (2 native
 # rows; bucket inventory digest of the 4 export originals + 1 exception + 2 native mirrors). The record is REPORTED by every
 # mode (census_md5_record_match, native_delta_vs_record) and is NEVER an acceptance gate: legitimate customer uploads and

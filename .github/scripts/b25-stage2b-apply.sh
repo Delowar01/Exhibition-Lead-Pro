@@ -1,7 +1,7 @@
 #!/bin/bash
 # =============================================================================
 # B25 STAGE 2B — legacy bucket → encrypted filesystem migration tooling: HOST PHASES
-# (ops/b25-stage2b-migration-tooling). Streamed over SSH stdin by .github/workflows/b25-stage1-inspection.yml of THIS
+# (ops/b25-stage2b-migration-tooling-096d7506). Streamed over SSH stdin by .github/workflows/b25-stage1-inspection.yml of THIS
 # branch in the order purge-lib → apply-lib → stage2b-lib → THIS FILE → b25-stage1-apply.sh; the Stage 2A apply script is
 # the unchanged Stage 2A library (STAGE2B_STAGE2A_OPS_SHA) plus one dispatch hook (`stage2b-*) stage2b_dispatch "$PHASE"`)
 # so every Stage 2A reader, probe and gate is reused byte-for-byte and nothing of the Stage 2A model is redefined here.
