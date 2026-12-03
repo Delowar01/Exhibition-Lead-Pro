@@ -287,7 +287,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-preflight' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-preflight.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-preflight' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-preflight.log"
           grep -qx 'B25_STAGE2B_PREFLIGHT_READY=TRUE' "$RUNNER_TEMP/stage2b-preflight.log" || { echo "::error::the host did not report B25_STAGE2B_PREFLIGHT_READY=TRUE"; exit 1; }
 
       - name: Stage 2B — READ-ONLY dry-run (preflight → migrate image from the product commit → the product's --dry-run twice; decides B25_STAGE2B_DRY_RUN_REPORTED; no product state changes)
@@ -296,7 +296,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-migrate-dry-run' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-dry-run.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-migrate-dry-run' VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-dry-run.log"
           grep -qx 'B25_STAGE2B_DRY_RUN_REPORTED=TRUE' "$RUNNER_TEMP/stage2b-dry-run.log" || { echo "::error::the host did not report B25_STAGE2B_DRY_RUN_REPORTED=TRUE"; exit 1; }
 
       - name: Stage 2B — COPY + VERIFY (MUTATION; preflight → dry-run → copy lock → the product's --copy → --verify → per-row proofs → native class and bucket identical; decides B25_STAGE2B_COPY_VERIFIED; sources retained; nothing deleted)
@@ -305,7 +305,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-migrate-copy-verify' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-copy.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-migrate-copy-verify' VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-copy.log"
           grep -qx 'B25_STAGE2B_COPY_VERIFIED=TRUE' "$RUNNER_TEMP/stage2b-copy.log" || { echo "::error::the host did not report B25_STAGE2B_COPY_VERIFIED=TRUE"; exit 1; }
 
       - name: Stage 2B — READ-ONLY postverify (the product's --verify; L = 0, U = 0; two-class proofs; bucket unchanged; decides B25_STAGE2B_POSTVERIFY_READY; changes nothing)
@@ -314,7 +314,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-postverify' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-postverify.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2b-postverify' VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage2b-lib.sh .github/scripts/b25-stage2b-apply.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2b-postverify.log"
           grep -qx 'B25_STAGE2B_POSTVERIFY_READY=TRUE' "$RUNNER_TEMP/stage2b-postverify.log" || { echo "::error::the host did not report B25_STAGE2B_POSTVERIFY_READY=TRUE"; exit 1; }
 
       - name: Remove runner-side logs (always)
