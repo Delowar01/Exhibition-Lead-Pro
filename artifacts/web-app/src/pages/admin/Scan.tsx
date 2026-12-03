@@ -15,7 +15,7 @@ import type {
   ExistingContactFound,
 } from "@workspace/api-client-react";
 import { ApiError } from "@workspace/api-client-react";
-import { describeAiError } from "@/lib/ai-errors";
+import { aiErrorToastVariant, describeAiError } from "@/lib/ai-errors";
 import { ExistingContactDialog } from "@/components/ExistingContactDialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -55,6 +55,8 @@ import {
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useLocation, Link } from "wouter";
+import { safeCardImageSrc } from "@/lib/card-image";
+import { scanAlreadySavedContactId } from "@/lib/scan-save";
 
 interface ScannedFields {
   firstName: string;
@@ -349,7 +351,7 @@ export default function AdminScan() {
             // of a generic "could not read the card".
             const info = describeAiError(err, "Scan failed");
             toast({
-              variant: "destructive",
+              variant: aiErrorToastVariant(info),
               title: info.title === "Something went wrong" ? "Scan failed" : info.title,
               description: info.description || "Could not read the card. Please retake the photo.",
             });
@@ -389,7 +391,7 @@ export default function AdminScan() {
         onError: (err) => {
           const info = describeAiError(err, "Could not reprocess");
           toast({
-            variant: "destructive",
+            variant: aiErrorToastVariant(info),
             title: info.title === "Something went wrong" ? "Could not reprocess" : info.title,
             description: info.description || "The card could not be re-read. Try replacing the image.",
           });
@@ -468,7 +470,9 @@ export default function AdminScan() {
   ): ContactInput => {
     const payload: ContactInput = {
       ...scannedData,
-      cardImageUrl: cardImage,
+      // Only a form the API accepts (an inline png / jpeg / webp image); anything
+      // else is not stored on the contact — the scan keeps the image either way.
+      cardImageUrl: safeCardImageSrc(cardImage) ?? null,
       scanId: scanId ?? undefined,
     };
     if (resolution) payload.dedupeResolution = resolution;
@@ -484,6 +488,17 @@ export default function AdminScan() {
     setLocation(`/admin/contacts/${res.id}`);
   };
 
+  // This card is already saved as a contact (a second click, back after a save):
+  // nothing new was created — open that contact. Returns false for any other failure.
+  const openIfAlreadySaved = (err: unknown): boolean => {
+    const savedId = scanAlreadySavedContactId(err);
+    if (savedId === null) return false;
+    setDedupeDialogOpen(false);
+    toast({ title: "Already saved", description: "This card is already saved as a contact." });
+    setLocation(`/admin/contacts/${savedId}`);
+    return true;
+  };
+
   const handleSaveContact = () => {
     if (!scannedData) return;
 
@@ -492,6 +507,7 @@ export default function AdminScan() {
       {
         onSuccess: saveContactSuccess,
         onError: (err) => {
+          if (openIfAlreadySaved(err)) return;
           if (
             err instanceof ApiError &&
             err.status === 409 &&
@@ -520,7 +536,8 @@ export default function AdminScan() {
           toast({ title: "Interaction added", description: "The capture was linked to the existing contact." });
           setLocation(`/admin/contacts/${res.id}`);
         },
-        onError: () => {
+        onError: (err) => {
+          if (openIfAlreadySaved(err)) return;
           toast({ variant: "destructive", title: "Failed to add interaction", description: "Could not link the capture." });
         },
       }
@@ -535,7 +552,8 @@ export default function AdminScan() {
           setDedupeDialogOpen(false);
           saveContactSuccess(res);
         },
-        onError: () => {
+        onError: (err) => {
+          if (openIfAlreadySaved(err)) return;
           toast({ variant: "destructive", title: "Failed to save", description: "Could not save the contact." });
         },
       }

@@ -16,7 +16,6 @@ import React, {
   useState,
 } from "react";
 import {
-  Alert,
   Linking,
   Platform,
   Pressable,
@@ -51,10 +50,9 @@ import Svg, {
 
 import { Feather } from "@/components/icons";
 import { FONT } from "@/components/ui";
-import { useOffline } from "@/contexts/OfflineContext";
-import { useSettings } from "@/contexts/SettingsContext";
+import { useAuth } from "@/contexts/AuthContext";
 import { useLocale } from "@/hooks/useLocale";
-import { extractedToContact } from "@/lib/contact-parse";
+import { featureAllowed } from "@/lib/entitlements";
 import {
   NfcError,
   cancelNfcScan,
@@ -77,6 +75,7 @@ type Phase =
   | "checking"
   | "unsupported"
   | "disabled"
+  | "not_entitled"
   | "ready"
   | "scanning"
   | "success"
@@ -454,13 +453,13 @@ const TIPS = [
 ];
 
 const InstructionCard = memo(function InstructionCard() {
-  const { t } = useLocale();
+  const { t, isRTL } = useLocale();
   return (
     <View style={styles.instructionCard}>
       <Text style={styles.instructionTitle}>
         {t("nfc.instructionTitle")}
       </Text>
-      <View style={styles.tipsRow}>
+      <View style={[styles.tipsRow, { flexDirection: isRTL ? "row-reverse" : "row" }]}>
         {TIPS.map(({ icon, textKey }) => (
           <View key={icon} style={styles.tip}>
             <View style={styles.tipIcon}>
@@ -478,14 +477,15 @@ const InstructionCard = memo(function InstructionCard() {
 export default function CaptureNfcScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { t } = useLocale();
-  const { isOnline, enqueueContact } = useOffline();
-  const { activeEventId } = useSettings();
-  const eventId = activeEventId ?? null;
+  const { t, isRTL } = useLocale();
 
   const [phase, setPhase] = useState<Phase>("checking");
   const [errorMsg, setErrorMsg] = useState("");
   const busyRef = useRef(false);
+  // Batch 41 (PB-3): NFC capture follows the plan version's `nfc.capture`
+  // entitlement (the API refuses an NFC scan with FEATURE_NOT_ENTITLED too).
+  const { user } = useAuth();
+  const nfcEntitled = featureAllowed(user, "nfc.capture");
 
   // Screen fade-in
   const screenOpacity = useSharedValue(0);
@@ -499,6 +499,7 @@ export default function CaptureNfcScreen() {
   useEffect(() => {
     let active = true;
     (async () => {
+      if (!nfcEntitled) { setPhase("not_entitled"); return; }
       const support = await getNfcSupport();
       if (!active) return;
       if (!support.supported) setPhase("unsupported");
@@ -509,9 +510,10 @@ export default function CaptureNfcScreen() {
       active = false;
       cancelNfcScan();
     };
-  }, []);
+  }, [nfcEntitled]);
 
   const startScan = useCallback(async () => {
+    if (!nfcEntitled) { setPhase("not_entitled"); return; }
     if (busyRef.current) return;
     busyRef.current = true;
     setPhase("scanning");
@@ -527,18 +529,10 @@ export default function CaptureNfcScreen() {
 
       await new Promise((r) => setTimeout(r, 1100));
 
-      if (!isOnline) {
-        const label =
-          [data.firstName, data.lastName].filter(Boolean).join(" ") ||
-          data.company ||
-          t("nfc.contactFallback");
-        if (!enqueueContact({ ...extractedToContact(data), eventId }, { label, source: "nfc", eventId })) {
-          Alert.alert(t("sync.notSignedInTitle"), t("sync.notSignedInBody"));
-          return;
-        }
-        router.replace("/contacts");
-        return;
-      }
+      // Online or offline, the tag's card goes to the review screen: a contact
+      // is created only by the user's explicit Save there (offline, the reviewed
+      // contact is kept on the device and sent later; it still carries
+      // `source: "nfc"`, so the API applies the `nfc.capture` entitlement).
       router.replace({
         pathname: "/scan-review",
         params: { data: JSON.stringify(data), source: "nfc" },
@@ -560,7 +554,7 @@ export default function CaptureNfcScreen() {
     } finally {
       busyRef.current = false;
     }
-  }, [eventId, enqueueContact, isOnline, router]);
+  }, [nfcEntitled, router, t]);
 
   const handleCancel = useCallback(async () => {
     await cancelNfcScan();
@@ -568,11 +562,12 @@ export default function CaptureNfcScreen() {
   }, []);
 
   const handleRetry = useCallback(async () => {
+    if (!nfcEntitled) { setPhase("not_entitled"); return; }
     const support = await getNfcSupport();
     if (!support.supported) { setPhase("unsupported"); return; }
     if (!support.enabled) { setPhase("disabled"); return; }
     setPhase("ready");
-  }, []);
+  }, [nfcEntitled]);
 
   const isScanning = phase === "scanning";
   const isSuccess = phase === "success";
@@ -631,9 +626,9 @@ export default function CaptureNfcScreen() {
           </Pressable>
         )}
         {phase === "success" && (
-          <View style={styles.successLabel}>
+          <View style={[styles.successLabel, { flexDirection: isRTL ? "row-reverse" : "row" }]}>
             <Feather name="check-circle" size={18} color={SUCCESS} />
-            <Text style={[styles.ghostBtnText, { color: SUCCESS, marginLeft: 6 }]}>
+            <Text style={[styles.ghostBtnText, { color: SUCCESS }, isRTL ? { marginRight: 6 } : { marginLeft: 6 }]}>
               {t("nfc.detectedSuccess")}
             </Text>
           </View>
@@ -664,10 +659,10 @@ export default function CaptureNfcScreen() {
             </Pressable>
           </>
         )}
-        {phase === "unsupported" && (
+        {(phase === "unsupported" || phase === "not_entitled") && (
           <PremiumButton
             label={t("nfc.goBack")}
-            icon="arrow-left"
+            icon={isRTL ? "arrow-right" : "arrow-left"}
             onPress={() => router.back()}
             color="#4B5563"
           />
@@ -687,6 +682,7 @@ function buildStatus(t: ReturnType<typeof useLocale>["t"]): Record<Phase, { titl
     error:       { title: t("nfc.errorTitle"),         sub: "" },
     disabled:    { title: t("nfc.disabledTitle"),      sub: t("nfc.disabledSub") },
     unsupported: { title: t("nfc.unsupportedTitle"),   sub: t("nfc.unsupportedSub") },
+    not_entitled: { title: t("nfc.notEntitledTitle"),  sub: t("nfc.notEntitledSub") },
   };
 }
 
@@ -719,6 +715,7 @@ function PremiumButton({
   onPress: () => void;
   color: string;
 }) {
+  const { isRTL } = useLocale();
   const scale = useSharedValue(1);
   const btnStyle = useAnimatedStyle(() => ({
     transform: [{ scale: scale.value }],
@@ -735,7 +732,7 @@ function PremiumButton({
           colors={[color, adjustBrightness(color, -20)]}
           start={{ x: 0, y: 0 }}
           end={{ x: 1, y: 1 }}
-          style={styles.premiumBtn}
+          style={[styles.premiumBtn, { flexDirection: isRTL ? "row-reverse" : "row" }]}
         >
           <Feather name={icon} size={18} color="#FFFFFF" />
           <Text style={styles.premiumBtnText}>{label}</Text>

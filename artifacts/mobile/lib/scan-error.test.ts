@@ -26,7 +26,10 @@ describe("describeScanError", () => {
 
   it("maps AI-disabled (403 + code) distinctly from generic auth failures", () => {
     expect(describeScanError(403, { code: "AI_DISABLED" }).key).toBe("capture.errAiDisabled");
-    expect(describeScanError(403, {}).key).toBe("capture.errAuth");
+    // Phase 2 Batch 1: a 403 is a refusal, not an expired session — it no longer
+    // tells the user to sign in again. Only a 401 does.
+    expect(describeScanError(403, {}).key).toBe("capture.errPermission");
+    expect(describeScanError(403, { code: "FEATURE_NOT_ENTITLED" }).key).toBe("capture.errNotEntitled");
     expect(describeScanError(401, {}).key).toBe("capture.errAuth");
   });
 
@@ -41,6 +44,26 @@ describe("describeScanError", () => {
     const plain = describeScanError(503, { error: "Upstream unavailable" });
     expect(plain.key).toBe("capture.errOcr");
     expect(plain.serverMessage).toBe("Upstream unavailable");
+  });
+
+  it("maps a provider outage (503 AI_PROVIDER_UNAVAILABLE) and a reached platform limit (503 AI_PLATFORM_LIMIT_REACHED) to the localized AI-unavailable message — never to retake-the-photo", () => {
+    for (const code of ["AI_PROVIDER_UNAVAILABLE", "AI_PLATFORM_LIMIT_REACHED"]) {
+      const d = describeScanError(503, { code, error: "AI card reading is temporarily unavailable. You can still add the contact manually, or capture it by QR code or NFC." });
+      expect(d.key, code).toBe("capture.errAiUnavailable");
+      expect(d.serverMessage, code).toBeNull(); // localized key preferred (Arabic users get Arabic)
+      expect(d.key).not.toBe("capture.errOcr");
+    }
+    // The message tells the user what still works, in both languages.
+    const lookup = (obj: Record<string, unknown>) => (obj.capture as Record<string, string>).errAiUnavailable;
+    expect(lookup(en as Record<string, unknown>)).toMatch(/manually/);
+    expect(lookup(en as Record<string, unknown>)).toMatch(/QR/);
+    expect(lookup(en as Record<string, unknown>)).toMatch(/NFC/);
+    expect(lookup(ar as Record<string, unknown>)).toMatch(/QR/);
+    expect(lookup(ar as Record<string, unknown>)).toMatch(/NFC/);
+    // A client that predates this mapping sees a 503 without a known code: the server's own sentence is shown.
+    const legacy = describeScanError(503, { error: "AI card reading is temporarily unavailable." });
+    expect(legacy.key).toBe("capture.errOcr");
+    expect(legacy.serverMessage).toBe("AI card reading is temporarily unavailable.");
   });
 
   it("maps size rejections from both transport (413) and validation (400 + code)", () => {
@@ -78,13 +101,20 @@ describe("describeScanError", () => {
       "capture.errNoCard",
       "capture.errAiDisabled",
       "capture.errAiNotConfigured",
+      "capture.errAiUnavailable",
       "capture.errTooLarge",
       "capture.errInvalid",
       "capture.errHeic",
       "capture.errOcr",
       "capture.errAuth",
+      "capture.errPermission",
+      "capture.errNotEntitled",
+      "capture.errLimit",
+      "capture.errNetwork",
       "capture.errServer",
       "capture.captureFailed",
+      "capture.keptForLater",
+      "batch.keepForLater",
       "batch.retryOcr",
       "batch.readError",
     ];

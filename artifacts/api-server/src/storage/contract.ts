@@ -172,6 +172,8 @@ export interface ObjectHead {
   generation?: string | null;
   /** Ownership marker (inventory row id) stored with the object, when the provider keeps metadata. */
   owner?: string | null;
+  /** Provider checksum of the stored bytes (base64 big-endian crc32c, as the GCS JSON API reports it), when known. */
+  crc32c?: string | null;
 }
 
 export interface GetOptions {

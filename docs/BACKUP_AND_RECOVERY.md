@@ -148,6 +148,14 @@ Installed entries (`crontab -l` as `leadpro`; verified byte-identical by the act
 45 3 * * * BACKUP_DIR=/opt/lead-capture-pro/backups/postgres BACKUP_MAX_AGE_HOURS=4 bash /opt/lead-capture-pro/app/docker/scripts/backup-check.sh >> /opt/lead-capture-pro/backups/postgres/backup.log 2>&1
 ```
 
+- **Shared-VPS coordinator (vps-op v3):**
+  the backup stays **unwrapped by design** — it takes no vps-op lock, so a
+  running deploy can never make it skip a night, and the two lines above stay
+  byte-identical. The coordinator's build admission sees the backup's own lock
+  (`.backup.lock`): a deploy that starts during the backup waits, then runs.
+  Open question for the coordinator team: if that detection test-acquires the
+  lock, it can race the backup's `flock -n` and make one run exit 75 ("already
+  running") — `docs/VPS_COORDINATION_AND_HARDENING.md` §1 V.7.
 - **Retention:** `KEEP=14` (two weeks of daily dumps; ≈0.4 MB each today).
   The script default stays 7 for manual use.
 - **Log handling:** both jobs append to `backup.log` inside the 700 directory

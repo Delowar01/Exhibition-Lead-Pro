@@ -44,6 +44,9 @@ jobs:
           node-version: 24.13.0
           cache: pnpm
 
+      - name: Shared-VPS coordinator integration — static checks (nothing executed)
+        run: bash docker/scripts/test/vps-op-static.check.sh
+
       - name: Install (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
@@ -74,7 +77,17 @@ jobs:
     # Never auto-deploy anything except the develop ref.
     if: github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 55 min, not 30. Before anything runs, the shared-VPS coordinator may
+    # wait up to 600 s for the host lock (host maintenance; the coordinator's
+    # default) and up to 900 s for the build lock, then for admission and the
+    # protected period (the CI build wait; if admission has its own budget of
+    # the same size, another 900 s). A deploy takes 3-4.5 min (hosted runs
+    # 24-26); a failed one adds the 150 s health wait, a rollback rebuild and a
+    # second health wait (~7 min). Worst case ≈ 10 + 15 + 15 + 4.5 + 7 ≈ 51.5
+    # min. deploy-vps.sh survives a lost session (SIGPIPE ignored, host log),
+    # so a job timeout no longer cuts a deploy in half — but it would hide
+    # the result, hence the margin.
+    timeout-minutes: 55
     steps:
       - name: Install SSH key and pinned host key
         env:
@@ -88,24 +101,50 @@ jobs:
           printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Deploy exact commit over SSH
+      - name: Deploy exact commit over SSH (coordinated by vps-op lcp build)
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_PORT: ${{ secrets.VPS_PORT }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
+          set -uo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected commit id"; exit 1; }
+          [[ "$VPS_DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "::error::VPS_DEPLOY_PATH has an unexpected shape"; exit 1; }
+          # The WHOLE remote command runs under `vps-op lcp build`: the LCP
+          # project lock, the host-wide build lock, admission and the protected
+          # period are all granted BEFORE the fetch and the checkout, so a 75
+          # leaves HEAD = current-deploy.sha. The first step proves the build
+          # lock is held by this command's coordinator (`vps-op verify`); if it
+          # cannot (e.g. a coordinator without `verify`), the command stops with
+          # 64 before any change. deploy-vps.sh's guard then sees the LCP build
+          # ancestor and runs directly. VPS_OP_BUILD_WAIT=900 is the ONLY vps-op
+          # variable automation may set (contract §14). The fetch is bounded
+          # (5 min; it runs under the host-wide build lock and git has no
+          # network timeout), and the deploy is exec'd so that it is the
+          # coordinator's direct child: a stop request reaches it, and it
+          # forwards the stop to its running step.
           # Host-key verification is mandatory: the pinned key from
           # VPS_KNOWN_HOSTS is the only accepted identity. Never use
           # StrictHostKeyChecking=no here.
+          rc=0
           ssh -i ~/.ssh/deploy_key \
               -p "$VPS_PORT" \
               -o UserKnownHostsFile=~/.ssh/known_hosts \
               -o StrictHostKeyChecking=yes \
               -o IdentitiesOnly=yes \
+              -o BatchMode=yes \
+              -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=6 \
               "$VPS_USER@$VPS_HOST" \
-              "set -euo pipefail; \
-               cd '$VPS_DEPLOY_PATH'; \
-               git fetch --quiet origin develop; \
-               git -c advice.detachedHead=false checkout --quiet --detach '$GITHUB_SHA'; \
-               DEPLOY_PATH='$VPS_DEPLOY_PATH' bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop"
+              "VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -c \"set -euo pipefail; /usr/local/sbin/vps-op verify lcp build || { echo 'vps-op: the build lock of this command is not provable — nothing changed' >&2; exit 64; }; cd '$VPS_DEPLOY_PATH'; timeout 5m git fetch --quiet origin develop; git -c advice.detachedHead=false checkout --quiet --detach '$GITHUB_SHA'; DEPLOY_PATH='$VPS_DEPLOY_PATH' exec bash docker/scripts/deploy-vps.sh '$GITHUB_SHA' develop\"" \
+              </dev/null || rc=$?
+          case "$rc" in
+            0)   echo "deployed $GITHUB_SHA";;
+            75)  echo "::error::VPS busy (exit 75): another LCP operation, the host-wide build lock, build admission (memory, pressure, scanner, a running backup) or the protected period (no LCP deploy starts 04:00-05:15 UTC: 04:15-05:15 plus the 15-min estimate). NOTHING was changed — retry later."; exit 75;;
+            64)  echo "::error::vps-op refused the invocation (exit 64: identity, nesting, bypass, stream or an unprovable lock). Nothing was changed. Fix the invocation; do not retry blindly."; exit 64;;
+            70)  echo "::error::vps-op lock file missing (exit 70): infrastructure problem on the VPS. Nothing was changed. Stop and report it."; exit 70;;
+            124) echo "::error::git fetch on the VPS did not finish within 5 min (exit 124), before the checkout. Nothing was changed — retry later."; exit 124;;
+            255) echo "::error::SSH failed or the session was lost (exit 255). The deployment may not have started, may still be running on the VPS, or may have finished: its outcome is UNKNOWN here. Check read-only before re-running (a re-run while it still runs gets 75): cat /opt/lead-capture-pro/env/current-deploy.sha; git -C <deploy path> rev-parse HEAD; tail -n 40 /opt/lead-capture-pro/env/deploy.log"; exit 255;;
+            *)   echo "::error::deployment failed on the VPS (exit $rc). The last line of the output above is deploy-vps.sh's final state: HEAD vs current-deploy.sha ('settled' = HEAD is back at the deployed commit; 'DIFFERENT' = see the lines before it). Full output: /opt/lead-capture-pro/env/deploy.log on the VPS."; exit "$rc";;
+          esac

@@ -92,6 +92,8 @@ import { db, companiesTable, documentsTable, documentVersionsTable, executiveRep
 import { and, eq, isNull } from "drizzle-orm";
 import { config } from "../config.js";
 import { logger } from "../lib/logger.js";
+import { assertFeatureEntitled } from "../lib/feature-entitlements.js";
+import type { PlanFeatureKey } from "../lib/billing/plan-versions.js";
 import { AppError } from "../middlewares/errorHandler.js";
 import { canAccessCompany, type AuthUser } from "../middlewares/requireAuth.js";
 import type { Executor } from "../repositories/base.js";
@@ -103,7 +105,7 @@ import { isNativeHandle, legacyLocation, mirrorLocation } from "../storage/legac
 import { bump, storageCounters } from "../storage/metrics.js";
 import { getLegacyDriver, getMirrorDriver, getPrimaryDriver, storageConfigured, storageMode } from "../storage/registry.js";
 import { sanitizeStorageError } from "../storage/log-safety.js";
-import { VerifyingStream, needsVerification } from "../storage/verify.js";
+import { VerifyingStream } from "../storage/verify.js";
 import { getQueue } from "../lib/jobs/queue.js";
 
 export { isNativeHandle, legacyLocation } from "../storage/legacy.js";
@@ -623,6 +625,36 @@ export function permissionForKind(kind: StorageKind, op: ByteOp): { module: stri
   }
 }
 
+/**
+ * Release correction E1 — the PLAN FEATURE that owns the bytes of an object
+ * kind (null = not a plan-gated feature). The byte routes are a second entry
+ * point to the same data as the feature's own module, so they apply the same
+ * entitlement: a tenant denied `documents` cannot fetch or upload document
+ * bytes through /files, and a tenant denied `executive.intelligence` cannot
+ * fetch a previously generated report. Exports, scan images and logos are not
+ * plan-gated (only export SCHEDULES are, at their own route).
+ *
+ * The decision is made by the BYTE ROUTES (routes/files.ts), for the
+ * authenticated tenant user — like every other plan-feature gate. This service
+ * stays a principal-agnostic storage layer.
+ */
+export function featureForKind(kind: StorageKind): PlanFeatureKey | null {
+  switch (kind) {
+    case "document":
+      return "documents";
+    case "report":
+      return "executive.intelligence";
+    default:
+      return null;
+  }
+}
+
+/** Throws the standard FEATURE_NOT_ENTITLED 403 when the caller's plan denies the feature owning this object kind. */
+export function assertKindEntitled(user: AuthUser, kind: StorageKind): void {
+  const feature = featureForKind(kind);
+  if (feature) assertFeatureEntitled(user, feature);
+}
+
 export function userHasPermission(user: AuthUser, required: { module: string; actions: string[] } | null): boolean {
   if (!required) return true;
   if (user.role === "platform_owner" || user.role === "primary_admin") return true;
@@ -965,11 +997,17 @@ export async function locateCopies(row: StorageObjectRow): Promise<LocatedCopy[]
  * natively written GCS object) is verified against the inventory size / digest
  * while it streams; the filesystem driver authenticates its own envelope. A
  * row with no stored digest (pre-B25 legacy object not yet copied + verified)
- * streams on provider-level integrity only.
+ * streams on provider-level integrity only — but EVERY bucket copy still goes
+ * through the verifier, which holds back its final chunk until the provider
+ * stream has ended cleanly: the SDK checks a download (crc32c / md5) only after
+ * its last byte, so without the hold-back a corrupted copy of such a row reached
+ * the client complete (all Content-Length bytes) before the failure arrived; now
+ * it can only end as a truncated transfer. Cost: one chunk (≤ 64 KiB) held and
+ * one chunk interval of first-byte latency.
  */
 function verifiedStream(row: StorageObjectRow, copy: LocatedCopy, source: Readable): Readable {
   const expected = { sizeBytes: row.sizeBytes, sha256: row.sha256 };
-  if (copy.driver.kind !== "gcs" || !needsVerification(expected)) return source;
+  if (copy.driver.kind !== "gcs") return source;
   const verifier = new VerifyingStream(expected);
   // Registered BEFORE any consumer: counted and logged synchronously with the
   // stream error, so a mismatch is observable the moment the consumer fails.

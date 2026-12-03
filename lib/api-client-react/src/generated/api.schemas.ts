@@ -167,7 +167,7 @@ export interface ErrorResponse {
   error: string;
   /** Correlates this response with server logs (also returned as the X-Request-Id header). */
   requestId?: string;
-  /** Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when the AI provider holds no credential; no provider call is made; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state). */
+  /** Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; AI_TENANT_NOT_AUTHORIZED — 403 when restricted acceptance mode is on and the caller's company is not on the platform's AI allow-list, refused before any rate limit, reservation, provider or fallback and without a ledger row; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state). */
   code?: string;
   /** Present on rate-limit responses; mirrors the Retry-After header. */
   retryAfterSeconds?: number;
@@ -465,6 +465,57 @@ export interface SubscriptionSummary {
   cancelAtPeriodEnd: boolean;
 }
 
+/**
+ * legacy = grandfathered (every catalog feature allowed); enforced = the published version's feature matrix is enforced; invalid = the version reference failed integrity checks (every feature denied, fail closed)
+ */
+export type TenantEntitlementsFeatureEnforcement = typeof TenantEntitlementsFeatureEnforcement[keyof typeof TenantEntitlementsFeatureEnforcement];
+
+
+export const TenantEntitlementsFeatureEnforcement = {
+  legacy: 'legacy',
+  enforced: 'enforced',
+  invalid: 'invalid',
+} as const;
+
+export type TrialEndPolicyViewEndOutcome = typeof TrialEndPolicyViewEndOutcome[keyof typeof TrialEndPolicyViewEndOutcome];
+
+
+export const TrialEndPolicyViewEndOutcome = {
+  blocked: 'blocked',
+  read_only: 'read_only',
+} as const;
+
+export interface TrialEndPolicyView {
+  endOutcome: TrialEndPolicyViewEndOutcome;
+  readOnlyGraceDays: number;
+  /**
+     * trialExpiresAt + readOnlyGraceDays when the outcome is read_only and a trial end exists; null otherwise
+     * @nullable
+     */
+  graceEndsAt: string | null;
+}
+
+/**
+ * Effective allow/deny per catalog feature key
+ */
+export type TenantEntitlementsFeatures = {[key: string]: boolean};
+
+/**
+ * Batch 41 (PB-3) — the tenant's resolved feature entitlements and trial-end policy, derived from the same server decision the API enforces (requireFeature); clients show or hide capabilities from this, never from plan metadata
+ */
+export interface TenantEntitlements {
+  /**
+     * The pinned plan version (null = legacy NULL reference)
+     * @nullable
+     */
+  planVersionId: number | null;
+  /** legacy = grandfathered (every catalog feature allowed); enforced = the published version's feature matrix is enforced; invalid = the version reference failed integrity checks (every feature denied, fail closed) */
+  featureEnforcement: TenantEntitlementsFeatureEnforcement;
+  /** Effective allow/deny per catalog feature key */
+  features: TenantEntitlementsFeatures;
+  trialPolicy: TrialEndPolicyView;
+}
+
 export type UserPermissions = {[key: string]: string[]};
 
 export interface User {
@@ -509,6 +560,8 @@ export interface User {
   teamName?: string | null;
   createdAt: string;
   subscription?: SubscriptionSummary | null;
+  /** Batch 41 — null for platform operators and users without a tenant subscription */
+  entitlements?: TenantEntitlements | null;
 }
 
 /**
@@ -1486,17 +1539,6 @@ export interface ProfileActivity {
   devices: ProfileActivityDevicesItem[];
 }
 
-export type CompanyPlan = typeof CompanyPlan[keyof typeof CompanyPlan];
-
-
-export const CompanyPlan = {
-  free: 'free',
-  starter: 'starter',
-  professional: 'professional',
-  business: 'business',
-  enterprise: 'enterprise',
-} as const;
-
 export type CompanyStatus = typeof CompanyStatus[keyof typeof CompanyStatus];
 
 
@@ -1535,14 +1577,18 @@ export interface Company {
   primaryContactEmail?: string | null;
   /** @nullable */
   logoUrl?: string | null;
-  plan: CompanyPlan;
+  /** Plan slug (one of the fixed catalog ids or a builder-created plan) */
+  plan: string;
   status: CompanyStatus;
   /** @nullable */
   suspendedReason?: string | null;
   /** @nullable */
   trialEndsAt?: string | null;
+  /** Users of the company that exist today (deleted accounts are not counted) */
   userCount?: number;
+  /** Contacts of the company that exist today (deleted contacts are not counted) */
   contactCount?: number;
+  /** Captures of the company that exist today — card scans sent for OCR and contacts saved without OCR (deleted rows are not counted). The per-company share of the platform dashboard's totalCaptures, not its OCR card-scan figure. */
   scanCount?: number;
   subscription?: SubscriptionSummary | null;
   createdAt: string;
@@ -1554,17 +1600,6 @@ export interface CompanyList {
   page: number;
   limit: number;
 }
-
-export type CompanyInputPlan = typeof CompanyInputPlan[keyof typeof CompanyInputPlan];
-
-
-export const CompanyInputPlan = {
-  free: 'free',
-  starter: 'starter',
-  professional: 'professional',
-  business: 'business',
-  enterprise: 'enterprise',
-} as const;
 
 export interface CompanyInput {
   name: string;
@@ -1590,7 +1625,13 @@ export interface CompanyInput {
   primaryContactName?: string | null;
   /** @nullable */
   primaryContactEmail?: string | null;
-  plan?: CompanyInputPlan;
+  /**
+     * A PUBLISHED plan slug (fixed catalog id or builder-created plan)
+     * @minLength 2
+     * @maxLength 40
+     * @pattern ^[a-z][a-z0-9-]{1,39}$
+     */
+  plan?: string;
 }
 
 export interface CompanyUpdate {
@@ -1738,7 +1779,10 @@ export interface Contact {
   followUpDate?: string | null;
   /** @nullable */
   followUpTime?: string | null;
-  /** @nullable */
+  /**
+     * The captured card image: the relative path of a live scan image of the contact's own tenant (`/api/scans/{scanId}/image`) or an inline `data:image/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).
+     * @nullable
+     */
   cardImageUrl?: string | null;
   /** @nullable */
   eventId?: number | null;
@@ -1841,10 +1885,15 @@ export interface ContactInput {
   assignedToId?: number | null;
   /** @nullable */
   organizationId?: number | null;
-  /** @nullable */
+  /**
+     * The captured card image. Exactly one of two forms: the relative path of a scan image of the SAME tenant (`/api/scans/{scanId}/image`, no host, no query), or an inline `data:image/(png|jpeg|webp);base64,…` image no larger than the scan image limit (10 MB decoded). Anything else is refused with 400; a path naming a scan of another tenant or no scan is refused with 400 "Invalid cardImageUrl".
+     * @maxLength 13981039
+     * @nullable
+     * @pattern ^(/api/scans/[1-9][0-9]{0,9}/image|data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2})$
+     */
   cardImageUrl?: string | null;
   /**
-     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record.
+     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record. A scan already linked to a live contact is saved once: the server responds 409 ScanAlreadySaved with that contact and creates or re-links nothing (recording the capture on that same contact with add_interaction stays allowed).
      * @nullable
      */
   scanId?: number | null;
@@ -3187,6 +3236,22 @@ export interface ExistingContactFound {
   lastInteractionDate?: string | null;
 }
 
+export type ScanAlreadySavedCode = typeof ScanAlreadySavedCode[keyof typeof ScanAlreadySavedCode];
+
+
+export const ScanAlreadySavedCode = {
+  scan_already_saved: 'scan_already_saved',
+} as const;
+
+/**
+ * Returned (409) by POST /contacts when the scan named by scanId is already linked to a live contact of the tenant: the card was saved before (an earlier save whose answer was lost, another device). Nothing is created and the scan is not re-linked.
+ */
+export interface ScanAlreadySaved {
+  code: ScanAlreadySavedCode;
+  message: string;
+  contact: Contact;
+}
+
 export type OrganizationMatchMatchType = typeof OrganizationMatchMatchType[keyof typeof OrganizationMatchMatchType];
 
 
@@ -3449,6 +3514,34 @@ export interface CalendarInviteResult {
   communication: LeadActivity;
 }
 
+/**
+ * Batch 41 (U4) — per-version AI/OCR allowances. An allowance is the CAP of the tenant's monthly budget in the Enterprise AI Layer (null = no plan allowance)
+ */
+export interface PlatformPlanAllowances {
+  /** @nullable */
+  aiTokensPerMonth: number | null;
+  /** @nullable */
+  aiCostMicroUsdPerMonth: number | null;
+}
+
+/**
+ * Partial allowances; null = no plan allowance for that budget
+ */
+export interface PlatformPlanAllowancesInput {
+  /**
+     * @minimum 0
+     * @maximum 1000000000000
+     * @nullable
+     */
+  aiTokensPerMonth?: number | null;
+  /**
+     * @minimum 0
+     * @maximum 1000000000000
+     * @nullable
+     */
+  aiCostMicroUsdPerMonth?: number | null;
+}
+
 export type EffectiveLimitResource = typeof EffectiveLimitResource[keyof typeof EffectiveLimitResource];
 
 
@@ -3581,6 +3674,12 @@ export interface Subscription {
   id: number;
   companyId: number;
   plan: string;
+  /**
+     * The pinned plan version (null = legacy NULL reference)
+     * @nullable
+     */
+  planVersionId: number | null;
+  entitlements: TenantEntitlements;
   status: SubscriptionStatus;
   billingSource: SubscriptionBillingSource;
   accessMode: SubscriptionAccessMode;
@@ -3614,6 +3713,11 @@ export interface Subscription {
 export interface PlanPrice {
   id: number;
   planId: string;
+  /**
+     * Batch 42 — null = plan-wide mapping (every published version of the plan); a value = bound to exactly that version
+     * @nullable
+     */
+  planVersionId?: number | null;
   interval: string;
   intervalCount: number;
   currency: string;
@@ -3749,6 +3853,16 @@ export interface ProviderEventDiagnostic {
 }
 
 export type PlatformSubscriptionDetail = Subscription & ({
+  /**
+     * Batch 40 — the published plan version the tenant is pinned to (null = legacy reference to the plan row until the version-1 backfill)
+     * @nullable
+     */
+  planVersionId?: number | null;
+  /**
+     * Version number of the pinned version
+     * @nullable
+     */
+  planVersion?: number | null;
   /** @nullable */
   companyName: string | null;
   limitOverrides: PlatformSubscriptionDetailLimitOverrides;
@@ -3811,7 +3925,7 @@ export interface ProviderEventList {
 }
 
 /**
- * Computed only from active provider-managed subscriptions bound to verified prices; otherwise available=false with a reason. Never an estimate.
+ * Recurring revenue computed only from active provider-managed subscriptions bound to verified prices; otherwise available=false with a reason. Never a simulated or guessed figure. It states what those subscriptions are worth per month at their prices — it is not money received.
  */
 export interface RevenueSnapshot {
   available: boolean;
@@ -3917,6 +4031,29 @@ export interface PlatformBillingStatus {
 }
 
 /**
+ * Batch 42 — plan-wide or bound to one version (strict identity, immutable)
+ */
+export type PlatformPlanPriceScope = typeof PlatformPlanPriceScope[keyof typeof PlatformPlanPriceScope];
+
+
+export const PlatformPlanPriceScope = {
+  plan: 'plan',
+  version: 'version',
+} as const;
+
+/**
+ * @nullable
+ */
+export type PlatformPlanPricePlanVersionState = typeof PlatformPlanPricePlanVersionState[keyof typeof PlatformPlanPricePlanVersionState] | null;
+
+
+export const PlatformPlanPricePlanVersionState = {
+  draft: 'draft',
+  published: 'published',
+  retired: 'retired',
+} as const;
+
+/**
  * Verified provider mode of the price at registration
  */
 export type PlatformPlanPriceProviderMode = typeof PlatformPlanPriceProviderMode[keyof typeof PlatformPlanPriceProviderMode];
@@ -3928,6 +4065,18 @@ export const PlatformPlanPriceProviderMode = {
 } as const;
 
 export type PlatformPlanPrice = PlanPrice & ({
+  /** Batch 42 — plan-wide or bound to one version (strict identity, immutable) */
+  scope?: PlatformPlanPriceScope;
+  /**
+     * Version number of the bound version (null when plan-wide)
+     * @nullable
+     */
+  planVersion?: number | null;
+  /** @nullable */
+  planVersionState?: PlatformPlanPricePlanVersionState;
+  verified?: boolean;
+  /** The price was verified in the provider mode the platform is configured for */
+  modeMatches?: boolean;
   /** @nullable */
   providerPriceRef?: string | null;
   /** @nullable */
@@ -3942,19 +4091,1447 @@ export interface PlatformPlanPriceList {
   prices: PlatformPlanPrice[];
 }
 
-export type PlatformSetSubscriptionPlanInputPlan = typeof PlatformSetSubscriptionPlanInputPlan[keyof typeof PlatformSetSubscriptionPlanInputPlan];
+/**
+ * Plan default limits (null = unlimited / not enforced)
+ */
+export interface PlatformPlanLimits {
+  /** @nullable */
+  contacts: number | null;
+  /** @nullable */
+  events: number | null;
+  /** @nullable */
+  admins: number | null;
+  /** @nullable */
+  employees: number | null;
+  /** @nullable */
+  scans: number | null;
+  /** @nullable */
+  storageMb: number | null;
+}
+
+export type PlatformPlanSubscriptionCountsByStatus = {
+  trialing: number;
+  active: number;
+  past_due: number;
+  cancelled: number;
+  expired: number;
+  suspended: number;
+};
+
+export type PlatformPlanSubscriptionCountsByBillingSource = {
+  manual: number;
+  stripe: number;
+};
+
+export interface PlatformPlanSubscriptionCounts {
+  total: number;
+  byStatus: PlatformPlanSubscriptionCountsByStatus;
+  byBillingSource: PlatformPlanSubscriptionCountsByBillingSource;
+  /** Subscriptions on this plan carrying at least one numeric per-tenant limit override */
+  withOverrides: number;
+}
+
+/**
+ * The plan row's feature flags (mirror of the current published version's fixed feature matrix; informational — feature gating is not enforced until PB-3)
+ */
+export type PlatformPlanOverviewFeatures = {[key: string]: boolean};
+
+/**
+ * Plan lifecycle state (Batch 40)
+ */
+export type PlatformPlanOverviewStatus = typeof PlatformPlanOverviewStatus[keyof typeof PlatformPlanOverviewStatus];
 
 
-export const PlatformSetSubscriptionPlanInputPlan = {
-  free: 'free',
-  starter: 'starter',
-  professional: 'professional',
-  business: 'business',
-  enterprise: 'enterprise',
+export const PlatformPlanOverviewStatus = {
+  draft: 'draft',
+  published: 'published',
+  archived: 'archived',
 } as const;
 
+/**
+ * versioned once the plan has a published version; not_versioned = legacy (the plan row is the only source until the version-1 backfill / first publication)
+ */
+export type PlatformPlanOverviewVersioning = typeof PlatformPlanOverviewVersioning[keyof typeof PlatformPlanOverviewVersioning];
+
+
+export const PlatformPlanOverviewVersioning = {
+  not_versioned: 'not_versioned',
+  versioned: 'versioned',
+} as const;
+
+export type PlatformPlanVersionSummaryState = typeof PlatformPlanVersionSummaryState[keyof typeof PlatformPlanVersionSummaryState];
+
+
+export const PlatformPlanVersionSummaryState = {
+  draft: 'draft',
+  published: 'published',
+  retired: 'retired',
+} as const;
+
+export interface PlatformPlanVersionSummary {
+  id: number;
+  version: number;
+  state: PlatformPlanVersionSummaryState;
+  /** @nullable */
+  publishedAt: string | null;
+  /** @nullable */
+  retiredAt: string | null;
+  subscribers: number;
+}
+
+export interface PlatformPlanOverview {
+  id: string;
+  name: string;
+  /** @nullable */
+  description: string | null;
+  sortOrder: number;
+  isActive: boolean;
+  /** One of the five fixed catalog identities */
+  seeded: boolean;
+  trialDays: number;
+  limits: PlatformPlanLimits;
+  /** The plan row's feature flags (mirror of the current published version's fixed feature matrix; informational — feature gating is not enforced until PB-3) */
+  features: PlatformPlanOverviewFeatures;
+  prices: PlatformPlanPrice[];
+  activePriceCount: number;
+  subscriptions: PlatformPlanSubscriptionCounts;
+  /** Plan lifecycle state (Batch 40) */
+  status: PlatformPlanOverviewStatus;
+  /** versioned once the plan has a published version; not_versioned = legacy (the plan row is the only source until the version-1 backfill / first publication) */
+  versioning: PlatformPlanOverviewVersioning;
+  currentVersion: PlatformPlanVersionSummary | null;
+  draft: PlatformPlanVersionSummary | null;
+  versionCount: number;
+  publishedVersionCount: number;
+  retiredVersionCount: number;
+  /** Subscribers pinned to a published version of this plan */
+  pinnedSubscriptions: number;
+  /** Subscribers still referencing the plan row (legacy NULL reference); publication is refused while any exist */
+  unpinnedSubscriptions: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * The platform DEFAULT end-of-trial outcome (U5); a published plan version may configure read_only with a 1–90 day grace
+ */
+export type PlatformPlanTrialPolicyEndOfTrialOutcome = typeof PlatformPlanTrialPolicyEndOfTrialOutcome[keyof typeof PlatformPlanTrialPolicyEndOfTrialOutcome];
+
+
+export const PlatformPlanTrialPolicyEndOfTrialOutcome = {
+  blocked: 'blocked',
+} as const;
+
+export interface PlatformPlanTrialPolicy {
+  defaultTrialDays: number;
+  configuredTrialDays: number;
+  /** The platform DEFAULT end-of-trial outcome (U5); a published plan version may configure read_only with a 1–90 day grace */
+  endOfTrialOutcome: PlatformPlanTrialPolicyEndOfTrialOutcome;
+  /** The platform default grace (0); per-version grace is shown on the version */
+  readOnlyGraceDays: number;
+  manualTrialExpirySweep: boolean;
+  /** The resolver rule of record, stated for display only */
+  rule: string;
+}
+
+export type PlatformPlanCatalogLimitResourcesItem = typeof PlatformPlanCatalogLimitResourcesItem[keyof typeof PlatformPlanCatalogLimitResourcesItem];
+
+
+export const PlatformPlanCatalogLimitResourcesItem = {
+  contacts: 'contacts',
+  events: 'events',
+  admins: 'admins',
+  employees: 'employees',
+  scans: 'scans',
+  storageMb: 'storageMb',
+} as const;
+
+export type PlatformPlanCatalogProvider = {
+  kind: string;
+  available: boolean;
+  /** @nullable */
+  stripeMode: string | null;
+};
+
+export interface PlatformPlanCatalog {
+  plans: PlatformPlanOverview[];
+  limitResources: PlatformPlanCatalogLimitResourcesItem[];
+  trialPolicy: PlatformPlanTrialPolicy;
+  provider: PlatformPlanCatalogProvider;
+  /** The fixed feature catalog (U2) every version carries */
+  featureCatalog: string[];
+  /** false since Batch 40 — plans change through drafts and immutable published versions; published versions are never edited in place */
+  readOnly: boolean;
+  generatedAt: string;
+}
+
+export type PlatformPlanDetailOverridesByResource = {
+  contacts: number;
+  events: number;
+  admins: number;
+  employees: number;
+  scans: number;
+  storageMb: number;
+};
+
+export type PlatformPlanDetailOverrides = {
+  tenantsWithAnyOverride: number;
+  byResource: PlatformPlanDetailOverridesByResource;
+};
+
+export type PlatformPlanDetail = PlatformPlanOverview & {
+  overrides: PlatformPlanDetailOverrides;
+};
+
+export type PlatformEffectiveLimitPreviewRowResource = typeof PlatformEffectiveLimitPreviewRowResource[keyof typeof PlatformEffectiveLimitPreviewRowResource];
+
+
+export const PlatformEffectiveLimitPreviewRowResource = {
+  contacts: 'contacts',
+  events: 'events',
+  admins: 'admins',
+  employees: 'employees',
+  scans: 'scans',
+  storageMb: 'storageMb',
+} as const;
+
+export type PlatformEffectiveLimitPreviewRowSource = typeof PlatformEffectiveLimitPreviewRowSource[keyof typeof PlatformEffectiveLimitPreviewRowSource];
+
+
+export const PlatformEffectiveLimitPreviewRowSource = {
+  override: 'override',
+  plan: 'plan',
+  unlimited: 'unlimited',
+} as const;
+
+export interface PlatformEffectiveLimitPreviewRow {
+  resource: PlatformEffectiveLimitPreviewRowResource;
+  /**
+     * The previewed plan's default (null = unlimited)
+     * @nullable
+     */
+  planDefault: number | null;
+  /**
+     * The tenant's own numeric override (null = none)
+     * @nullable
+     */
+  override: number | null;
+  /**
+     * override ?? plan default ?? unlimited, from the single resolver
+     * @nullable
+     */
+  effective: number | null;
+  source: PlatformEffectiveLimitPreviewRowSource;
+  /**
+     * The tenant's effective limit on its current plan
+     * @nullable
+     */
+  currentEffective: number | null;
+  /** effective differs from currentEffective */
+  changes: boolean;
+  used: number;
+  measurable: boolean;
+  /** @nullable */
+  remaining: number | null;
+  /** Measured usage already exceeds the previewed effective limit (informational) */
+  exceeds: boolean;
+}
+
+export type PlatformEffectiveLimitPreviewAccessMode = typeof PlatformEffectiveLimitPreviewAccessMode[keyof typeof PlatformEffectiveLimitPreviewAccessMode];
+
+
+export const PlatformEffectiveLimitPreviewAccessMode = {
+  full: 'full',
+  read_only: 'read_only',
+  blocked: 'blocked',
+} as const;
+
+export type PlatformEffectiveLimitPreviewFeatureEnforcementPreview = typeof PlatformEffectiveLimitPreviewFeatureEnforcementPreview[keyof typeof PlatformEffectiveLimitPreviewFeatureEnforcementPreview];
+
+
+export const PlatformEffectiveLimitPreviewFeatureEnforcementPreview = {
+  legacy: 'legacy',
+  enforced: 'enforced',
+} as const;
+
+export type PlatformEffectiveLimitPreviewFeatureEnforcementCurrent = typeof PlatformEffectiveLimitPreviewFeatureEnforcementCurrent[keyof typeof PlatformEffectiveLimitPreviewFeatureEnforcementCurrent];
+
+
+export const PlatformEffectiveLimitPreviewFeatureEnforcementCurrent = {
+  legacy: 'legacy',
+  enforced: 'enforced',
+  invalid: 'invalid',
+} as const;
+
+/**
+ * Batch 41 — the previewed version's enforcement mode vs the tenant's current mode
+ */
+export type PlatformEffectiveLimitPreviewFeatureEnforcement = {
+  preview: PlatformEffectiveLimitPreviewFeatureEnforcementPreview;
+  current: PlatformEffectiveLimitPreviewFeatureEnforcementCurrent;
+};
+
+export type PlatformEffectiveLimitPreviewTrialPolicy = {
+  preview: TrialEndPolicyView;
+  current: TrialEndPolicyView;
+};
+
+export type PlatformEffectiveLimitPreviewAiAllowancesTenantOverride = {
+  /** @nullable */
+  monthlyTokenBudget: number | null;
+  /** @nullable */
+  monthlyCostBudgetMicroUsd: number | null;
+};
+
+export type PlatformAiAllowancePreviewSourceTokens = typeof PlatformAiAllowancePreviewSourceTokens[keyof typeof PlatformAiAllowancePreviewSourceTokens];
+
+
+export const PlatformAiAllowancePreviewSourceTokens = {
+  tenant: 'tenant',
+  plan: 'plan',
+  none: 'none',
+} as const;
+
+export type PlatformAiAllowancePreviewSourceCost = typeof PlatformAiAllowancePreviewSourceCost[keyof typeof PlatformAiAllowancePreviewSourceCost];
+
+
+export const PlatformAiAllowancePreviewSourceCost = {
+  tenant: 'tenant',
+  plan: 'plan',
+  none: 'none',
+} as const;
+
+export type PlatformAiAllowancePreviewSource = {
+  tokens: PlatformAiAllowancePreviewSourceTokens;
+  cost: PlatformAiAllowancePreviewSourceCost;
+};
+
+export interface PlatformAiAllowancePreview {
+  allowance: PlatformPlanAllowances;
+  /** @nullable */
+  effectiveTokenBudget: number | null;
+  /** @nullable */
+  effectiveCostBudgetMicroUsd: number | null;
+  source: PlatformAiAllowancePreviewSource;
+}
+
+/**
+ * Batch 41 (U4) — tenant AI budget overrides, the previewed and current plan allowances and the effective budget with its source (the plan allowance caps the tenant's own budget; without an allowance the tenant value applies, or none)
+ */
+export type PlatformEffectiveLimitPreviewAiAllowances = {
+  tenantOverride: PlatformEffectiveLimitPreviewAiAllowancesTenantOverride;
+  preview: PlatformAiAllowancePreview;
+  current: PlatformAiAllowancePreview;
+};
+
+export interface PlatformEffectiveFeaturePreviewRow {
+  feature: string;
+  label: string;
+  /** The flag recorded in the previewed snapshot */
+  recorded: boolean;
+  /** What the previewed version would entitle (all true under legacy enforcement) */
+  previewAllowed: boolean;
+  /** What the tenant is entitled to today */
+  currentAllowed: boolean;
+  changes: boolean;
+}
+
+export interface PlatformEffectiveLimitPreview {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+  currentPlan: string;
+  /** @nullable */
+  currentPlanVersionId: number | null;
+  previewPlan: string;
+  /**
+     * The version whose limits were previewed (the plan's current published version by default; null = legacy plan row)
+     * @nullable
+     */
+  previewVersionId: number | null;
+  /** @nullable */
+  previewVersion: number | null;
+  /**
+     * draft | published | retired (null = legacy plan row)
+     * @nullable
+     */
+  previewVersionState: string | null;
+  isCurrentPlan: boolean;
+  status: string;
+  accessMode: PlatformEffectiveLimitPreviewAccessMode;
+  billingSource: string;
+  rows: PlatformEffectiveLimitPreviewRow[];
+  changedResources: string[];
+  blockingResources: string[];
+  /** Batch 41 — the previewed version's enforcement mode vs the tenant's current mode */
+  featureEnforcement: PlatformEffectiveLimitPreviewFeatureEnforcement;
+  features: PlatformEffectiveFeaturePreviewRow[];
+  changedFeatures: string[];
+  trialPolicy: PlatformEffectiveLimitPreviewTrialPolicy;
+  /** Batch 41 (U4) — tenant AI budget overrides, the previewed and current plan allowances and the effective budget with its source (the plan allowance caps the tenant's own budget; without an allowance the tenant value applies, or none) */
+  aiAllowances: PlatformEffectiveLimitPreviewAiAllowances;
+  readOnly: boolean;
+  generatedAt: string;
+}
+
+/**
+ * Partial limits; null = unlimited
+ */
+export interface PlatformPlanLimitsInput {
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  contacts?: number | null;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  events?: number | null;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  admins?: number | null;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  employees?: number | null;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  scans?: number | null;
+  /**
+     * @minimum 0
+     * @nullable
+     */
+  storageMb?: number | null;
+}
+
+/**
+ * The fixed feature catalog (U2); enforced server-side when the version's featureEnforcement is `enforced`, grandfathered (every feature allowed) when `legacy`
+ */
+export interface PlatformPlanFeatureMatrix {[key: string]: boolean}
+
+export type PlatformPlanTrialPolicySpecEndOutcome = typeof PlatformPlanTrialPolicySpecEndOutcome[keyof typeof PlatformPlanTrialPolicySpecEndOutcome];
+
+
+export const PlatformPlanTrialPolicySpecEndOutcome = {
+  blocked: 'blocked',
+  read_only: 'read_only',
+} as const;
+
+export interface PlatformPlanTrialPolicySpec {
+  trialDays: number;
+  eligible: boolean;
+  oncePerCompany: boolean;
+  endOutcome: PlatformPlanTrialPolicySpecEndOutcome;
+  readOnlyGraceDays: number;
+}
+
+export type PlatformPlanTrialPolicyInputEndOutcome = typeof PlatformPlanTrialPolicyInputEndOutcome[keyof typeof PlatformPlanTrialPolicyInputEndOutcome];
+
+
+export const PlatformPlanTrialPolicyInputEndOutcome = {
+  blocked: 'blocked',
+  read_only: 'read_only',
+} as const;
+
+export interface PlatformPlanTrialPolicyInput {
+  /**
+     * @minimum 0
+     * @maximum 365
+     */
+  trialDays?: number;
+  eligible?: boolean;
+  oncePerCompany?: boolean;
+  endOutcome?: PlatformPlanTrialPolicyInputEndOutcome;
+  /**
+     * @minimum 0
+     * @maximum 90
+     */
+  readOnlyGraceDays?: number;
+}
+
+export interface PlatformPlanVersionPrice {
+  id: number;
+  /**
+     * Batch 42 — the version the mapping was bound to when captured (null = plan-wide; absent on snapshots published before Batch 42)
+     * @nullable
+     */
+  planVersionId?: number | null;
+  interval: string;
+  intervalCount: number;
+  currency: string;
+  unitAmountMinor: number;
+  providerMode: string;
+  /** @nullable */
+  nickname: string | null;
+  active: boolean;
+}
+
+/**
+ * Batch 41 — absent on versions published before PB-3 (= legacy, grandfathered)
+ */
+export type PlatformPlanVersionSnapshotFeatureEnforcement = typeof PlatformPlanVersionSnapshotFeatureEnforcement[keyof typeof PlatformPlanVersionSnapshotFeatureEnforcement];
+
+
+export const PlatformPlanVersionSnapshotFeatureEnforcement = {
+  legacy: 'legacy',
+  enforced: 'enforced',
+} as const;
+
+export type PlatformPlanManualPriceInterval = typeof PlatformPlanManualPriceInterval[keyof typeof PlatformPlanManualPriceInterval];
+
+
+export const PlatformPlanManualPriceInterval = {
+  day: 'day',
+  week: 'week',
+  month: 'month',
+  year: 'year',
+} as const;
+
+export interface PlatformPlanManualPrice {
+  interval: PlatformPlanManualPriceInterval;
+  /**
+     * @minimum 1
+     * @maximum 12
+     */
+  intervalCount: number;
+  /** @pattern ^[a-z]{3}$ */
+  currency: string;
+  /**
+     * @minimum 0
+     * @maximum 1000000000
+     */
+  unitAmountMinor: number;
+  /**
+     * @maxLength 60
+     * @nullable
+     */
+  label: string | null;
+}
+
+export interface PlatformPlanVersionSnapshot {
+  name: string;
+  /** @nullable */
+  description: string | null;
+  sortOrder: number;
+  limits: PlatformPlanLimits;
+  features: PlatformPlanFeatureMatrix;
+  prices: PlatformPlanVersionPrice[];
+  /** Batch 41 — absent on versions published before PB-3 (= legacy, grandfathered) */
+  featureEnforcement?: PlatformPlanVersionSnapshotFeatureEnforcement;
+  allowances?: PlatformPlanAllowances;
+  /** Batch 42 (owner decision D2) — platform-managed price summaries recorded in the immutable snapshot (display + audit only; never billed by the product, never a provider identity) */
+  manualPrices?: PlatformPlanManualPrice[];
+}
+
+export type PlatformPlanManualPriceInputInterval = typeof PlatformPlanManualPriceInputInterval[keyof typeof PlatformPlanManualPriceInputInterval];
+
+
+export const PlatformPlanManualPriceInputInterval = {
+  day: 'day',
+  week: 'week',
+  month: 'month',
+  year: 'year',
+} as const;
+
+export interface PlatformPlanManualPriceInput {
+  interval: PlatformPlanManualPriceInputInterval;
+  /**
+     * @minimum 1
+     * @maximum 12
+     */
+  intervalCount?: number;
+  /**
+     * @minLength 3
+     * @maxLength 3
+     */
+  currency: string;
+  /**
+     * @minimum 0
+     * @maximum 1000000000
+     */
+  unitAmountMinor: number;
+  /**
+     * @maxLength 60
+     * @nullable
+     */
+  label?: string | null;
+}
+
+export type PlatformVersionPriceMappingScope = typeof PlatformVersionPriceMappingScope[keyof typeof PlatformVersionPriceMappingScope];
+
+
+export const PlatformVersionPriceMappingScope = {
+  plan: 'plan',
+  version: 'version',
+} as const;
+
+/**
+ * Batch 42 — a provider price mapping that applies to a version (plan-wide or bound to it) with its verification state against the configured provider mode
+ */
+export interface PlatformVersionPriceMapping {
+  id: number;
+  planId: string;
+  /** @nullable */
+  planVersionId: number | null;
+  scope: PlatformVersionPriceMappingScope;
+  interval: string;
+  intervalCount: number;
+  currency: string;
+  unitAmountMinor: number;
+  /** @nullable */
+  nickname: string | null;
+  active: boolean;
+  providerMode: string;
+  verified: boolean;
+  modeMatches: boolean;
+  /** @nullable */
+  verifiedAt: string | null;
+  /** @nullable */
+  providerPriceRef: string | null;
+}
+
+export type PlatformPlanVersionState = typeof PlatformPlanVersionState[keyof typeof PlatformPlanVersionState];
+
+
+export const PlatformPlanVersionState = {
+  draft: 'draft',
+  published: 'published',
+  retired: 'retired',
+} as const;
+
+/**
+ * Batch 41 — legacy = grandfathered (every catalog feature allowed regardless of the recorded flags); enforced = the recorded matrix is enforced for pinned tenants
+ */
+export type PlatformPlanVersionFeatureEnforcement = typeof PlatformPlanVersionFeatureEnforcement[keyof typeof PlatformPlanVersionFeatureEnforcement];
+
+
+export const PlatformPlanVersionFeatureEnforcement = {
+  legacy: 'legacy',
+  enforced: 'enforced',
+} as const;
+
+export interface PlatformPlanVersion {
+  id: number;
+  planId: string;
+  version: number;
+  state: PlatformPlanVersionState;
+  /** The plan's current published (newest non-retired) version */
+  isCurrent: boolean;
+  snapshot: PlatformPlanVersionSnapshot;
+  trialPolicy: PlatformPlanTrialPolicySpec;
+  /** Batch 41 — legacy = grandfathered (every catalog feature allowed regardless of the recorded flags); enforced = the recorded matrix is enforced for pinned tenants */
+  featureEnforcement: PlatformPlanVersionFeatureEnforcement;
+  /** What a tenant pinned to this version is actually allowed (all true under legacy) */
+  effectiveFeatures: PlatformPlanFeatureMatrix;
+  allowances: PlatformPlanAllowances;
+  subscribers: number;
+  /** @nullable */
+  publishedAt: string | null;
+  /** @nullable */
+  publishedBy: number | null;
+  /** @nullable */
+  retiredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlatformFieldIssue {
+  code: string;
+  field: string;
+  message: string;
+}
+
+export type PlatformPublishBlockerCode = typeof PlatformPublishBlockerCode[keyof typeof PlatformPublishBlockerCode];
+
+
+export const PlatformPublishBlockerCode = {
+  VERSION_IMMUTABLE: 'VERSION_IMMUTABLE',
+  VERSION_RETIRED: 'VERSION_RETIRED',
+  PLAN_ARCHIVED: 'PLAN_ARCHIVED',
+  UNPINNED_SUBSCRIBERS: 'UNPINNED_SUBSCRIBERS',
+} as const;
+
+export interface PlatformPublishBlocker {
+  code: PlatformPublishBlockerCode;
+  message: string;
+  count?: number;
+}
+
+export type PlatformPlanVersionValidationState = typeof PlatformPlanVersionValidationState[keyof typeof PlatformPlanVersionValidationState];
+
+
+export const PlatformPlanVersionValidationState = {
+  draft: 'draft',
+  published: 'published',
+  retired: 'retired',
+} as const;
+
+export type PlatformPlanVersionValidationProviderMode = typeof PlatformPlanVersionValidationProviderMode[keyof typeof PlatformPlanVersionValidationProviderMode];
+
+
+export const PlatformPlanVersionValidationProviderMode = {
+  test: 'test',
+  live: 'live',
+} as const;
+
+export interface PlatformPlanVersionValidation {
+  planId: string;
+  versionId: number;
+  version: number;
+  state: PlatformPlanVersionValidationState;
+  /** Content validation passed (limits consistent, feature keys from the catalog, trial policy complete, prices verified in the configured provider mode) */
+  ok: boolean;
+  errors: PlatformFieldIssue[];
+  warnings: PlatformFieldIssue[];
+  blockers: PlatformPublishBlocker[];
+  /** ok and no blocker */
+  publishable: boolean;
+  pricesConsidered: PlatformPlanVersionPrice[];
+  /** Batch 42 — every applicable mapping (active or not) with scope + verification state */
+  priceMappings?: PlatformVersionPriceMapping[];
+  manualPrices?: PlatformPlanManualPrice[];
+  providerMode: PlatformPlanVersionValidationProviderMode;
+}
+
+export type PlatformPlanVersionDetail = PlatformPlanVersion & ({
+  prices: PlatformPlanVersionPrice[];
+  /** Batch 42 — applicable provider mappings with scope + verification state */
+  priceMappings?: PlatformVersionPriceMapping[];
+  manualPrices?: PlatformPlanManualPrice[];
+  validation: PlatformPlanVersionValidation | null;
+});
+
+export type PlatformPlanVersionListPlanStatus = typeof PlatformPlanVersionListPlanStatus[keyof typeof PlatformPlanVersionListPlanStatus];
+
+
+export const PlatformPlanVersionListPlanStatus = {
+  draft: 'draft',
+  published: 'published',
+  archived: 'archived',
+} as const;
+
+export interface PlatformPlanVersionList {
+  planId: string;
+  planStatus: PlatformPlanVersionListPlanStatus;
+  /** @nullable */
+  currentVersionId: number | null;
+  /** @nullable */
+  draftVersionId: number | null;
+  unpinnedSubscribers: number;
+  versions: PlatformPlanVersion[];
+}
+
+export type PlatformCompareRowGroup = typeof PlatformCompareRowGroup[keyof typeof PlatformCompareRowGroup];
+
+
+export const PlatformCompareRowGroup = {
+  display: 'display',
+  limits: 'limits',
+  features: 'features',
+  trialPolicy: 'trialPolicy',
+  enforcement: 'enforcement',
+  allowances: 'allowances',
+  pricing: 'pricing',
+} as const;
+
+export interface PlatformCompareRow {
+  group: PlatformCompareRowGroup;
+  field: string;
+  /** string | number | boolean | null */
+  left: unknown;
+  /** string | number | boolean | null */
+  right: unknown;
+  changed: boolean;
+}
+
+export interface PlatformPlanVersionComparison {
+  planId: string;
+  left: PlatformPlanVersionSummary;
+  right: PlatformPlanVersionSummary;
+  rows: PlatformCompareRow[];
+  changedFields: string[];
+  tightenedLimits: string[];
+  loosenedLimits: string[];
+}
+
+export type PlatformExceedingTenantResourcesItem = {
+  resource: string;
+  limit: number;
+  used: number;
+};
+
+export interface PlatformExceedingTenant {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+  status: string;
+  resources: PlatformExceedingTenantResourcesItem[];
+}
+
+export type PlatformPlanVersionImpactPlanStatus = typeof PlatformPlanVersionImpactPlanStatus[keyof typeof PlatformPlanVersionImpactPlanStatus];
+
+
+export const PlatformPlanVersionImpactPlanStatus = {
+  draft: 'draft',
+  published: 'published',
+  archived: 'archived',
+} as const;
+
+export type PlatformPlanVersionImpactState = typeof PlatformPlanVersionImpactState[keyof typeof PlatformPlanVersionImpactState];
+
+
+export const PlatformPlanVersionImpactState = {
+  draft: 'draft',
+  published: 'published',
+  retired: 'retired',
+} as const;
+
+export type PlatformPlanVersionImpactSubscribersByVersionItemState = typeof PlatformPlanVersionImpactSubscribersByVersionItemState[keyof typeof PlatformPlanVersionImpactSubscribersByVersionItemState];
+
+
+export const PlatformPlanVersionImpactSubscribersByVersionItemState = {
+  draft: 'draft',
+  published: 'published',
+  retired: 'retired',
+} as const;
+
+export type PlatformPlanVersionImpactSubscribersByVersionItem = {
+  versionId: number;
+  version: number;
+  state: PlatformPlanVersionImpactSubscribersByVersionItemState;
+  subscribers: number;
+};
+
+export type PlatformPlanVersionImpactPublish = {
+  /** Always 0 — publishing never moves an existing subscriber */
+  subscribersMoved: number;
+  wouldBecomeCurrent: boolean;
+  newTenantsGetThisVersion: boolean;
+  diffVsCurrent: PlatformCompareRow[];
+  tightenedLimits: string[];
+  tenantsExceedingNewLimits: {
+  checked: number;
+  sampled: boolean;
+  tenants: PlatformExceedingTenant[];
+};
+  blockers: PlatformPublishBlocker[];
+} | null;
+
+export type PlatformPlanVersionImpactRetire = {
+  subscribersKept: number;
+  subscribersByStatus: {[key: string]: number};
+  isCurrent: boolean;
+  isLastPublished: boolean;
+  alreadyRetired: boolean;
+  newCurrentVersion: PlatformPlanVersionSummary | null;
+} | null;
+
+export interface PlatformPlanVersionImpact {
+  planId: string;
+  planStatus: PlatformPlanVersionImpactPlanStatus;
+  versionId: number;
+  version: number;
+  state: PlatformPlanVersionImpactState;
+  planSubscribers: number;
+  unpinnedSubscribers: number;
+  subscribersOnVersion: number;
+  subscribersByVersion: PlatformPlanVersionImpactSubscribersByVersionItem[];
+  currentVersion: PlatformPlanVersionSummary | null;
+  generatedAt: string;
+  publish: PlatformPlanVersionImpactPublish;
+  retire: PlatformPlanVersionImpactRetire;
+}
+
+export type PlatformCreatePlanInputFeatureEnforcement = typeof PlatformCreatePlanInputFeatureEnforcement[keyof typeof PlatformCreatePlanInputFeatureEnforcement];
+
+
+export const PlatformCreatePlanInputFeatureEnforcement = {
+  legacy: 'legacy',
+  enforced: 'enforced',
+} as const;
+
+export interface PlatformCreatePlanInput {
+  /**
+     * New plan slug; the five fixed ids are reserved
+     * @minLength 2
+     * @maxLength 40
+     * @pattern ^[a-z][a-z0-9-]{1,39}$
+     */
+  id: string;
+  /**
+     * @minLength 1
+     * @maxLength 80
+     */
+  name: string;
+  /**
+     * @maxLength 500
+     * @nullable
+     */
+  description?: string | null;
+  /**
+     * @minimum 0
+     * @maximum 1000
+     */
+  sortOrder?: number;
+  limits?: PlatformPlanLimitsInput;
+  features?: PlatformPlanFeatureMatrix;
+  featureEnforcement?: PlatformCreatePlanInputFeatureEnforcement;
+  allowances?: PlatformPlanAllowancesInput;
+  trialPolicy?: PlatformPlanTrialPolicyInput;
+  /** @maxItems 8 */
+  manualPrices?: PlatformPlanManualPriceInput[];
+}
+
+export interface PlatformDuplicatePlanInput {
+  /**
+     * @minLength 2
+     * @maxLength 40
+     * @pattern ^[a-z][a-z0-9-]{1,39}$
+     */
+  id: string;
+  /**
+     * @minLength 1
+     * @maxLength 80
+     */
+  name?: string;
+}
+
+export interface PlatformCreateDraftInput {
+  /** A PUBLISHED version to pre-fill from (default = the current published version) */
+  sourceVersionId?: number;
+}
+
+export type PlatformUpdateDraftInputFeatureEnforcement = typeof PlatformUpdateDraftInputFeatureEnforcement[keyof typeof PlatformUpdateDraftInputFeatureEnforcement];
+
+
+export const PlatformUpdateDraftInputFeatureEnforcement = {
+  legacy: 'legacy',
+  enforced: 'enforced',
+} as const;
+
+export interface PlatformUpdateDraftInput {
+  /**
+     * @minLength 1
+     * @maxLength 80
+     */
+  name?: string;
+  /**
+     * @maxLength 500
+     * @nullable
+     */
+  description?: string | null;
+  /**
+     * @minimum 0
+     * @maximum 1000
+     */
+  sortOrder?: number;
+  limits?: PlatformPlanLimitsInput;
+  features?: PlatformPlanFeatureMatrix;
+  featureEnforcement?: PlatformUpdateDraftInputFeatureEnforcement;
+  allowances?: PlatformPlanAllowancesInput;
+  trialPolicy?: PlatformPlanTrialPolicyInput;
+  /**
+     * Batch 42 (D2) — replaces the draft's manual price summaries (unique per currency / interval / count)
+     * @maxItems 8
+     */
+  manualPrices?: PlatformPlanManualPriceInput[];
+}
+
+export interface PlatformPlanCreateResult {
+  plan: PlatformPlanDetail;
+  draft: PlatformPlanVersion;
+}
+
+export interface PlatformPlanVersionDeleted {
+  deleted: boolean;
+  versionId: number;
+  /** true when the deleted draft was the only version of a never-published plan (the plan row was removed too) */
+  planDeleted: boolean;
+}
+
 export interface PlatformSetSubscriptionPlanInput {
-  plan: PlatformSetSubscriptionPlanInputPlan;
+  /**
+     * A PUBLISHED plan slug; without planVersionId the tenant is pinned to that plan's current published version
+     * @minLength 2
+     * @maxLength 40
+     * @pattern ^[a-z][a-z0-9-]{1,39}$
+     */
+  plan: string;
+  /**
+     * Batch 42 — an explicit PUBLISHED version of the plan (a retired version is allowed as the owner's deliberate choice; a draft never)
+     * @minimum 1
+     */
+  planVersionId?: number;
+  /** Batch 42 (D3) — required true when the target version removes features the tenant currently has */
+  confirmFeatureDowngrade?: boolean;
+  /** @maxLength 200 */
+  reason?: string;
+}
+
+export interface PlatformPreviewSubscriptionPlanChangeInput {
+  /**
+     * @minLength 2
+     * @maxLength 40
+     * @pattern ^[a-z][a-z0-9-]{1,39}$
+     */
+  plan: string;
+  /** @minimum 1 */
+  planVersionId?: number;
+}
+
+export type PlatformLimitComparisonRowTargetSource = typeof PlatformLimitComparisonRowTargetSource[keyof typeof PlatformLimitComparisonRowTargetSource];
+
+
+export const PlatformLimitComparisonRowTargetSource = {
+  override: 'override',
+  plan: 'plan',
+  unlimited: 'unlimited',
+} as const;
+
+export interface PlatformLimitComparisonRow {
+  resource: string;
+  /** @nullable */
+  currentLimit: number | null;
+  /** @nullable */
+  targetLimit: number | null;
+  targetSource: PlatformLimitComparisonRowTargetSource;
+  /** @nullable */
+  override: number | null;
+  used: number;
+  measurable: boolean;
+  exceeds: boolean;
+  tightens: boolean;
+  loosens: boolean;
+}
+
+export interface PlatformBlockingResource {
+  resource: string;
+  used: number;
+  limit: number;
+}
+
+export type PlatformPlanChangeEvaluationCurrent = {
+  plan: string;
+  /** @nullable */
+  planVersionId: number | null;
+  /** @nullable */
+  version: number | null;
+  /** false when the current version reference is invalid (fail-closed elsewhere; the change repairs it) */
+  valid: boolean;
+  legacyReference: boolean;
+  billingSource: string;
+  status: string;
+};
+
+export type PlatformPlanChangeEvaluationTargetState = typeof PlatformPlanChangeEvaluationTargetState[keyof typeof PlatformPlanChangeEvaluationTargetState];
+
+
+export const PlatformPlanChangeEvaluationTargetState = {
+  published: 'published',
+  retired: 'retired',
+  legacy: 'legacy',
+} as const;
+
+export type PlatformPlanChangeEvaluationTarget = {
+  plan: string;
+  /** @nullable */
+  planVersionId: number | null;
+  /** @nullable */
+  version: number | null;
+  state: PlatformPlanChangeEvaluationTargetState;
+  explicit: boolean;
+};
+
+export type PlatformPlanChangeEvaluationChangeKind = typeof PlatformPlanChangeEvaluationChangeKind[keyof typeof PlatformPlanChangeEvaluationChangeKind];
+
+
+export const PlatformPlanChangeEvaluationChangeKind = {
+  none: 'none',
+  plan_change: 'plan_change',
+  version_change: 'version_change',
+  repair: 'repair',
+} as const;
+
+export type PlatformPlanChangeEvaluationTransition = {
+  ok: boolean;
+  /** @nullable */
+  code: string | null;
+};
+
+export type PlatformPlanChangeEvaluationFeaturesEnforcement = {
+  current: string;
+  target: string;
+};
+
+export type PlatformPlanChangeEvaluationFeaturesCurrent = {[key: string]: boolean};
+
+export type PlatformPlanChangeEvaluationFeaturesTarget = {[key: string]: boolean};
+
+export type PlatformPlanChangeEvaluationFeatures = {
+  enforcement: PlatformPlanChangeEvaluationFeaturesEnforcement;
+  current: PlatformPlanChangeEvaluationFeaturesCurrent;
+  target: PlatformPlanChangeEvaluationFeaturesTarget;
+  lost: string[];
+  gained: string[];
+};
+
+export interface PlatformTrialEndPolicy {
+  endOutcome: string;
+  readOnlyGraceDays: number;
+}
+
+export type PlatformPlanChangeEvaluationTrialPolicy = {
+  current: PlatformTrialEndPolicy;
+  target: PlatformTrialEndPolicy;
+};
+
+export type PlatformPlanChangeEvaluationAllowances = {
+  current: PlatformPlanAllowances;
+  target: PlatformPlanAllowances;
+};
+
+export interface PlatformPlanChangeEvaluation {
+  current: PlatformPlanChangeEvaluationCurrent;
+  target: PlatformPlanChangeEvaluationTarget;
+  sameTarget: boolean;
+  changeKind: PlatformPlanChangeEvaluationChangeKind;
+  transition: PlatformPlanChangeEvaluationTransition;
+  limits: PlatformLimitComparisonRow[];
+  blocking: PlatformBlockingResource[];
+  unmeasurable: string[];
+  tightenedLimits: string[];
+  loosenedLimits: string[];
+  features: PlatformPlanChangeEvaluationFeatures;
+  trialPolicy: PlatformPlanChangeEvaluationTrialPolicy;
+  allowances: PlatformPlanChangeEvaluationAllowances;
+  requiresFeatureConfirmation: boolean;
+  /** Transition allowed and nothing blocking (feature confirmation aside) */
+  eligible: boolean;
+}
+
+export type PlatformPlanChangePreview = PlatformPlanChangeEvaluation & {
+  companyId: number;
+  /** Same plan, legacy NULL reference, no explicit version — the change would move nothing */
+  implicitLegacyKept: boolean;
+  wouldChange: boolean;
+  readOnly: boolean;
+  generatedAt: string;
+};
+
+export type PlatformPlanHistoryEntryKind = typeof PlatformPlanHistoryEntryKind[keyof typeof PlatformPlanHistoryEntryKind];
+
+
+export const PlatformPlanHistoryEntryKind = {
+  created: 'created',
+  direct_change: 'direct_change',
+  version_change: 'version_change',
+  repair: 'repair',
+  migration: 'migration',
+  provider_sync: 'provider_sync',
+  backfill_pin: 'backfill_pin',
+  other: 'other',
+} as const;
+
+export type PlatformPlanHistoryEntryActor = {
+  /** @nullable */
+  userId: number | null;
+  /** @nullable */
+  name: string | null;
+};
+
+/**
+ * @nullable
+ */
+export type PlatformPlanHistoryEntryLimitsBefore = {[key: string]: number | null} | null;
+
+/**
+ * @nullable
+ */
+export type PlatformPlanHistoryEntryLimitsAfter = {[key: string]: number | null} | null;
+
+export interface PlatformPlanHistoryEntry {
+  auditId: number;
+  /** Opaque position of this entry in the stable (createdAt, auditId) order; pass it as `cursor` to continue after it */
+  cursor: string;
+  at: string;
+  action: string;
+  kind: PlatformPlanHistoryEntryKind;
+  actor: PlatformPlanHistoryEntryActor;
+  /** @nullable */
+  reason: string | null;
+  /** @nullable */
+  fromPlan: string | null;
+  /** @nullable */
+  toPlan: string | null;
+  /** @nullable */
+  fromVersionId: number | null;
+  /** @nullable */
+  fromVersion: number | null;
+  /** @nullable */
+  toVersionId: number | null;
+  /** @nullable */
+  toVersion: number | null;
+  /** @nullable */
+  billingSource: string | null;
+  changedFields: string[];
+  /**
+     * direct_change | migration | provider_price | null
+     * @nullable
+     */
+  source: string | null;
+  /** @nullable */
+  migrationId: string | null;
+  /** @nullable */
+  dryRunDigest: string | null;
+  /** @nullable */
+  limitsBefore: PlatformPlanHistoryEntryLimitsBefore;
+  /** @nullable */
+  limitsAfter: PlatformPlanHistoryEntryLimitsAfter;
+  changedLimits: string[];
+  tightenedLimits: string[];
+  loosenedLimits: string[];
+  lostFeatures: string[];
+  gainedFeatures: string[];
+  /** @nullable */
+  featureEnforcementBefore: string | null;
+  /** @nullable */
+  featureEnforcementAfter: string | null;
+  /** @nullable */
+  confirmFeatureDowngrade: boolean | null;
+  repairedInvalidReference: boolean;
+}
+
+export type PlatformPlanHistoryOriginal = {
+  plan: string;
+  /** @nullable */
+  planVersionId: number | null;
+  /** @nullable */
+  version: number | null;
+  /** @nullable */
+  at: string | null;
+};
+
+export type PlatformPlanHistoryCurrent = {
+  plan: string;
+  /** @nullable */
+  planVersionId: number | null;
+  /** @nullable */
+  version: number | null;
+  /** @nullable */
+  versionState: string | null;
+  billingSource: string;
+  status: string;
+};
+
+export type PlatformPlanHistoryOrder = typeof PlatformPlanHistoryOrder[keyof typeof PlatformPlanHistoryOrder];
+
+
+export const PlatformPlanHistoryOrder = {
+  asc: 'asc',
+  desc: 'desc',
+} as const;
+
+export interface PlatformPlanHistory {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+  original: PlatformPlanHistoryOriginal;
+  current: PlatformPlanHistoryCurrent;
+  /** One page of the tenant's relevant plan-change events in the requested order (stable keyset order over createdAt + auditId) */
+  entries: PlatformPlanHistoryEntry[];
+  /** The number of relevant plan-change events of the tenant across the whole history (not only this page) */
+  total: number;
+  /** true when the response does not carry the whole history (= hasMore; kept for compatibility) */
+  truncated: boolean;
+  generatedAt: string;
+  pageSize: number;
+  order: PlatformPlanHistoryOrder;
+  /**
+     * The cursor to request the next page in the same order; null when this page ends the history
+     * @nullable
+     */
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+export interface PlatformMigratePlanVersionTenantsInput {
+  /** true = evaluate only (no write) and return the digest; false = execute (requires confirmDigest) */
+  dryRun: boolean;
+  /**
+     * Scope = every subscription pinned to this PUBLISHED version (any plan)
+     * @minimum 1
+     */
+  sourceVersionId?: number;
+  /**
+     * Explicit scope (≤ 200 companies); combined with sourceVersionId every listed company must be on the source
+     * @minItems 1
+     * @maxItems 200
+     */
+  companyIds?: number[];
+  /**
+     * The digest of the reviewed dry run; execution is refused (DRY_RUN_STALE) unless a fresh dry run over the current data yields the same digest
+     * @minLength 64
+     * @maxLength 64
+     */
+  confirmDigest?: string;
+  /** D3 — required true for tenants that would lose features (otherwise they are reported, never migrated) */
+  confirmFeatureDowngrade?: boolean;
+  /** @maxLength 200 */
+  reason?: string;
+}
+
+export type PlatformMigrationRowReason = typeof PlatformMigrationRowReason[keyof typeof PlatformMigrationRowReason];
+
+
+export const PlatformMigrationRowReason = {
+  ELIGIBLE: 'ELIGIBLE',
+  ALREADY_ON_VERSION: 'ALREADY_ON_VERSION',
+  PROVIDER_MANAGED: 'PROVIDER_MANAGED',
+  TRANSITION_NOT_ALLOWED: 'TRANSITION_NOT_ALLOWED',
+  NOT_ON_SOURCE_VERSION: 'NOT_ON_SOURCE_VERSION',
+  DOWNGRADE_BLOCKED: 'DOWNGRADE_BLOCKED',
+  FEATURE_DOWNGRADE_CONFIRMATION_REQUIRED: 'FEATURE_DOWNGRADE_CONFIRMATION_REQUIRED',
+  SUBSCRIPTION_MISSING: 'SUBSCRIPTION_MISSING',
+} as const;
+
+/**
+ * Execution outcome — migrated; skipped (concurrent change CHANGED_SINCE_DRY_RUN / SUBSCRIPTION_MISSING at execution, never guessed); failed (unexpected error); rolled_back (post-change verification failed); ineligible (deliberately not migrated — the reviewed reason is in outcomeReason); not_attempted (dry run)
+ */
+export type PlatformMigrationRowOutcome = typeof PlatformMigrationRowOutcome[keyof typeof PlatformMigrationRowOutcome];
+
+
+export const PlatformMigrationRowOutcome = {
+  migrated: 'migrated',
+  skipped: 'skipped',
+  failed: 'failed',
+  rolled_back: 'rolled_back',
+  ineligible: 'ineligible',
+  not_attempted: 'not_attempted',
+} as const;
+
+export interface PlatformMigrationRow {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+  /** @nullable */
+  currentPlan: string | null;
+  /** @nullable */
+  currentPlanVersionId: number | null;
+  /** @nullable */
+  currentVersion: number | null;
+  currentReferenceValid: boolean;
+  /** @nullable */
+  billingSource: string | null;
+  /** @nullable */
+  status: string | null;
+  reason: PlatformMigrationRowReason;
+  blocking: PlatformBlockingResource[];
+  unmeasurable: string[];
+  lostFeatures: string[];
+  tightenedLimits: string[];
+  /** Execution outcome — migrated; skipped (concurrent change CHANGED_SINCE_DRY_RUN / SUBSCRIPTION_MISSING at execution, never guessed); failed (unexpected error); rolled_back (post-change verification failed); ineligible (deliberately not migrated — the reviewed reason is in outcomeReason); not_attempted (dry run) */
+  outcome: PlatformMigrationRowOutcome;
+  /** @nullable */
+  outcomeReason: string | null;
+  /** sha-256 over every material eligibility input of THIS tenant as reviewed (reference, status, billing source, overrides, measured usage, target limits, feature matrices, trial / allowance targets, transition, reason); the execution re-computes it inside the tenant's transaction and skips on any difference */
+  reviewDigest: string;
+  /** On a skipped tenant, the top-level review inputs that differ from the reviewed row (empty otherwise) */
+  changedSinceReview: string[];
+}
+
+export type PlatformMigrationResultTarget = {
+  versionId: number;
+  version: number;
+};
+
+/**
+ * @nullable
+ */
+export type PlatformMigrationResultSource = {
+  versionId?: number;
+  version?: number;
+  planId?: string;
+} | null;
+
+export type PlatformMigrationResultScope = typeof PlatformMigrationResultScope[keyof typeof PlatformMigrationResultScope];
+
+
+export const PlatformMigrationResultScope = {
+  companies: 'companies',
+  source_version: 'source_version',
+} as const;
+
+export type PlatformMigrationResultSummaryByReason = {[key: string]: number};
+
+export type PlatformMigrationResultSummary = {
+  total: number;
+  eligible: number;
+  byReason: PlatformMigrationResultSummaryByReason;
+  migrated: number;
+  skipped: number;
+  failed: number;
+  rolledBack: number;
+  notAttempted: number;
+  /** Tenants deliberately not migrated (reviewed reason other than ELIGIBLE); execution only */
+  ineligible: number;
+  /** Eligible tenants skipped because their data changed between the review and their own transaction (CHANGED_SINCE_DRY_RUN / SUBSCRIPTION_MISSING) */
+  concurrentlyChanged: number;
+};
+
+/**
+ * dry_run (nothing executed); complete (every eligible tenant migrated); partial (some migrated, at least one eligible tenant not — see incompleteReasons); concurrently_changed (none migrated, every eligible tenant skipped on a concurrent change); failed (none migrated, at least one unexpected error); rolled_back (none migrated, at least one verification rollback, no unexpected error)
+ */
+export type PlatformMigrationResultStatus = typeof PlatformMigrationResultStatus[keyof typeof PlatformMigrationResultStatus];
+
+
+export const PlatformMigrationResultStatus = {
+  dry_run: 'dry_run',
+  complete: 'complete',
+  partial: 'partial',
+  concurrently_changed: 'concurrently_changed',
+  failed: 'failed',
+  rolled_back: 'rolled_back',
+} as const;
+
+export type PlatformMigrationResultIncompleteReasonsItem = typeof PlatformMigrationResultIncompleteReasonsItem[keyof typeof PlatformMigrationResultIncompleteReasonsItem];
+
+
+export const PlatformMigrationResultIncompleteReasonsItem = {
+  concurrently_changed: 'concurrently_changed',
+  failed: 'failed',
+  rolled_back: 'rolled_back',
+} as const;
+
+export interface PlatformMigrationResult {
+  planId: string;
+  target: PlatformMigrationResultTarget;
+  /** @nullable */
+  source: PlatformMigrationResultSource;
+  scope: PlatformMigrationResultScope;
+  confirmFeatureDowngrade: boolean;
+  /** sha256 over the canonical serialization of the reviewed scope (target plan / version / state, source, confirmation flag, scope kind) and every tenant's reviewDigest inputs; execution is refused (DRY_RUN_STALE) unless a fresh dry run over the current data yields the same value */
+  digest: string;
+  generatedAt: string;
+  dryRun: boolean;
+  /** @nullable */
+  migrationId: string | null;
+  rows: PlatformMigrationRow[];
+  summary: PlatformMigrationResultSummary;
+  /**
+     * null for a dry run; true only when status is `complete` — every eligible tenant of the reviewed scope was migrated (any skipped, failed or rolled-back eligible tenant makes it false)
+     * @nullable
+     */
+  complete: boolean | null;
+  /** dry_run (nothing executed); complete (every eligible tenant migrated); partial (some migrated, at least one eligible tenant not — see incompleteReasons); concurrently_changed (none migrated, every eligible tenant skipped on a concurrent change); failed (none migrated, at least one unexpected error); rolled_back (none migrated, at least one verification rollback, no unexpected error) */
+  status: PlatformMigrationResultStatus;
+  /** Why the execution is not complete (empty for dry runs and complete executions) */
+  incompleteReasons: PlatformMigrationResultIncompleteReasonsItem[];
 }
 
 export interface PlatformStartTrialInput {
@@ -4008,24 +5585,24 @@ export interface PlatformSetSubscriptionLimitsInput {
   limits: PlatformSetSubscriptionLimitsInputLimits;
 }
 
-export type PlatformRegisterPriceInputPlanId = typeof PlatformRegisterPriceInputPlanId[keyof typeof PlatformRegisterPriceInputPlanId];
-
-
-export const PlatformRegisterPriceInputPlanId = {
-  free: 'free',
-  starter: 'starter',
-  professional: 'professional',
-  business: 'business',
-  enterprise: 'enterprise',
-} as const;
-
 export interface PlatformRegisterPriceInput {
-  planId: PlatformRegisterPriceInputPlanId;
+  /**
+     * Plan slug (draft or published; never archived)
+     * @minLength 2
+     * @maxLength 40
+     * @pattern ^[a-z][a-z0-9-]{1,39}$
+     */
+  planId: string;
   /**
      * @minLength 6
      * @maxLength 128
      */
   providerPriceId: string;
+  /**
+     * Batch 42 — bind the mapping to this DRAFT version of the plan (omit = plan-wide); a published version's pricing is immutable (409 VERSION_NOT_DRAFT)
+     * @minimum 1
+     */
+  planVersionId?: number;
 }
 
 export interface PlatformUpdatePriceInput {
@@ -4245,12 +5822,530 @@ export interface PlatformStats {
   totalCompanies: number;
   /** Companies whose subscription grants full access today (active or trialing) */
   activeCompanies: number;
+  /** Company users that exist today. Deleted accounts and platform operators are not counted. */
   totalUsers: number;
+  /** Every capture — card scans sent for OCR plus contacts saved without OCR (QR, vCard, digital card, e-mail signature, NFC, typed in). Deleted rows are not counted. */
+  totalCaptures: number;
+  /** Card scans — the captures sent for OCR, whatever the outcome (the definition of the scan trend). Counted in the same statement as totalCaptures, so never greater than it. */
   totalScans: number;
+  /** Leads that exist today (deleted leads are not counted) */
   totalLeads: number;
   revenue: RevenueSnapshot;
   subscriptions: PlatformSubscriptionMetrics;
   subscriptionDistribution?: StatusCount[];
+}
+
+export type PlatformAnalyticsRangeGranularity = typeof PlatformAnalyticsRangeGranularity[keyof typeof PlatformAnalyticsRangeGranularity];
+
+
+export const PlatformAnalyticsRangeGranularity = {
+  day: 'day',
+  week: 'week',
+  month: 'month',
+} as const;
+
+export type PlatformAnalyticsRangeTimezone = typeof PlatformAnalyticsRangeTimezone[keyof typeof PlatformAnalyticsRangeTimezone];
+
+
+export const PlatformAnalyticsRangeTimezone = {
+  UTC: 'UTC',
+} as const;
+
+/**
+ * The evaluated reporting window. Windows are whole UTC calendar days; the previous window has the same length and ends the day before `from`.
+ */
+export interface PlatformAnalyticsRange {
+  /** First UTC day, inclusive (YYYY-MM-DD) */
+  from: string;
+  /** Last UTC day, inclusive (YYYY-MM-DD) */
+  to: string;
+  days: number;
+  granularity: PlatformAnalyticsRangeGranularity;
+  previousFrom: string;
+  previousTo: string;
+  timezone: PlatformAnalyticsRangeTimezone;
+}
+
+/**
+ * A counted metric for the window and for the preceding window of equal length
+ */
+export interface PlatformAnalyticsCount {
+  current: number;
+  previous: number;
+}
+
+/**
+ * A summed amount for the window and for the preceding window of equal length
+ */
+export interface PlatformAnalyticsAmount {
+  current: number;
+  previous: number;
+}
+
+export interface PlatformAnalyticsStatusCount {
+  status: string;
+  count: number;
+}
+
+/**
+ * Counts as of now
+ */
+export type PlatformAnalyticsOverviewTotals = {
+  companies: number;
+  /** Company users that exist today (deleted accounts and platform operators are not counted) */
+  users: number;
+};
+
+export type PlatformAnalyticsOverviewPeriod = {
+  newCompanies: PlatformAnalyticsCount;
+  /** Company users created in the window that exist today (deleted accounts and platform operators are not counted) */
+  newUsers: PlatformAnalyticsCount;
+  /** Companies with at least one card scan or new contact in the window */
+  activeCompanies: PlatformAnalyticsCount;
+  /** Distinct company users that exist today with at least one successful sign-in in the window (deleted accounts and platform operators are not counted) */
+  activeUsers: PlatformAnalyticsCount;
+  /** Card scans — captures sent for OCR, whatever the outcome. Captures saved without OCR (QR, vCard, NFC, typed in, …) and deleted rows are excluded. */
+  scans: PlatformAnalyticsCount;
+  contacts: PlatformAnalyticsCount;
+  leads: PlatformAnalyticsCount;
+  /** AI provider calls */
+  aiRequests: PlatformAnalyticsCount;
+};
+
+/**
+ * Canonical subscription state as of now
+ */
+export type PlatformAnalyticsOverviewSubscriptions = {
+  total: number;
+  /** Subscriptions whose status is active or trialing. A trial that has just run out is counted until the lifecycle sweep moves it. */
+  fullAccess: number;
+  byStatus: PlatformAnalyticsStatusCount[];
+  trialsExpiringWithin7Days: number;
+};
+
+export type PlatformAnalyticsOverviewAi = {
+  /** Estimated AI cost in USD (token usage × the platform price table) */
+  costUsd: PlatformAnalyticsAmount;
+};
+
+export interface PlatformAnalyticsSeriesPoint {
+  /** First UTC day of the bucket (YYYY-MM-DD) */
+  bucket: string;
+  value: number;
+}
+
+/**
+ * The two series the overview charts, one point per bucket of the window
+ */
+export type PlatformAnalyticsOverviewTrends = {
+  scans: PlatformAnalyticsSeriesPoint[];
+  newCompanies: PlatformAnalyticsSeriesPoint[];
+};
+
+export interface PlatformAnalyticsOverview {
+  range: PlatformAnalyticsRange;
+  generatedAt: string;
+  /** Counts as of now */
+  totals: PlatformAnalyticsOverviewTotals;
+  period: PlatformAnalyticsOverviewPeriod;
+  /** Canonical subscription state as of now */
+  subscriptions: PlatformAnalyticsOverviewSubscriptions;
+  revenue: RevenueSnapshot;
+  ai: PlatformAnalyticsOverviewAi;
+  /** The two series the overview charts, one point per bucket of the window */
+  trends: PlatformAnalyticsOverviewTrends;
+}
+
+export type PlatformAnalyticsGrowthSeriesSeriesItem = {
+  /** First UTC day of the bucket (YYYY-MM-DD) */
+  bucket: string;
+  added: number;
+  cumulative: number;
+};
+
+export interface PlatformAnalyticsGrowthSeries {
+  /** Existing rows created before the window */
+  startingTotal: number;
+  /** Existing rows created up to the end of the window */
+  endingTotal: number;
+  added: PlatformAnalyticsCount;
+  series: PlatformAnalyticsGrowthSeriesSeriesItem[];
+}
+
+/**
+ * Growth by creation date of the companies and company users that exist today. Permanently deleted companies, deleted user accounts and platform operators are not counted.
+ */
+export interface PlatformAnalyticsGrowth {
+  range: PlatformAnalyticsRange;
+  companies: PlatformAnalyticsGrowthSeries;
+  users: PlatformAnalyticsGrowthSeries;
+}
+
+/**
+ * Subscription changes recorded in the audit trail — new subscriptions, transitions INTO each status, and plan changes
+ */
+export interface PlatformAnalyticsLifecycleCounts {
+  created: number;
+  toTrialing: number;
+  toActive: number;
+  toPastDue: number;
+  toCancelled: number;
+  toExpired: number;
+  toSuspended: number;
+  planChanges: number;
+}
+
+export interface PlatformAnalyticsLifecyclePoint {
+  bucket: string;
+  created: number;
+  toTrialing: number;
+  toActive: number;
+  toPastDue: number;
+  toCancelled: number;
+  toExpired: number;
+  toSuspended: number;
+  planChanges: number;
+}
+
+export type PlatformAnalyticsSubscriptionsSnapshotByPlanItem = {
+  planId: string;
+  /** @nullable */
+  planName: string | null;
+  /**
+     * draft | published | archived (null when the plan row no longer exists)
+     * @nullable
+     */
+  planStatus: string | null;
+  total: number;
+  byStatus: PlatformAnalyticsStatusCount[];
+};
+
+export type PlatformAnalyticsSubscriptionsSnapshotByBillingSourceItem = {
+  billingSource: string;
+  count: number;
+};
+
+/**
+ * Canonical subscription rows as of now (not window-dependent)
+ */
+export type PlatformAnalyticsSubscriptionsSnapshot = {
+  total: number;
+  fullAccess: number;
+  byStatus: PlatformAnalyticsStatusCount[];
+  byPlan: PlatformAnalyticsSubscriptionsSnapshotByPlanItem[];
+  byBillingSource: PlatformAnalyticsSubscriptionsSnapshotByBillingSourceItem[];
+  trialsExpiringWithin7Days: number;
+};
+
+export type PlatformAnalyticsSubscriptionsLifecycleSource = typeof PlatformAnalyticsSubscriptionsLifecycleSource[keyof typeof PlatformAnalyticsSubscriptionsLifecycleSource];
+
+
+export const PlatformAnalyticsSubscriptionsLifecycleSource = {
+  audit_log: 'audit_log',
+} as const;
+
+export type PlatformAnalyticsSubscriptionsLifecyclePlanMovesItem = {
+  fromPlan: string;
+  toPlan: string;
+  count: number;
+};
+
+/**
+ * Derived only from audit rows written by the subscription lifecycle (before/after status and plan). Changes made before auditing existed are not represented.
+ */
+export type PlatformAnalyticsSubscriptionsLifecycle = {
+  source: PlatformAnalyticsSubscriptionsLifecycleSource;
+  totals: PlatformAnalyticsLifecycleCounts;
+  previousTotals: PlatformAnalyticsLifecycleCounts;
+  series: PlatformAnalyticsLifecyclePoint[];
+  /** Most frequent plan changes in the window */
+  planMoves: PlatformAnalyticsSubscriptionsLifecyclePlanMovesItem[];
+};
+
+export interface PlatformAnalyticsSubscriptions {
+  range: PlatformAnalyticsRange;
+  /** Canonical subscription rows as of now (not window-dependent) */
+  snapshot: PlatformAnalyticsSubscriptionsSnapshot;
+  /** Derived only from audit rows written by the subscription lifecycle (before/after status and plan). Changes made before auditing existed are not represented. */
+  lifecycle: PlatformAnalyticsSubscriptionsLifecycle;
+}
+
+export type PlatformAnalyticsRevenueEstimateBasis = typeof PlatformAnalyticsRevenueEstimateBasis[keyof typeof PlatformAnalyticsRevenueEstimateBasis];
+
+
+export const PlatformAnalyticsRevenueEstimateBasis = {
+  verified_provider_prices: 'verified_provider_prices',
+} as const;
+
+export type PlatformAnalyticsRevenueEstimateByPlanItem = {
+  planId: string;
+  /** @nullable */
+  planName: string | null;
+  subscriptions: number;
+  monthlyRecurringMinor: number;
+};
+
+/**
+ * An ESTIMATE of recurring revenue as of now — verified provider prices × active provider-managed subscriptions. It is not money received.
+ */
+export type PlatformAnalyticsRevenueEstimate = {
+  basis: PlatformAnalyticsRevenueEstimateBasis;
+  snapshot: RevenueSnapshot;
+  /** Present only when the snapshot is available */
+  byPlan: PlatformAnalyticsRevenueEstimateByPlanItem[];
+};
+
+/**
+ * Money actually received. This system stores no invoice or payment amounts, so collected revenue is reported as unavailable — never estimated.
+ */
+export type PlatformAnalyticsRevenueCollected = {
+  available: boolean;
+  /** @nullable */
+  reason: string | null;
+};
+
+export type PlatformAnalyticsRevenuePaymentEventsSeriesItem = {
+  bucket: string;
+  paid: number;
+  failed: number;
+};
+
+/**
+ * ACTUAL payment notifications received from the billing provider (counts only — the provider's amounts are not stored)
+ */
+export type PlatformAnalyticsRevenuePaymentEvents = {
+  paid: PlatformAnalyticsCount;
+  failed: PlatformAnalyticsCount;
+  series: PlatformAnalyticsRevenuePaymentEventsSeriesItem[];
+};
+
+/**
+ * Self-service checkout sessions started in the window, by their current state
+ */
+export type PlatformAnalyticsRevenueCheckouts = {
+  started: PlatformAnalyticsCount;
+  completed: number;
+  expired: number;
+  failed: number;
+  open: number;
+};
+
+export type PlatformAnalyticsRevenueProviderEventsByTypeItem = {
+  eventType: string;
+  count: number;
+};
+
+export type PlatformAnalyticsRevenueProviderEventsByOutcomeItem = {
+  outcome: string;
+  count: number;
+};
+
+/**
+ * Billing provider notifications received in the window
+ */
+export type PlatformAnalyticsRevenueProviderEvents = {
+  total: PlatformAnalyticsCount;
+  /** Notifications whose processing failed */
+  failed: number;
+  byType: PlatformAnalyticsRevenueProviderEventsByTypeItem[];
+  byOutcome: PlatformAnalyticsRevenueProviderEventsByOutcomeItem[];
+};
+
+export type PlatformAnalyticsRevenueBillingSourcesItem = {
+  billingSource: string;
+  total: number;
+  fullAccess: number;
+};
+
+export interface PlatformAnalyticsRevenue {
+  range: PlatformAnalyticsRange;
+  /** An ESTIMATE of recurring revenue as of now — verified provider prices × active provider-managed subscriptions. It is not money received. */
+  estimate: PlatformAnalyticsRevenueEstimate;
+  /** Money actually received. This system stores no invoice or payment amounts, so collected revenue is reported as unavailable — never estimated. */
+  collected: PlatformAnalyticsRevenueCollected;
+  /** ACTUAL payment notifications received from the billing provider (counts only — the provider's amounts are not stored) */
+  paymentEvents: PlatformAnalyticsRevenuePaymentEvents;
+  /** Self-service checkout sessions started in the window, by their current state */
+  checkouts: PlatformAnalyticsRevenueCheckouts;
+  /** Billing provider notifications received in the window */
+  providerEvents: PlatformAnalyticsRevenueProviderEvents;
+  /** Subscriptions by how they are billed. Manually managed subscriptions carry no recorded price and are never part of the estimate. */
+  billingSources: PlatformAnalyticsRevenueBillingSourcesItem[];
+}
+
+export type PlatformAnalyticsActivityTotals = {
+  /** Every capture — card scans sent for OCR plus contacts saved without OCR (QR, vCard, digital card, e-mail signature, NFC, typed in). Deleted rows are excluded. */
+  captures: PlatformAnalyticsCount;
+  /** Card scans — the captures sent for OCR, whatever the outcome */
+  scans: PlatformAnalyticsCount;
+  contacts: PlatformAnalyticsCount;
+  leads: PlatformAnalyticsCount;
+  activeCompanies: PlatformAnalyticsCount;
+};
+
+export type PlatformAnalyticsActivitySeriesItem = {
+  bucket: string;
+  scans: number;
+  contacts: number;
+  leads: number;
+};
+
+export type PlatformAnalyticsActivityCapturesBySourceItem = {
+  source: string;
+  count: number;
+};
+
+export type PlatformAnalyticsActivityTopCompaniesItem = {
+  companyId: number;
+  companyName: string;
+  scans: number;
+  contacts: number;
+  leads: number;
+};
+
+export interface PlatformAnalyticsActivity {
+  range: PlatformAnalyticsRange;
+  totals: PlatformAnalyticsActivityTotals;
+  series: PlatformAnalyticsActivitySeriesItem[];
+  /** Every capture by where it came from (camera, qr, vcard, digital_card, email_signature, nfc, manual; "unknown" when not recorded). A file import creates contacts, not captures. The counts add up to totals.captures. */
+  capturesBySource: PlatformAnalyticsActivityCapturesBySourceItem[];
+  /** Card scans (OCR) by processing status. The counts add up to totals.scans. */
+  scansByStatus: PlatformAnalyticsStatusCount[];
+  /** The most active companies in the window — volumes only, never tenant records */
+  topCompanies: PlatformAnalyticsActivityTopCompaniesItem[];
+}
+
+export interface AiUsageAgg {
+  /** Provider calls only (success + error + timeout). */
+  requests: number;
+  success: number;
+  /** Failed provider calls (error + timeout). */
+  errors: number;
+  failureRate: number;
+  /** Requests served from the short-window result cache (no provider call, zero tokens). */
+  cacheHits: number;
+  /** Concurrent duplicates that shared one in-flight provider call. */
+  dedupReused: number;
+  /** Requests denied by the month budget before any provider call. */
+  budgetDenied: number;
+  /** Requests denied by AI rate limiting before any provider call. */
+  rateLimited: number;
+  /** Provider calls whose token usage was estimated (no provider metadata). */
+  estimatedRows: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costUsd: number;
+  avgLatencyMs: number;
+}
+
+export type PlatformAnalyticsAiPoint = AiUsageAgg & {
+  bucket: string;
+};
+
+/**
+ * Cost is estimated from token usage and the platform price table; it is not a provider invoice
+ */
+export type PlatformAnalyticsAiCostBasis = typeof PlatformAnalyticsAiCostBasis[keyof typeof PlatformAnalyticsAiCostBasis];
+
+
+export const PlatformAnalyticsAiCostBasis = {
+  estimated: 'estimated',
+} as const;
+
+export type PlatformAnalyticsAiFailureCategoriesItem = {
+  category: string;
+  count: number;
+};
+
+export type AiFeatureUsage = AiUsageAgg & {
+  feature: string;
+};
+
+export type AiCompanyUsage = AiUsageAgg & ({
+  companyId: number | null;
+  companyName: string | null;
+});
+
+export interface PlatformAnalyticsAi {
+  range: PlatformAnalyticsRange;
+  /** Cost is estimated from token usage and the platform price table; it is not a provider invoice */
+  costBasis: PlatformAnalyticsAiCostBasis;
+  totals: AiUsageAgg;
+  previous: AiUsageAgg;
+  series: PlatformAnalyticsAiPoint[];
+  byFeature: AiFeatureUsage[];
+  topCompanies: AiCompanyUsage[];
+  failureCategories: PlatformAnalyticsAiFailureCategoriesItem[];
+}
+
+export type PlatformAnalyticsOperationsSignInsSeriesItem = {
+  bucket: string;
+  successful: number;
+  failed: number;
+};
+
+export type PlatformAnalyticsOperationsSignIns = {
+  /** Successful sign-in attempts on the platform */
+  successful: PlatformAnalyticsCount;
+  /** Failed sign-in attempts on the platform */
+  failed: PlatformAnalyticsCount;
+  /** Distinct company users that exist today with at least one successful sign-in (deleted accounts and platform operators are not counted) */
+  activeUsers: PlatformAnalyticsCount;
+  series: PlatformAnalyticsOperationsSignInsSeriesItem[];
+};
+
+export type PlatformAnalyticsOperationsAuditEventsByCategoryItem = {
+  category: string;
+  count: number;
+};
+
+export type PlatformAnalyticsOperationsAuditEventsSeriesItem = {
+  bucket: string;
+  value: number;
+};
+
+export type PlatformAnalyticsOperationsAuditEvents = {
+  total: PlatformAnalyticsCount;
+  /** Audit rows by the leading segment of their action (subscription, user, plan_version, …) */
+  byCategory: PlatformAnalyticsOperationsAuditEventsByCategoryItem[];
+  series: PlatformAnalyticsOperationsAuditEventsSeriesItem[];
+};
+
+export type PlatformAnalyticsOperationsSecurityEventsByTypeItem = {
+  type: string;
+  count: number;
+};
+
+export type PlatformAnalyticsOperationsSecurityEvents = {
+  total: PlatformAnalyticsCount;
+  byType: PlatformAnalyticsOperationsSecurityEventsByTypeItem[];
+};
+
+export type PlatformAnalyticsOperationsBillingEvents = {
+  received: PlatformAnalyticsCount;
+  failed: PlatformAnalyticsCount;
+};
+
+/**
+ * The background job queue as of now (not window-dependent). With the in-process driver nothing is persisted and durable is false.
+ */
+export type PlatformAnalyticsOperationsJobs = {
+  durable: boolean;
+  pending: number;
+  running: number;
+  /** Dead-lettered jobs still retained for diagnosis */
+  dead: number;
+};
+
+export interface PlatformAnalyticsOperations {
+  range: PlatformAnalyticsRange;
+  signIns: PlatformAnalyticsOperationsSignIns;
+  auditEvents: PlatformAnalyticsOperationsAuditEvents;
+  securityEvents: PlatformAnalyticsOperationsSecurityEvents;
+  billingEvents: PlatformAnalyticsOperationsBillingEvents;
+  /** The background job queue as of now (not window-dependent). With the in-process driver nothing is persisted and durable is false. */
+  jobs: PlatformAnalyticsOperationsJobs;
 }
 
 export interface AnalyticsKpis {
@@ -4354,6 +6449,358 @@ export interface AiFeatureFlags {
 }
 
 /**
+ * anthropic = Claude, gemini = Gemini
+ */
+export type PlatformAiProviderName = typeof PlatformAiProviderName[keyof typeof PlatformAiProviderName];
+
+
+export const PlatformAiProviderName = {
+  anthropic: 'anthropic',
+  gemini: 'gemini',
+} as const;
+
+export interface PlatformAiProviderPolicy {
+  /** A disabled provider serves no request — not as primary, not as fallback, not for a pinned tenant */
+  enabled: boolean;
+  /** One of the provider's selectable models (see `providers[].models`) */
+  model: string;
+  /**
+     * Monthly spending limit in micro-USD (1 USD = 1,000,000); null = no limit
+     * @minimum 0
+     * @nullable
+     */
+  monthlyLimitMicroUsd: number | null;
+}
+
+export interface PlatformAiTenantOverride {
+  /** @minimum 1 */
+  companyId: number;
+  provider: PlatformAiProviderName;
+  /**
+     * null = the provider's selected model
+     * @nullable
+     */
+  model: string | null;
+}
+
+export type PlatformAiPolicyProviders = {
+  anthropic: PlatformAiProviderPolicy;
+  gemini: PlatformAiProviderPolicy;
+};
+
+export interface PlatformAiPolicy {
+  providers: PlatformAiPolicyProviders;
+  primary: PlatformAiProviderName;
+  /** Try the other enabled, configured provider once when the first cannot serve a request */
+  fallbackEnabled: boolean;
+  /**
+     * Alert the platform owners when a provider's month-to-date spend reaches this share of its limit
+     * @minimum 1
+     * @maximum 100
+     */
+  alertThresholdPct: number;
+  /**
+     * Companies the platform owner has pinned to one provider
+     * @maxItems 200
+     */
+  tenantOverrides: PlatformAiTenantOverride[];
+}
+
+export interface UpdatePlatformAiProviders {
+  policy: PlatformAiPolicy;
+  /**
+     * The `version` the policy was read at (0 while nothing has been saved)
+     * @minimum 0
+     */
+  expectedVersion: number;
+  /** Send true to apply a change the server reported as affecting AI availability */
+  confirm?: boolean;
+}
+
+export interface UpdatePlatformAiAcceptanceRestriction {
+  /** true = AI serves ONLY the companies in `allowedCompanyIds`; false = every company may use AI */
+  acceptanceRestricted: boolean;
+  /**
+     * The companies AI may serve while the mode is on — existing companies, each listed once. An empty list with the mode on refuses every company. Applies to nobody while the mode is off.
+     * @maxItems 200
+     */
+  allowedCompanyIds: number[];
+  /**
+     * The `restriction.version` the status was read at (0 while it has never been saved)
+     * @minimum 0
+     */
+  expectedVersion: number;
+  /** Send true to apply a change the server reported as affecting which companies may use AI */
+  confirm?: boolean;
+}
+
+export interface PlatformAiModelUsage {
+  model: string;
+  providerCalls: number;
+  succeeded: number;
+  failed: number;
+  inputTokens: number;
+  outputTokens: number;
+  costMicroUsd: number;
+  /** false = no price is configured for this model, so its cost is recorded as 0 */
+  priced: boolean;
+}
+
+/**
+ * missing = no key on the server; present_unverified = a key is present and no call has been made with it since the server started; verified = the provider accepted it on the most recent call; rejected = the provider rejected it; account_stopped = the provider reported a billing problem or that the account's spend limit is reached.
+
+ */
+export type PlatformAiProviderStatusCredentialsState = typeof PlatformAiProviderStatusCredentialsState[keyof typeof PlatformAiProviderStatusCredentialsState];
+
+
+export const PlatformAiProviderStatusCredentialsState = {
+  missing: 'missing',
+  present_unverified: 'present_unverified',
+  verified: 'verified',
+  rejected: 'rejected',
+  account_stopped: 'account_stopped',
+} as const;
+
+export type PlatformAiProviderStatusCredentials = {
+  /** A key is present on the server (presence only) */
+  configured: boolean;
+  /** missing = no key on the server; present_unverified = a key is present and no call has been made with it since the server started; verified = the provider accepted it on the most recent call; rejected = the provider rejected it; account_stopped = the provider reported a billing problem or that the account's spend limit is reached.
+   */
+  state: PlatformAiProviderStatusCredentialsState;
+  /** @nullable */
+  checkedAt: string | null;
+  /** The NAME of the server environment variable that holds the key (never its value) */
+  envVar: string;
+};
+
+/**
+ * A dearer tier that applies to a request whose input is larger than `aboveInputTokens`
+ * @nullable
+ */
+export type PlatformAiProviderStatusModelsItemLongContext = {
+  aboveInputTokens: number;
+  inputMicroUsdPerMTok: number;
+  outputMicroUsdPerMTok: number;
+} | null;
+
+export type PlatformAiProviderStatusModelsItem = {
+  id: string;
+  /** true = a deterministic test model (never offered in production) */
+  simulated: boolean;
+  priced: boolean;
+  /**
+     * Price of one million input tokens, in micro-USD
+     * @nullable
+     */
+  inputMicroUsdPerMTok: number | null;
+  /**
+     * Price of one million output tokens, in micro-USD
+     * @nullable
+     */
+  outputMicroUsdPerMTok: number | null;
+  /**
+     * A dearer tier that applies to a request whose input is larger than `aboveInputTokens`
+     * @nullable
+     */
+  longContext: PlatformAiProviderStatusModelsItemLongContext;
+};
+
+/**
+ * Month to date, all tenants and system calls, from the AI invocation ledger
+ */
+export type PlatformAiProviderStatusMonth = {
+  /** Calls that reached the provider */
+  providerCalls: number;
+  succeeded: number;
+  failed: number;
+  /** Successful calls this provider served after the other provider could not */
+  servedAsFallback: number;
+  inputTokens: number;
+  outputTokens: number;
+  /** Estimated cost in micro-USD */
+  costMicroUsd: number;
+  byModel: PlatformAiModelUsage[];
+};
+
+export type PlatformAiProviderStatusLimitState = typeof PlatformAiProviderStatusLimitState[keyof typeof PlatformAiProviderStatusLimitState];
+
+
+export const PlatformAiProviderStatusLimitState = {
+  none: 'none',
+  ok: 'ok',
+  approaching: 'approaching',
+  reached: 'reached',
+} as const;
+
+export type PlatformAiProviderStatusLimit = {
+  /** @nullable */
+  monthlyLimitMicroUsd: number | null;
+  /** @nullable */
+  usedPct: number | null;
+  state: PlatformAiProviderStatusLimitState;
+};
+
+export interface PlatformAiProviderStatus {
+  provider: PlatformAiProviderName;
+  label: string;
+  enabled: boolean;
+  model: string;
+  credentials: PlatformAiProviderStatusCredentials;
+  models: PlatformAiProviderStatusModelsItem[];
+  /** Month to date, all tenants and system calls, from the AI invocation ledger */
+  month: PlatformAiProviderStatusMonth;
+  limit: PlatformAiProviderStatusLimit;
+}
+
+export type PlatformAiProvidersPolicyProviders = {
+  anthropic: PlatformAiProviderPolicy;
+  gemini: PlatformAiProviderPolicy;
+};
+
+export type PlatformAiProvidersPolicyTenantOverridesItem = {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+  provider: PlatformAiProviderName;
+  /** @nullable */
+  model: string | null;
+};
+
+export type PlatformAiProvidersPolicyAllowedCompaniesItem = {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+};
+
+export type PlatformAiProvidersPolicy = {
+  providers: PlatformAiProvidersPolicyProviders;
+  primary: PlatformAiProviderName;
+  fallbackEnabled: boolean;
+  alertThresholdPct: number;
+  tenantOverrides: PlatformAiProvidersPolicyTenantOverridesItem[];
+  /** Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`. Stored apart from the provider policy (see `restriction`); saved through PUT /platform/ai/acceptance-restriction. */
+  acceptanceRestricted: boolean;
+  /** The AI allow-list (applies while `acceptanceRestricted` is true) */
+  allowedCompanies: PlatformAiProvidersPolicyAllowedCompaniesItem[];
+};
+
+/**
+ * The stored state of restricted acceptance mode (a document of its own)
+ */
+export type PlatformAiProvidersRestriction = {
+  /** 0 while it has never been saved (no restriction applies); send it back as `expectedVersion` */
+  version: number;
+  persisted: boolean;
+  /** true = the stored document could not be read as written; AI is closed for every company until it is saved again */
+  damaged: boolean;
+  /** @nullable */
+  updatedAt: string | null;
+  /** @nullable */
+  updatedByName: string | null;
+};
+
+/**
+ * unavailable = the settings table has not been added to this database; the defaults apply and cannot be changed
+ */
+export type PlatformAiProvidersStorage = typeof PlatformAiProvidersStorage[keyof typeof PlatformAiProvidersStorage];
+
+
+export const PlatformAiProvidersStorage = {
+  ok: 'ok',
+  unavailable: 'unavailable',
+} as const;
+
+/**
+ * @nullable
+ */
+export type PlatformAiProvidersEffectiveUnavailable = typeof PlatformAiProvidersEffectiveUnavailable[keyof typeof PlatformAiProvidersEffectiveUnavailable] | null;
+
+
+export const PlatformAiProvidersEffectiveUnavailable = {
+  none_enabled: 'none_enabled',
+  none_configured: 'none_configured',
+} as const;
+
+/**
+ * What serves a tenant without an override right now
+ */
+export type PlatformAiProvidersEffective = {
+  /** @nullable */
+  provider: string | null;
+  /** @nullable */
+  model: string | null;
+  /** @nullable */
+  fallbackProvider: string | null;
+  /** @nullable */
+  fallbackModel: string | null;
+  /** @nullable */
+  unavailable: PlatformAiProvidersEffectiveUnavailable;
+  notes: string[];
+};
+
+export type PlatformAiProvidersPeriod = {
+  from: string;
+  resetAt: string;
+};
+
+export interface PlatformAiProviders {
+  policy: PlatformAiProvidersPolicy;
+  /** The stored state of restricted acceptance mode (a document of its own) */
+  restriction: PlatformAiProvidersRestriction;
+  /** 0 while nothing has been saved (the defaults are in effect) */
+  version: number;
+  persisted: boolean;
+  /** unavailable = the settings table has not been added to this database; the defaults apply and cannot be changed */
+  storage: PlatformAiProvidersStorage;
+  /** @nullable */
+  updatedAt: string | null;
+  /** @nullable */
+  updatedByName: string | null;
+  /** true outside production only — deterministic test models may be selected */
+  simulationAvailable: boolean;
+  providers: PlatformAiProviderStatus[];
+  /** What serves a tenant without an override right now */
+  effective: PlatformAiProvidersEffective;
+  period: PlatformAiProvidersPeriod;
+  pricingVersion: string;
+}
+
+export type AiSettingsResponseBudgetSourceTokens = typeof AiSettingsResponseBudgetSourceTokens[keyof typeof AiSettingsResponseBudgetSourceTokens];
+
+
+export const AiSettingsResponseBudgetSourceTokens = {
+  tenant: 'tenant',
+  plan: 'plan',
+  none: 'none',
+} as const;
+
+export type AiSettingsResponseBudgetSourceCost = typeof AiSettingsResponseBudgetSourceCost[keyof typeof AiSettingsResponseBudgetSourceCost];
+
+
+export const AiSettingsResponseBudgetSourceCost = {
+  tenant: 'tenant',
+  plan: 'plan',
+  none: 'none',
+} as const;
+
+/**
+ * Batch 41 (U4) — where each effective budget comes from
+ */
+export type AiSettingsResponseBudgetSource = {
+  tokens: AiSettingsResponseBudgetSourceTokens;
+  cost: AiSettingsResponseBudgetSourceCost;
+};
+
+export type AiSettingsResponsePlanAllowance = {
+  /** @nullable */
+  planVersionId: number | null;
+  /** @nullable */
+  aiTokensPerMonth: number | null;
+  /** @nullable */
+  aiCostBudgetUsd: number | null;
+};
+
+/**
  * Effective tenant workflow-intelligence thresholds (Stage 5F). All fields are integers; day thresholds are 1-365.
  */
 export interface WorkflowRules {
@@ -4372,8 +6819,13 @@ export interface AiSettingsResponse {
   model: string;
   enabled: boolean;
   featureFlags: AiFeatureFlags;
+  /** The EFFECTIVE monthly token budget — the tenant's own budget capped by the pinned plan version's allowance; the allowance when the tenant has none; unlimited when neither exists */
   monthlyTokenBudget?: number | null;
+  /** The EFFECTIVE monthly cost budget in USD (same rule) */
   monthlyCostBudgetUsd?: number | null;
+  /** Batch 41 (U4) — where each effective budget comes from */
+  budgetSource: AiSettingsResponseBudgetSource;
+  planAllowance: AiSettingsResponsePlanAllowance;
   workflowRules: WorkflowRules;
   hasCustomSettings: boolean;
   availableProviders: string[];
@@ -4413,39 +6865,6 @@ export interface UpdateAiSettings {
   /** Partial workflow-rule override; provided keys are validated and merged over the current effective rules. Null resets all rules to platform defaults. */
   workflowRules?: UpdateAiSettingsWorkflowRules;
 }
-
-export interface AiUsageAgg {
-  /** Provider calls only (success + error + timeout). */
-  requests: number;
-  success: number;
-  /** Failed provider calls (error + timeout). */
-  errors: number;
-  failureRate: number;
-  /** Requests served from the short-window result cache (no provider call, zero tokens). */
-  cacheHits: number;
-  /** Concurrent duplicates that shared one in-flight provider call. */
-  dedupReused: number;
-  /** Requests denied by the month budget before any provider call. */
-  budgetDenied: number;
-  /** Requests denied by AI rate limiting before any provider call. */
-  rateLimited: number;
-  /** Provider calls whose token usage was estimated (no provider metadata). */
-  estimatedRows: number;
-  inputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-  costUsd: number;
-  avgLatencyMs: number;
-}
-
-export type AiFeatureUsage = AiUsageAgg & {
-  feature: string;
-};
-
-export type AiCompanyUsage = AiUsageAgg & ({
-  companyId: number | null;
-  companyName: string | null;
-});
 
 export type AiDayUsage = AiUsageAgg & {
   /** UTC day (YYYY-MM-DD). */
@@ -4535,9 +6954,19 @@ export interface AiHealthLast24h {
 }
 
 export interface AiHealthResponse {
-  provider: string;
-  model: string;
+  /**
+     * null while AI is not enabled for this company (status not_authorized)
+     * @nullable
+     */
+  provider: string | null;
+  /**
+     * null while AI is not enabled for this company (status not_authorized)
+     * @nullable
+     */
+  model: string | null;
+  /** true when AI can serve this company now (false also while it is not on the AI allow-list) */
   configured: boolean;
+  /** ok = AI can serve this company; unconfigured = no enabled provider has a credential; not_authorized = restricted acceptance mode is on and this company is not on the platform's AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED). */
   status: string;
   pricingAvailable: boolean;
   last24h: AiHealthLast24h;
@@ -6990,6 +9419,25 @@ export interface WorkflowCatalog {
   recipientKinds: WorkflowCatalogRecipientKindsItem[];
 }
 
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+export type AnalyticsFromParameter = string;
+
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+export type AnalyticsToParameter = string;
+
+export type AnalyticsGranularityParameter = typeof AnalyticsGranularityParameter[keyof typeof AnalyticsGranularityParameter];
+
+
+export const AnalyticsGranularityParameter = {
+  day: 'day',
+  week: 'week',
+  month: 'month',
+} as const;
+
 export type ListInvitationsParams = {
 companyId?: number;
 page?: number;
@@ -7027,6 +9475,111 @@ pageSize?: number;
 unreadOnly?: boolean;
 };
 
+export type GetPlatformAnalyticsOverviewParams = {
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+from?: AnalyticsFromParameter;
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+to?: AnalyticsToParameter;
+/**
+ * Bucket size of every series. Default — day up to 62 days, week up to 366 days, month beyond. `day` is refused for windows longer than 366 days.
+ */
+granularity?: AnalyticsGranularityParameter;
+};
+
+export type GetPlatformAnalyticsGrowthParams = {
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+from?: AnalyticsFromParameter;
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+to?: AnalyticsToParameter;
+/**
+ * Bucket size of every series. Default — day up to 62 days, week up to 366 days, month beyond. `day` is refused for windows longer than 366 days.
+ */
+granularity?: AnalyticsGranularityParameter;
+};
+
+export type GetPlatformAnalyticsSubscriptionsParams = {
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+from?: AnalyticsFromParameter;
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+to?: AnalyticsToParameter;
+/**
+ * Bucket size of every series. Default — day up to 62 days, week up to 366 days, month beyond. `day` is refused for windows longer than 366 days.
+ */
+granularity?: AnalyticsGranularityParameter;
+};
+
+export type GetPlatformAnalyticsRevenueParams = {
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+from?: AnalyticsFromParameter;
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+to?: AnalyticsToParameter;
+/**
+ * Bucket size of every series. Default — day up to 62 days, week up to 366 days, month beyond. `day` is refused for windows longer than 366 days.
+ */
+granularity?: AnalyticsGranularityParameter;
+};
+
+export type GetPlatformAnalyticsActivityParams = {
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+from?: AnalyticsFromParameter;
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+to?: AnalyticsToParameter;
+/**
+ * Bucket size of every series. Default — day up to 62 days, week up to 366 days, month beyond. `day` is refused for windows longer than 366 days.
+ */
+granularity?: AnalyticsGranularityParameter;
+};
+
+export type GetPlatformAnalyticsAiParams = {
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+from?: AnalyticsFromParameter;
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+to?: AnalyticsToParameter;
+/**
+ * Bucket size of every series. Default — day up to 62 days, week up to 366 days, month beyond. `day` is refused for windows longer than 366 days.
+ */
+granularity?: AnalyticsGranularityParameter;
+};
+
+export type GetPlatformAnalyticsOperationsParams = {
+/**
+ * First day of the reporting window — a UTC calendar day (YYYY-MM-DD) or an ISO date-time, which is evaluated as its UTC day. Default — 29 days before `to`.
+ */
+from?: AnalyticsFromParameter;
+/**
+ * Last day of the reporting window, inclusive — a UTC calendar day (YYYY-MM-DD) or an ISO date-time. Default — today (UTC). The window may span at most 731 days.
+ */
+to?: AnalyticsToParameter;
+/**
+ * Bucket size of every series. Default — day up to 62 days, week up to 366 days, month beyond. `day` is refused for windows longer than 366 days.
+ */
+granularity?: AnalyticsGranularityParameter;
+};
+
 export type PlatformListSubscriptionsParams = {
 status?: PlatformListSubscriptionsStatus;
 plan?: string;
@@ -7054,6 +9607,31 @@ export type PlatformListSubscriptionsBillingSource = typeof PlatformListSubscrip
 export const PlatformListSubscriptionsBillingSource = {
   manual: 'manual',
   stripe: 'stripe',
+} as const;
+
+export type PlatformSubscriptionPlanHistoryParams = {
+/**
+ * Page size (1–200, default 50) over the RELEVANT plan-change events only (ordinary audit rows never consume the page)
+ * @minimum 1
+ * @maximum 200
+ */
+limit?: number;
+/**
+ * Opaque cursor of the last entry of the previous page (nextCursor); omitted = the first page
+ */
+cursor?: string;
+/**
+ * asc = oldest first (chronology), desc = newest first (the latest changes are reachable immediately)
+ */
+order?: PlatformSubscriptionPlanHistoryOrder;
+};
+
+export type PlatformSubscriptionPlanHistoryOrder = typeof PlatformSubscriptionPlanHistoryOrder[keyof typeof PlatformSubscriptionPlanHistoryOrder];
+
+
+export const PlatformSubscriptionPlanHistoryOrder = {
+  asc: 'asc',
+  desc: 'desc',
 } as const;
 
 export type ListCompaniesParams = {

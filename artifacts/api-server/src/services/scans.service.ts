@@ -1,7 +1,8 @@
 import { AppError } from "../middlewares/errorHandler.js";
+import { assertFeatureEntitled } from "../lib/feature-entitlements.js";
 import { type AuthUser } from "../middlewares/requireAuth.js";
 import { refInCompany } from "../lib/tenant.js";
-import { extractCardData, scoreLead, logAiError, type ExtractedCardData } from "../lib/ai.js";
+import { extractCardData, scoreLead, logAiError, aiUnavailableError, withCaptureHint, AI_PROVIDER_UNAVAILABLE, type ExtractedCardData } from "../lib/ai.js";
 import { validateScanImage, hasReadableCard } from "../lib/image-validation.js";
 import { streamScanImage, loadScanImageBase64, uploadScanImage, deleteScanImage } from "../lib/imageStorage.js";
 import { logger } from "../lib/logger.js";
@@ -11,6 +12,7 @@ import { parseListQuery } from "../lib/list-query.js";
 import { analyzeCaptureFields } from "../lib/capture-validation.js";
 import { createHash } from "node:crypto";
 import { reserveScans, consumeReservation, releaseReservation } from "./entitlements.service.js";
+import { assertTenantAuthorized } from "./platform-ai.service.js";
 
 // Builds the additive OCR-metadata + deterministic-validation columns persisted on a
 // scan after a successful extraction. `captureSource` defaults to "camera" (the only
@@ -86,16 +88,31 @@ export interface CreateScanResult {
   body: Record<string, unknown>;
 }
 
+// The capture paths' pre-check of restricted acceptance mode, with the capture sentence
+// ("you can still add contacts manually, by QR code or by NFC"). The execution seam
+// applies the same rule again at the AI call itself.
+async function assertCaptureAuthorized(companyId: number): Promise<void> {
+  try {
+    await assertTenantAuthorized(companyId, "card_extraction");
+  } catch (err) {
+    throw err instanceof AppError ? withCaptureHint(err) : err;
+  }
+}
+
 export async function createScan(user: AuthUser, body: { imageData?: string; eventId?: unknown; appLanguage?: string; captureSource?: string | null; qualityScore?: number | null; qualityMeta?: unknown; latitude?: number | null; longitude?: number | null; gpsAccuracy?: number | null; notes?: string | null }): Promise<CreateScanResult> {
   const companyId = user.companyId;
   if (!companyId) throw new AppError(400, "No company context");
   const { appLanguage } = body;
+  const captureSource = typeof body.captureSource === "string" && body.captureSource.length > 0 ? body.captureSource : "camera";
+  // Batch 41 (PB-3): NFC capture is a plan feature; every other capture mode of
+  // the same route stays available (legacy versions allow everything). Decided
+  // BEFORE the payload is inspected: an unentitled capture is refused outright.
+  if (captureSource === "nfc") assertFeatureEntitled(user, "nfc.capture");
   // Batch 7: validate the actual image bytes (magic numbers, size, emptiness) BEFORE
   // creating a scan row, incrementing usage, or touching the AI provider. Bad input
   // is a 400 with a machine code and never records provider token usage.
   const image = validateScanImage(body.imageData);
   const lang = appLanguage === "ar" ? "ar" : "en";
-  const captureSource = typeof body.captureSource === "string" && body.captureSource.length > 0 ? body.captureSource : "camera";
   const qualityScore = typeof body.qualityScore === "number" ? body.qualityScore : null;
   const qualityMeta = body.qualityMeta != null ? JSON.stringify(body.qualityMeta) : null;
   // Interaction context: event + GPS + notes captured at scan time are persisted
@@ -107,6 +124,11 @@ export async function createScan(user: AuthUser, body: { imageData?: string; eve
   const longitude = typeof body.longitude === "number" ? body.longitude : null;
   const gpsAccuracy = typeof body.gpsAccuracy === "number" ? body.gpsAccuracy : null;
   const notes = typeof body.notes === "string" && body.notes.trim().length > 0 ? body.notes : null;
+
+  // Restricted acceptance mode: a company that may not use AI is refused BEFORE scan
+  // capacity is reserved, a scan row is written or an image is stored — a refused
+  // capture leaves nothing behind.
+  await assertCaptureAuthorized(companyId);
 
   // Batch 20: reserve scan capacity BEFORE any provider work, under the tenant
   // lock, keyed by the image content so a retry of the same capture never consumes
@@ -134,22 +156,27 @@ export async function createScan(user: AuthUser, body: { imageData?: string; eve
     if (ocrErr instanceof AppError) {
       await scansRepo.update(scan.id, { status: "failed" });
       if (!reservation.alreadyConsumed) await releaseReservation(reservation.reservationId);
-      throw ocrErr;
+      throw withCaptureHint(ocrErr);
     }
     if (!reservation.alreadyConsumed) await releaseReservation(reservation.reservationId);
     logAiError("scan-ocr", ocrErr);
     const failed = await scansRepo.update(scan.id, { status: "failed" });
+    // No AI provider could serve the request (an outage, not the photo): say so, and
+    // that manual, QR and NFC capture still work. The scan and its image are kept, so
+    // Reprocess OCR recovers it once a provider is back.
+    const unavailable = aiUnavailableError(ocrErr);
     return {
       scanId: scan.id,
       companyId,
       imageData: image.dataUrl,
-      status: 502,
+      status: unavailable ? 503 : 502,
       body: {
         ...failed,
         extractedData: null,
         ...parsedScanMeta(failed),
         imageUrl: scanImageApiUrl(scan.id, true),
-        error: "Could not read the card. Please retake the photo.",
+        error: unavailable ? unavailable.message : "Could not read the card. Please retake the photo.",
+        ...(unavailable ? { code: AI_PROVIDER_UNAVAILABLE } : {}),
       },
     };
   }
@@ -269,6 +296,8 @@ export async function reprocessScan(user: AuthUser, id: number, body: { appLangu
   if (!scan) throw new AppError(404, "Scan not found");
   if (!scan.imageUrl) throw new AppError(400, "No stored image to reprocess. Replace the image first.");
   const lang = body.appLanguage === "ar" ? "ar" : "en";
+  // AI runs for the company that owns the scan (not the caller's home company).
+  await assertCaptureAuthorized(scan.companyId);
 
   let base64: string;
   try {
@@ -279,12 +308,12 @@ export async function reprocessScan(user: AuthUser, id: number, body: { appLangu
 
   let ocr: Awaited<ReturnType<typeof extractCardData>>;
   try {
-    ocr = await extractCardData(base64, lang, { companyId: user.companyId, userId: user.id });
+    ocr = await extractCardData(base64, lang, { companyId: scan.companyId, userId: user.id });
   } catch (err) {
-    if (err instanceof AppError) throw err;
+    if (err instanceof AppError) throw withCaptureHint(err);
     logAiError("scan-reprocess", err);
     await scansRepo.update(id, { status: "failed" });
-    throw new AppError(502, "Could not re-read the card. Please try again or replace the image.");
+    throw aiUnavailableError(err) ?? new AppError(502, "Could not re-read the card. Please try again or replace the image.");
   }
 
   if (!hasReadableCard(ocr.fields)) {
@@ -319,6 +348,9 @@ export async function replaceScanImage(user: AuthUser, id: number, body: { image
   // Batch 7: same byte-level validation as scan creation — before storage or AI.
   const image = validateScanImage(body.imageData);
   const lang = body.appLanguage === "ar" ? "ar" : "en";
+  // Restricted acceptance mode, for the company that owns the scan: refused BEFORE the
+  // new image is stored or the scan is touched.
+  await assertCaptureAuthorized(scan.companyId);
 
   try {
     // B25 Correction 1: the new object is stored and bound as one unit; the
@@ -332,18 +364,18 @@ export async function replaceScanImage(user: AuthUser, id: number, body: { image
 
   let ocr: Awaited<ReturnType<typeof extractCardData>>;
   try {
-    ocr = await extractCardData(image.dataUrl, lang, { companyId: user.companyId, userId: user.id });
+    ocr = await extractCardData(image.dataUrl, lang, { companyId: scan.companyId, userId: user.id });
   } catch (err) {
     if (err instanceof AppError) {
       // The image swap already happened, so any previously extracted data no longer
       // matches the stored image — mark the scan failed (Reprocess OCR recovers it)
       // before surfacing the real denial status.
       await scansRepo.update(id, { status: "failed" });
-      throw err;
+      throw withCaptureHint(err);
     }
     logAiError("scan-replace-ocr", err);
     await scansRepo.update(id, { status: "failed" });
-    throw new AppError(502, "Image replaced, but the card could not be read. Try Reprocess OCR.");
+    throw aiUnavailableError(err) ?? new AppError(502, "Image replaced, but the card could not be read. Try Reprocess OCR.");
   }
 
   if (!hasReadableCard(ocr.fields)) {
@@ -390,7 +422,8 @@ export async function scoreScan(user: AuthUser, id: number) {
         linkedin: fields.linkedin,
       },
       undefined,
-      { companyId: user.companyId, userId: user.id },
+      // Scored for the company that owns the scan (not the caller's home company).
+      { companyId: scan.companyId, userId: user.id },
     );
     return { score: result.score, temperature: result.temperature, reasoning: result.reasoning };
   } catch (err) {

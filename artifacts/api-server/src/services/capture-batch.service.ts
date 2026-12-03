@@ -5,10 +5,11 @@ import { logger } from "../lib/logger.js";
 import { getQueue } from "../lib/jobs/queue.js";
 import { analyzeCapture, type CaptureAnalysis } from "./capture-intelligence.service.js";
 import type { CaptureFields } from "../lib/capture-validation.js";
-import { extractCardData } from "../lib/ai.js";
+import { extractCardData, aiUnavailableError, withCaptureHint } from "../lib/ai.js";
 import { validateScanImage } from "../lib/image-validation.js";
 import { reserveScans, consumeReservation, releaseReservation } from "./entitlements.service.js";
 import { assertTenantWritable } from "../lib/company-access.js";
+import { assertTenantAuthorized } from "./platform-ai.service.js";
 
 // Batch runner for Stage 5E intelligent capture. It lets a tenant analyze MANY captured
 // cards at once (e.g. a mobile batch-scan session) without holding the request open.
@@ -100,6 +101,15 @@ export async function startCaptureBatch(user: AuthUser, items: CaptureBatchItem[
   // does not fit is rejected as a whole before any provider work.
   const jobId = randomUUID();
   const imageItems = items.filter((i) => typeof i.imageData === "string" && i.imageData.length > 0);
+  // Restricted acceptance mode: image items need AI card reading. A company that may not
+  // use AI is refused as a whole BEFORE any capacity is reserved or a job is queued.
+  if (imageItems.length > 0) {
+    try {
+      await assertTenantAuthorized(user.companyId, "card_extraction");
+    } catch (err) {
+      throw err instanceof AppError ? withCaptureHint(err) : err;
+    }
+  }
   const reservations = new Map<string, number>();
   try {
     for (const item of imageItems) {
@@ -185,7 +195,7 @@ export async function runCaptureAnalyzeJob(payload: CaptureAnalyzeJobPayload): P
     job.failed += 1;
     if (payload.reservationId != null) await releaseReservation(payload.reservationId);
     if (job.errors.length < MAX_ERRORS) {
-      job.errors.push({ key: payload.key, message: err instanceof AppError ? err.message : "Analysis failed" });
+      job.errors.push({ key: payload.key, message: err instanceof AppError ? withCaptureHint(err).message : (aiUnavailableError(err)?.message ?? "Analysis failed") });
     }
   } finally {
     job.processed += 1;

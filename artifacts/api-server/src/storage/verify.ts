@@ -12,7 +12,9 @@
 //   • a copy that grows beyond the expected size is refused immediately.
 // Rows without a stored digest (pre-B25 legacy objects not yet copied and
 // verified) are streamed on provider-level integrity only — documented in
-// docs/B25_OBJECT_STORAGE.md.
+// docs/B25_OBJECT_STORAGE.md; they still pass through this transform with null
+// expectations, so their final chunk is released only once the provider stream
+// (and its own end-of-download validation) has ended cleanly.
 // =============================================================================
 import { createHash } from "node:crypto";
 import { Transform, type TransformCallback } from "node:stream";

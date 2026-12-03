@@ -8,16 +8,21 @@ import {
   useListCompanies,
 } from "@workspace/api-client-react";
 import { Building2, Users, Camera, DollarSign, Activity, Zap, Info } from "lucide-react";
-import { Area, AreaChart, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis, CartesianGrid, PieChart, Pie, Cell, Legend } from "recharts";
+import { Area, AreaChart, ResponsiveContainer, Tooltip as RechartsTooltip, XAxis, YAxis, CartesianGrid, PieChart, Pie, Cell } from "recharts";
 import { format } from "date-fns";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { PageHeader, MetricCard, StatusBadge, CardGridSkeleton, TableSkeleton, EmptyState } from "@/components/ds";
+import { formatMinor } from "@/lib/money";
 
 // Batch 20 — truthful platform dashboard. Revenue is shown only when the API
 // can compute it from verified provider prices; otherwise the cards say
 // "Unavailable" with the reason. Subscription status comes from canonical
 // subscription rows (no percentage-derived states, no synthetic trends).
+//
+// G-7 — the figures use the same definitions as Platform Owner Analytics: users are
+// company users that exist today, a capture is any saved capture, a card scan is a
+// capture sent for OCR, and money is formatted in the currency's own minor unit.
 
 const STATUS_LABEL: Record<string, string> = {
   trialing: "Trialing",
@@ -37,22 +42,17 @@ const REVENUE_REASON: Record<string, string> = {
   NO_REVENUE_HISTORY: "Revenue history is not recorded by this system.",
 };
 
+// Six statuses, six colours of the chart palette. (Past due used to share the exact red of
+// Suspended, so the two could not be told apart in the ring or its legend; it now takes the
+// palette's fifth colour, the one no other status uses.)
 const STATUS_COLORS: Record<string, string> = {
   active: "hsl(var(--primary))",
   trialing: "hsl(var(--chart-2))",
-  past_due: "hsl(var(--chart-4))",
+  past_due: "hsl(var(--chart-5))",
   cancelled: "hsl(var(--chart-3))",
   expired: "hsl(var(--muted-foreground))",
   suspended: "hsl(var(--destructive))",
 };
-
-function money(minor: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, { style: "currency", currency: currency.toUpperCase() }).format(minor / 100);
-  } catch {
-    return `${(minor / 100).toFixed(2)} ${currency.toUpperCase()}`;
-  }
-}
 
 function statusTone(status: string | undefined): "success" | "warning" | "destructive" | "neutral" {
   if (status === "active" || status === "trialing") return "success";
@@ -83,8 +83,10 @@ export default function PlatformDashboard() {
   const revenue = stats?.revenue;
   const revenueAvailable = !!revenue?.available && revenue.monthlyRecurringMinor != null && !!revenue.currency;
   const unavailable = <span className="text-xl font-semibold text-muted-foreground">Unavailable</span>;
-  const mrrValue = revenueAvailable ? money(revenue!.monthlyRecurringMinor!, revenue!.currency!) : unavailable;
-  const arrValue = revenueAvailable ? money(revenue!.monthlyRecurringMinor! * 12, revenue!.currency!) : unavailable;
+  const mrrValue = revenueAvailable ? formatMinor(revenue!.monthlyRecurringMinor!, revenue!.currency!) : unavailable;
+  const arrValue = revenueAvailable ? formatMinor(revenue!.monthlyRecurringMinor! * 12, revenue!.currency!) : unavailable;
+  const totalCaptures = stats?.totalCaptures || 0;
+  const cardScans = stats?.totalScans || 0;
   const revenueReason = revenueAvailable
     ? `${revenue!.countedSubscriptions} priced subscription${revenue!.countedSubscriptions === 1 ? "" : "s"}`
     : REVENUE_REASON[revenue?.reason ?? ""] ?? "Not configured";
@@ -104,24 +106,30 @@ export default function PlatformDashboard() {
         actions={<StatusBadge tone="success">System Operational</StatusBadge>}
       />
 
-      <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+      {/* One, two, then (from 1280 px) three cards to a row. Six to a row left each card too
+          narrow for its label and for a currency amount. */}
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" data-testid="dashboard-metrics">
         <MetricCard
           label="Total Companies"
           value={totalCompanies.toLocaleString()}
           icon={Building2}
           footer={`${activeCompanies.toLocaleString()} with full access`}
         />
-        <MetricCard
-          label="Total Users"
-          value={(stats?.totalUsers || 0).toLocaleString()}
-          icon={Users}
-          footer="Across all tenants"
-        />
+        <div data-testid="dashboard-total-users">
+          <MetricCard
+            label="Total Users"
+            value={(stats?.totalUsers || 0).toLocaleString()}
+            icon={Users}
+            footer="Company users across all tenants"
+            className="h-full"
+          />
+        </div>
         <div data-testid="dashboard-mrr">
-          <MetricCard label="MRR" value={mrrValue} icon={DollarSign} footer={revenueReason} />
+          {/* `fit`: a long amount is sized to the card so it stays on one line. */}
+          <MetricCard label="MRR" value={mrrValue} icon={DollarSign} footer={revenueReason} fit className="h-full" />
         </div>
         <div data-testid="dashboard-arr">
-          <MetricCard label="ARR" value={arrValue} icon={Activity} footer={revenueAvailable ? "MRR × 12" : revenueReason} />
+          <MetricCard label="ARR" value={arrValue} icon={Activity} footer={revenueAvailable ? "MRR × 12" : revenueReason} fit className="h-full" />
         </div>
         <MetricCard
           label="Total Leads"
@@ -129,17 +137,28 @@ export default function PlatformDashboard() {
           icon={Camera}
           footer="Captured system-wide"
         />
-        <MetricCard
-          label="Total Scans"
-          value={(stats?.totalScans || 0).toLocaleString()}
-          icon={Zap}
-          className="bg-sidebar text-sidebar-foreground border-sidebar-border"
-          footer={<span className="text-sidebar-foreground/70">Cards captured system-wide</span>}
-        />
+        {/* Every capture, with the OCR card scans among them named separately: a QR code, an
+            NFC tap or a contact typed in is a capture, but not a card scan. */}
+        <div data-testid="dashboard-total-captures">
+          <MetricCard
+            label="Total Captures"
+            value={totalCaptures.toLocaleString()}
+            icon={Zap}
+            tone="inverse"
+            className="h-full bg-sidebar border-sidebar-border"
+            footer={
+              <span data-testid="dashboard-card-scans">
+                {cardScans.toLocaleString()} card {cardScans === 1 ? "scan" : "scans"} sent for OCR
+              </span>
+            }
+          />
+        </div>
       </div>
 
-      <div className="grid gap-6 md:grid-cols-7">
-        <Card className="md:col-span-5 shadow-sm" data-testid="dashboard-revenue-trend">
+      {/* Side by side only where the status card is wide enough for its ring (1280 px and up);
+          below that the two cards stack, each at full width. */}
+      <div className="grid gap-6 xl:grid-cols-7" data-testid="dashboard-charts">
+        <Card className="xl:col-span-5 shadow-sm" data-testid="dashboard-revenue-trend">
           <CardHeader>
             <CardTitle>Recurring Revenue</CardTitle>
             <CardDescription>Monthly recurring revenue over time</CardDescription>
@@ -178,7 +197,7 @@ export default function PlatformDashboard() {
           </CardContent>
         </Card>
 
-        <Card className="md:col-span-2 shadow-sm flex flex-col" data-testid="dashboard-subscription-status">
+        <Card className="xl:col-span-2 shadow-sm flex flex-col" data-testid="dashboard-subscription-status">
           <CardHeader>
             <CardTitle>Subscription Status</CardTitle>
             <CardDescription>Canonical subscription state per company</CardDescription>
@@ -196,15 +215,19 @@ export default function PlatformDashboard() {
                           <Cell key={entry.status} fill={STATUS_COLORS[entry.status] ?? "hsl(var(--muted-foreground))"} />
                         ))}
                       </Pie>
-                      <RechartsTooltip contentStyle={{ backgroundColor: "hsl(var(--card))", borderColor: "hsl(var(--border))" }} />
-                      <Legend verticalAlign="bottom" height={36} />
+                      <RechartsTooltip contentStyle={{ backgroundColor: "hsl(var(--card))", borderColor: "hsl(var(--border))", color: "hsl(var(--foreground))" }} />
                     </PieChart>
                   </ResponsiveContainer>
                 </div>
-                <ul className="mt-2 w-full space-y-1 text-sm">
+                {/* The list is the legend: each status carries the colour of its ring segment, its
+                    name and its count. (A separate chart legend used to wrap over these rows.) */}
+                <ul className="mt-2 w-full space-y-1 text-sm" data-testid="dashboard-status-legend">
                   {subStatusData.map((s) => (
-                    <li key={s.status} className="flex justify-between" data-testid={`status-count-${s.status}`}>
-                      <span className="text-muted-foreground">{s.name}</span>
+                    <li key={s.status} className="flex items-center justify-between gap-3" data-testid={`status-count-${s.status}`}>
+                      <span className="flex min-w-0 items-center gap-2 text-muted-foreground">
+                        <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: STATUS_COLORS[s.status] ?? "hsl(var(--muted-foreground))" }} aria-hidden="true" />
+                        <span className="truncate">{s.name}</span>
+                      </span>
                       <span className="font-medium tabular-nums">{s.value}</span>
                     </li>
                   ))}
@@ -217,12 +240,12 @@ export default function PlatformDashboard() {
 
       <Card className="shadow-sm" data-testid="dashboard-scan-trend">
         <CardHeader>
-          <CardTitle>Scan Volume</CardTitle>
-          <CardDescription>OCR scans per day across all tenants (last 30 days)</CardDescription>
+          <CardTitle>Card Scan Volume</CardTitle>
+          <CardDescription>Card scans sent for OCR per day across all tenants (last 30 days). Captures saved without OCR are not included.</CardDescription>
         </CardHeader>
         <CardContent>
           {scanPoints.length === 0 ? (
-            <EmptyState icon={Zap} title="No scans yet" description="Daily scan counts appear once tenants start capturing cards." />
+            <EmptyState icon={Zap} title="No card scans yet" description="Daily counts appear once tenants start scanning cards." />
           ) : (
             <div className="h-[220px]">
               <ResponsiveContainer width="100%" height="100%">
@@ -243,14 +266,15 @@ export default function PlatformDashboard() {
       </Card>
 
       <div className="grid gap-6">
-        <Card className="shadow-sm">
+        {/* min-w-0: the wide table scrolls inside the card instead of widening the page on phones. */}
+        <Card className="shadow-sm min-w-0">
           <CardHeader>
-            <div className="flex justify-between items-center">
-              <div>
+            <div className="flex justify-between items-center gap-3">
+              <div className="min-w-0">
                 <CardTitle>Recent Companies</CardTitle>
-                <CardDescription>Latest tenants onboarded to the platform</CardDescription>
+                <CardDescription>The five tenants onboarded most recently</CardDescription>
               </div>
-              <Link href="/platform/companies" className="text-sm text-primary hover:underline">View all</Link>
+              <Link href="/platform/companies" className="shrink-0 whitespace-nowrap text-sm text-primary hover:underline">View all</Link>
             </div>
           </CardHeader>
           <CardContent>

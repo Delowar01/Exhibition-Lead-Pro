@@ -22,6 +22,7 @@ import { db, storageObjectsTable } from "@workspace/db";
 import type { Storage } from "@google-cloud/storage";
 import { config } from "../src/config.js";
 import { GcsStorageDriver } from "../src/storage/gcs-driver.js";
+import { providerCrc32c } from "./helpers/fake-gcs-sdk.js";
 import { MemoryStorageDriver } from "../src/storage/memory-driver.js";
 import { StorageError, readAll } from "../src/storage/contract.js";
 import { __resetStorageRegistryForTests, __setDriversForTests } from "../src/storage/registry.js";
@@ -71,7 +72,7 @@ class FakeFile {
         if (opts?.preconditionOpts?.ifGenerationMatch === 0 && existing) return cb(apiError(412, "Precondition Failed"));
         const generation = String(++store.gen); // the real SDK reports a decimal string (B25 Correction 7)
         store.objects.set(name, { bytes: Buffer.concat(chunks), generation, contentType: opts?.contentType ?? "application/octet-stream" });
-        self.metadata = { generation, size: String(Buffer.concat(chunks).length) };
+        self.metadata = { generation, size: String(Buffer.concat(chunks).length), crc32c: providerCrc32c(Buffer.concat(chunks)) }; // the provider reports the stored crc32c
         if (mode === "after-commit") return cb(Object.assign(new Error("response lost after commit"), { code: "ECONNRESET" }));
         cb();
       },
@@ -90,7 +91,7 @@ class FakeFile {
   async getMetadata() {
     const o = this.store.objects.get(this.name);
     if (!o) throw apiError(404, "Not Found");
-    return [{ size: String(o.bytes.length), contentType: o.contentType, generation: o.generation }];
+    return [{ size: String(o.bytes.length), contentType: o.contentType, generation: o.generation, crc32c: providerCrc32c(o.bytes) }];
   }
   async exists() {
     return [this.store.objects.has(this.name)];
