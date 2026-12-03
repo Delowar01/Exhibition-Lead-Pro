@@ -10,7 +10,9 @@ import type { AiHealthLast24h } from './aiHealthLast24h';
 export interface AiHealthResponse {
   provider: string;
   model: string;
+  /** true when AI can serve this company now (false also while it is not on the AI allow-list) */
   configured: boolean;
+  /** ok = AI can serve this company; unconfigured = no enabled provider has a credential; not_authorized = restricted acceptance mode is on and this company is not on the platform's AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED). */
   status: string;
   pricingAvailable: boolean;
   last24h: AiHealthLast24h;

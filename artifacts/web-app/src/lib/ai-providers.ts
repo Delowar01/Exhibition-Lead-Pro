@@ -45,6 +45,12 @@ export interface OverrideDraft {
   model: string | null;
 }
 
+/** A company on the AI allow-list of restricted acceptance mode. */
+export interface AllowedCompanyDraft {
+  companyId: number;
+  companyName: string | null;
+}
+
 export interface PolicyDraft {
   primary: ProviderName;
   fallbackEnabled: boolean;
@@ -52,6 +58,9 @@ export interface PolicyDraft {
   alertText: string;
   providers: Record<ProviderName, ProviderDraft>;
   overrides: OverrideDraft[];
+  /** Restricted acceptance mode: AI serves only the companies in `allowed`. */
+  acceptanceRestricted: boolean;
+  allowed: AllowedCompanyDraft[];
 }
 
 export function limitToText(microUsd: number | null): string {
@@ -70,6 +79,8 @@ export function draftFromStatus(status: PlatformAiProviders): PolicyDraft {
       gemini: { enabled: p.providers.gemini.enabled, model: p.providers.gemini.model, limitText: limitToText(p.providers.gemini.monthlyLimitMicroUsd) },
     },
     overrides: p.tenantOverrides.map((o) => ({ companyId: o.companyId, companyName: o.companyName, provider: o.provider, model: o.model })),
+    acceptanceRestricted: p.acceptanceRestricted,
+    allowed: p.allowedCompanies.map((c) => ({ companyId: c.companyId, companyName: c.companyName })),
   };
 }
 
@@ -125,6 +136,9 @@ export function draftToPolicy(draft: PolicyDraft): DraftResult {
         gemini: { enabled: draft.providers.gemini.enabled, model: draft.providers.gemini.model, monthlyLimitMicroUsd: limits.gemini },
       },
       tenantOverrides: draft.overrides.map((o) => ({ companyId: o.companyId, provider: o.provider, model: o.model })),
+      // Always sent explicitly: this page knows the mode, so a save states it.
+      acceptanceRestricted: draft.acceptanceRestricted,
+      allowedCompanyIds: draft.allowed.map((c) => c.companyId),
     },
   };
 }
@@ -136,7 +150,23 @@ function canonical(policy: PlatformAiPolicy): string {
     alertThresholdPct: policy.alertThresholdPct,
     providers: PROVIDERS.map((p) => [policy.providers[p].enabled, policy.providers[p].model, policy.providers[p].monthlyLimitMicroUsd]),
     tenantOverrides: policy.tenantOverrides.map((o) => [o.companyId, o.provider, o.model]),
+    acceptanceRestricted: policy.acceptanceRestricted ?? false,
+    allowedCompanyIds: policy.allowedCompanyIds ?? [],
   });
+}
+
+/** The saved policy as the document a save would send. */
+function savedPolicy(status: PlatformAiProviders): PlatformAiPolicy {
+  const p = status.policy;
+  return {
+    primary: p.primary,
+    fallbackEnabled: p.fallbackEnabled,
+    alertThresholdPct: p.alertThresholdPct,
+    providers: p.providers,
+    tenantOverrides: p.tenantOverrides.map((o) => ({ companyId: o.companyId, provider: o.provider, model: o.model })),
+    acceptanceRestricted: p.acceptanceRestricted,
+    allowedCompanyIds: p.allowedCompanies.map((c) => c.companyId),
+  };
 }
 
 /**
@@ -146,7 +176,7 @@ function canonical(policy: PlatformAiPolicy): string {
 export function isDirty(draft: PolicyDraft, status: PlatformAiProviders): boolean {
   const next = draftToPolicy(draft);
   if (!next.ok) return true;
-  return canonical(next.policy) !== canonical(status.policy);
+  return canonical(next.policy) !== canonical(savedPolicy(status));
 }
 
 // ── Reading the status ────────────────────────────────────────────────────────────────────
@@ -223,6 +253,29 @@ export function servingSummary(status: PlatformAiProviders): { tone: Tone; title
   return e.fallbackProvider
     ? { tone: "success", title: `${providerLabel(e.provider)} serves AI requests`, detail: `${first} serves requests; ${providerLabel(e.fallbackProvider)} (${e.fallbackModel}) is tried once when it cannot.` }
     : { tone: "success", title: `${providerLabel(e.provider)} serves AI requests`, detail: `${first} serves requests. No fallback is in place.` };
+}
+
+/**
+ * Who may use AI under restricted acceptance mode as set: everyone (the mode is off), only
+ * the companies on the allow-list, or nobody (the mode is on and the list is empty).
+ */
+export function accessSummary(access: { acceptanceRestricted: boolean; allowedCount: number }): { tone: Tone; title: string; detail: string } {
+  if (!access.acceptanceRestricted) {
+    return { tone: "neutral", title: "Every company may use AI", detail: "Restricted acceptance mode is off: every company is served by the enabled providers." };
+  }
+  const n = access.allowedCount;
+  if (n === 0) {
+    return {
+      tone: "warning",
+      title: "AI is closed to every company",
+      detail: "Restricted acceptance mode is on and the allow-list is empty: every company is told that AI is not enabled for it yet. Manual, QR and NFC capture keep working.",
+    };
+  }
+  return {
+    tone: "info",
+    title: `AI serves only ${n} ${n === 1 ? "company" : "companies"}`,
+    detail: "Restricted acceptance mode is on: only the companies on the allow-list are served. Every other company is told that AI is not enabled for it yet; manual, QR and NFC capture keep working.",
+  };
 }
 
 /** The role a provider has in the SAVED policy as it applies now. */

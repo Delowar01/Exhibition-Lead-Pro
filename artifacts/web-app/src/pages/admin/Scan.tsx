@@ -15,7 +15,7 @@ import type {
   ExistingContactFound,
 } from "@workspace/api-client-react";
 import { ApiError } from "@workspace/api-client-react";
-import { describeAiError } from "@/lib/ai-errors";
+import { aiErrorToastVariant, describeAiError } from "@/lib/ai-errors";
 import { ExistingContactDialog } from "@/components/ExistingContactDialog";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -351,7 +351,7 @@ export default function AdminScan() {
             // of a generic "could not read the card".
             const info = describeAiError(err, "Scan failed");
             toast({
-              variant: "destructive",
+              variant: aiErrorToastVariant(info),
               title: info.title === "Something went wrong" ? "Scan failed" : info.title,
               description: info.description || "Could not read the card. Please retake the photo.",
             });
@@ -391,7 +391,7 @@ export default function AdminScan() {
         onError: (err) => {
           const info = describeAiError(err, "Could not reprocess");
           toast({
-            variant: "destructive",
+            variant: aiErrorToastVariant(info),
             title: info.title === "Something went wrong" ? "Could not reprocess" : info.title,
             description: info.description || "The card could not be re-read. Try replacing the image.",
           });

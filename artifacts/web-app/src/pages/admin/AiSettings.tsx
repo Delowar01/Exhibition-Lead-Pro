@@ -34,7 +34,7 @@ import {
 } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { format, parseISO, subDays } from "date-fns";
-import { Sparkles, Activity, DollarSign, Cpu, AlertTriangle, CheckCircle2, XCircle, Gauge } from "lucide-react";
+import { Sparkles, Activity, DollarSign, Cpu, AlertTriangle, CheckCircle2, XCircle, Gauge, Info } from "lucide-react";
 import {
   ResponsiveContainer,
   BarChart,
@@ -354,7 +354,10 @@ function HealthCard({ from, to }: { from: string; to: string }) {
     degraded: { label: "Degraded", icon: AlertTriangle, color: "text-amber-600" },
     unconfigured: { label: "Not configured", icon: XCircle, color: "text-rose-600" },
     down: { label: "Down", icon: XCircle, color: "text-rose-600" },
+    // Restricted acceptance mode: the platform has not enabled AI for this organization yet.
+    not_authorized: { label: "Not enabled yet", icon: Info, color: "text-muted-foreground" },
   };
+  const notEnabled = health.status === "not_authorized";
   const s = statusMap[health.status] ?? { label: health.status, icon: Activity, color: "text-muted-foreground" };
   const StatusIcon = s.icon;
 
@@ -373,7 +376,11 @@ function HealthCard({ from, to }: { from: string; to: string }) {
         <div className="flex items-center gap-2">
           <StatusIcon className={`h-5 w-5 ${s.color}`} />
           <span className={`font-medium ${s.color}`}>{s.label}</span>
-          {!health.configured && <Badge variant="destructive">No provider available</Badge>}
+          {notEnabled ? (
+            <Badge variant="secondary" data-testid="ai-health-not-enabled">AI is not enabled for your organization yet</Badge>
+          ) : (
+            !health.configured && <Badge variant="destructive">No provider available</Badge>
+          )}
           {!health.pricingAvailable && <Badge variant="secondary">Pricing unavailable</Badge>}
         </div>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

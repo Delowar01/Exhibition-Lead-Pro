@@ -808,13 +808,17 @@ export async function getHealth(user: AuthUser) {
   const last24h = await repo.usageTotals(user, from, to, false);
   // Ready when some enabled provider can serve this tenant now (a credential is
   // present) — the same resolution a request goes through, without calling a provider.
+  // While restricted acceptance mode is on, a company that is not on the AI allow-list
+  // is not served whatever the providers can do: "not_authorized" (it learns about
+  // itself only — never the list).
   const chain = await effectiveProviderOf(settings);
-  const configured = chain.candidates.length > 0;
+  const authorized = await platformAi.tenantAuthorizedNow(companyId);
+  const configured = authorized && chain.candidates.length > 0;
   return {
     provider: chain.display.provider,
     model: chain.display.model,
     configured,
-    status: configured ? "ok" : "unconfigured",
+    status: !authorized ? "not_authorized" : configured ? "ok" : "unconfigured",
     pricingAvailable: hasPricing(chain.display.model),
     last24h: {
       requests: last24h.requests,

@@ -35,9 +35,18 @@ export interface PlatformAiPolicy {
   /** Alert when a provider's month-to-date spend reaches this share (percent) of its limit. */
   alertThresholdPct: number;
   tenantOverrides: TenantOverride[];
+  /**
+   * Restricted acceptance mode: while true, AI serves ONLY the companies in
+   * `allowedCompanyIds` — every other request (another tenant, or no tenant at all) is
+   * refused before anything else happens. Off while nothing has been saved.
+   */
+  acceptanceRestricted: boolean;
+  /** The companies AI may serve while restricted acceptance mode is on (ignored while it is off). */
+  allowedCompanyIds: number[];
 }
 
 export const MAX_TENANT_OVERRIDES = 200;
+export const MAX_ALLOWED_COMPANIES = 200;
 /** 2,147.48 USD-thousands would overflow nothing here; the cap keeps a typo from becoming a limit. */
 export const MAX_MONTHLY_LIMIT_MICRO_USD = 1_000_000_000_000; // 1,000,000 USD
 
@@ -56,7 +65,8 @@ export interface PolicyCatalog {
 }
 
 // The owner's stated preference, and what applies while nothing has been saved: both
-// providers enabled, Claude preferred, automatic fallback on, no spending limits.
+// providers enabled, Claude preferred, automatic fallback on, no spending limits, and no
+// restriction on which companies may use AI (restricted acceptance mode is opt-in).
 export function defaultPolicy(catalog: PolicyCatalog): PlatformAiPolicy {
   return {
     providers: {
@@ -67,7 +77,23 @@ export function defaultPolicy(catalog: PolicyCatalog): PlatformAiPolicy {
     fallbackEnabled: true,
     alertThresholdPct: 80,
     tenantOverrides: [],
+    acceptanceRestricted: false,
+    allowedCompanyIds: [],
   };
+}
+
+const isCompanyId = (v: unknown): v is number => intInRange(v, 1, 2_147_483_647);
+
+// ── Restricted acceptance mode ───────────────────────────────────────────────────────────
+
+/**
+ * May AI serve a request of this company under the policy? Always while restricted
+ * acceptance mode is off. While it is on: only a company on the allow-list — a request
+ * without a company (a system call) is never on it.
+ */
+export function tenantAuthorized(policy: Pick<PlatformAiPolicy, "acceptanceRestricted" | "allowedCompanyIds">, companyId: number | null | undefined): boolean {
+  if (!policy.acceptanceRestricted) return true;
+  return companyId != null && policy.allowedCompanyIds.includes(companyId);
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -106,8 +132,24 @@ export function parseStoredPolicy(raw: unknown, catalog: PolicyCatalog): Platfor
       base.tenantOverrides.push({ companyId: o.companyId, provider: o.provider, model });
     }
   }
+  // Restricted acceptance mode is read so that a damaged document can only NARROW who
+  // AI serves, never widen it: an absent flag (a document saved before the mode
+  // existed) means off, but a flag that is present and not a boolean means ON; an
+  // allow-list entry that is not a company id is dropped, never guessed.
+  if (raw.acceptanceRestricted !== undefined) base.acceptanceRestricted = raw.acceptanceRestricted !== false;
+  if (Array.isArray(raw.allowedCompanyIds)) {
+    const seen = new Set<number>();
+    for (const id of raw.allowedCompanyIds.slice(0, MAX_ALLOWED_COMPANIES)) {
+      if (!isCompanyId(id) || seen.has(id)) continue;
+      seen.add(id);
+      base.allowedCompanyIds.push(id);
+    }
+  }
   return base;
 }
+
+/** The restricted-mode fields of a policy, as a save that does not mention them keeps them. */
+export type AccessFields = Pick<PlatformAiPolicy, "acceptanceRestricted" | "allowedCompanyIds">;
 
 export interface PolicyIssue {
   field: string;
@@ -118,12 +160,22 @@ export interface PolicyIssue {
 // A policy sent by a client: a COMPLETE document, validated strictly. Nothing is
 // defaulted, coerced or dropped — an unknown key, a wrong type or a model that is not
 // selectable is an error naming the field.
-export function validatePolicy(input: unknown, catalog: PolicyCatalog): { ok: true; value: PlatformAiPolicy } | { ok: false; issues: PolicyIssue[] } {
+//
+// The one exception is the pair of restricted-mode fields (`acceptanceRestricted`,
+// `allowedCompanyIds`): each may be left out, and is then KEPT as `keep` says (the
+// stored policy). A client written before the mode existed therefore cannot lift a
+// restriction by not knowing about it; lifting it is always an explicit
+// `acceptanceRestricted: false`.
+export function validatePolicy(
+  input: unknown,
+  catalog: PolicyCatalog,
+  keep: AccessFields = { acceptanceRestricted: false, allowedCompanyIds: [] },
+): { ok: true; value: PlatformAiPolicy } | { ok: false; issues: PolicyIssue[] } {
   const issues: PolicyIssue[] = [];
   const bad = (field: string, code: string, message: string) => issues.push({ field, code, message });
   if (!isRecord(input)) return { ok: false, issues: [{ field: "policy", code: "POLICY_INVALID", message: "The policy must be an object." }] };
 
-  const allowed = new Set(["providers", "primary", "fallbackEnabled", "alertThresholdPct", "tenantOverrides"]);
+  const allowed = new Set(["providers", "primary", "fallbackEnabled", "alertThresholdPct", "tenantOverrides", "acceptanceRestricted", "allowedCompanyIds"]);
   for (const k of Object.keys(input)) if (!allowed.has(k)) bad(k, "POLICY_UNKNOWN_FIELD", `Unknown field: ${k}`);
 
   const value = defaultPolicy(catalog);
@@ -189,6 +241,33 @@ export function validatePolicy(input: unknown, catalog: PolicyCatalog): { ok: tr
       }
       seen.add(o.companyId);
       value.tenantOverrides.push({ companyId: o.companyId, provider: o.provider, model: (o.model as string | null) ?? null });
+    }
+  }
+
+  if (input.acceptanceRestricted === undefined) value.acceptanceRestricted = keep.acceptanceRestricted;
+  else if (typeof input.acceptanceRestricted !== "boolean") bad("acceptanceRestricted", "POLICY_RESTRICTION_INVALID", "acceptanceRestricted must be true or false.");
+  else value.acceptanceRestricted = input.acceptanceRestricted;
+
+  if (input.allowedCompanyIds === undefined) {
+    value.allowedCompanyIds = [...keep.allowedCompanyIds];
+  } else if (!Array.isArray(input.allowedCompanyIds)) {
+    bad("allowedCompanyIds", "POLICY_ALLOWED_COMPANIES_INVALID", "allowedCompanyIds must be a list of company ids (it may be empty).");
+  } else if (input.allowedCompanyIds.length > MAX_ALLOWED_COMPANIES) {
+    bad("allowedCompanyIds", "POLICY_ALLOWED_COMPANIES_TOO_MANY", `At most ${MAX_ALLOWED_COMPANIES} companies on the AI allow-list.`);
+  } else {
+    const seen = new Set<number>();
+    for (const [i, id] of input.allowedCompanyIds.entries()) {
+      const f = `allowedCompanyIds.${i}`;
+      if (!isCompanyId(id)) {
+        bad(f, "POLICY_ALLOWED_COMPANY_INVALID", "Each entry must be a company id.");
+        continue;
+      }
+      if (seen.has(id)) {
+        bad(f, "POLICY_ALLOWED_COMPANY_DUPLICATE", `Company ${id} is listed more than once.`);
+        continue;
+      }
+      seen.add(id);
+      value.allowedCompanyIds.push(id);
     }
   }
 
@@ -347,5 +426,42 @@ export function availabilityImpact(
       warnings.push(`${PROVIDER_LABEL[p]} gets a ${b === null ? "" : "lower "}monthly spending limit: once it is reached, requests routed to ${PROVIDER_LABEL[p]} are refused for the rest of the month and are not moved to the other provider.`);
     }
   }
-  return { warnings, disablesAllAi };
+  const access = accessImpact(before, after);
+  warnings.push(...access.warnings);
+  // Closing the allow-list to everyone takes AI down just as disabling both providers
+  // does — announced as such only where AI was working before (the same rule as above).
+  return { warnings, disablesAllAi: disablesAllAi || (access.closesEveryTenant && usableBefore.length > 0) };
+}
+
+const companies = (n: number) => `${n} ${n === 1 ? "company" : "companies"}`;
+
+// Who may use AI is the most consequential decision in the policy, in both directions:
+// restricting it refuses every company left off the allow-list; lifting it or adding a
+// company lets them use — and spend on — every enabled provider. So EVERY change of
+// the mode or the list is confirmed, with what it does.
+function accessImpact(before: AccessFields, after: AccessFields): { warnings: string[]; closesEveryTenant: boolean } {
+  const warnings: string[] = [];
+  const added = after.allowedCompanyIds.filter((id) => !before.allowedCompanyIds.includes(id)).length;
+  const removed = before.allowedCompanyIds.filter((id) => !after.allowedCompanyIds.includes(id)).length;
+  const emptyAfter = after.acceptanceRestricted && after.allowedCompanyIds.length === 0;
+  const closesEveryTenant = emptyAfter && !(before.acceptanceRestricted && before.allowedCompanyIds.length === 0);
+  if (!before.acceptanceRestricted && after.acceptanceRestricted) {
+    warnings.push(
+      emptyAfter
+        ? "Restricted acceptance mode will be on with an empty allow-list: every AI request of every company is refused. Manual, QR and NFC capture keep working."
+        : `Restricted acceptance mode will be on: AI serves only the ${companies(after.allowedCompanyIds.length)} on the allow-list; every other company's AI requests are refused. Manual, QR and NFC capture keep working.`,
+    );
+  } else if (before.acceptanceRestricted && !after.acceptanceRestricted) {
+    warnings.push("Restricted acceptance mode will be lifted: every company will be able to use AI, and the enabled providers will serve and bill their requests.");
+  } else if (after.acceptanceRestricted) {
+    if (added > 0) warnings.push(`${companies(added)} will be added to the AI allow-list: their AI requests will be served by the enabled providers and billed.`);
+    if (removed > 0) {
+      warnings.push(
+        emptyAfter
+          ? "The AI allow-list will be empty: every AI request of every company is refused while restricted acceptance mode is on."
+          : `${companies(removed)} will be removed from the AI allow-list: their AI requests will be refused.`,
+      );
+    }
+  }
+  return { warnings, closesEveryTenant };
 }

@@ -1476,7 +1476,12 @@ export const GetPlatformAiProvidersResponse = zod.object({
   "companyName": zod.string().nullable(),
   "provider": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
   "model": zod.string().nullable()
-}))
+})),
+  "acceptanceRestricted": zod.boolean().describe('Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`'),
+  "allowedCompanies": zod.array(zod.object({
+  "companyId": zod.number(),
+  "companyName": zod.string().nullable()
+})).describe('The AI allow-list (applies while `acceptanceRestricted` is true)')
 }),
   "version": zod.number().describe('0 while nothing has been saved (the defaults are in effect)'),
   "persisted": zod.boolean(),
@@ -1549,7 +1554,7 @@ export const GetPlatformAiProvidersResponse = zod.object({
 
 
 /**
- * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT.
+ * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability — and every change of restricted acceptance mode or of its allow-list — is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT. `acceptanceRestricted` and `allowedCompanyIds` may be left out; each is then kept as stored, so a client that does not know them can never lift a restriction.
 
  * @summary Replace the AI provider policy (audited; takes effect without a deployment)
  */
@@ -1561,6 +1566,9 @@ export const updatePlatformAiProvidersBodyPolicyAlertThresholdPctMax = 100;
 
 
 export const updatePlatformAiProvidersBodyPolicyTenantOverridesMax = 200;
+
+
+export const updatePlatformAiProvidersBodyPolicyAllowedCompanyIdsMax = 200;
 
 export const updatePlatformAiProvidersBodyExpectedVersionMin = 0;
 
@@ -1587,7 +1595,9 @@ export const UpdatePlatformAiProvidersBody = zod.object({
   "companyId": zod.number().min(1),
   "provider": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
   "model": zod.string().nullable().describe('null = the provider\'s selected model')
-})).max(updatePlatformAiProvidersBodyPolicyTenantOverridesMax).describe('Companies the platform owner has pinned to one provider')
+})).max(updatePlatformAiProvidersBodyPolicyTenantOverridesMax).describe('Companies the platform owner has pinned to one provider'),
+  "acceptanceRestricted": zod.boolean().optional().describe('Restricted acceptance mode. true = AI serves ONLY the companies in `allowedCompanyIds`; every other request (another company, or no company) is refused with 403 AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback. Left out = kept as stored (off while nothing has been saved).'),
+  "allowedCompanyIds": zod.array(zod.number().min(1)).max(updatePlatformAiProvidersBodyPolicyAllowedCompanyIdsMax).optional().describe('The companies AI may serve while restricted acceptance mode is on (existing companies, each listed once; an empty list with the mode on refuses every company). Ignored while the mode is off. Left out = kept as stored.')
 }),
   "expectedVersion": zod.number().min(updatePlatformAiProvidersBodyExpectedVersionMin).describe('The `version` the policy was read at (0 while nothing has been saved)'),
   "confirm": zod.boolean().optional().describe('Send true to apply a change the server reported as affecting AI availability')
@@ -1621,7 +1631,12 @@ export const UpdatePlatformAiProvidersResponse = zod.object({
   "companyName": zod.string().nullable(),
   "provider": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
   "model": zod.string().nullable()
-}))
+})),
+  "acceptanceRestricted": zod.boolean().describe('Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`'),
+  "allowedCompanies": zod.array(zod.object({
+  "companyId": zod.number(),
+  "companyName": zod.string().nullable()
+})).describe('The AI allow-list (applies while `acceptanceRestricted` is true)')
 }),
   "version": zod.number().describe('0 while nothing has been saved (the defaults are in effect)'),
   "persisted": zod.boolean(),
@@ -10118,8 +10133,8 @@ export const GetAiUsageResponse = zod.object({
 export const GetAiHealthResponse = zod.object({
   "provider": zod.string(),
   "model": zod.string(),
-  "configured": zod.boolean(),
-  "status": zod.string(),
+  "configured": zod.boolean().describe('true when AI can serve this company now (false also while it is not on the AI allow-list)'),
+  "status": zod.string().describe('ok = AI can serve this company; unconfigured = no enabled provider has a credential; not_authorized = restricted acceptance mode is on and this company is not on the platform\'s AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED).'),
   "pricingAvailable": zod.boolean(),
   "last24h": zod.object({
   "requests": zod.number(),

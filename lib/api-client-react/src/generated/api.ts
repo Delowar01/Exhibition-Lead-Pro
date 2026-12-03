@@ -4195,7 +4195,7 @@ export const getUpdatePlatformAiProvidersUrl = () => {
 }
 
 /**
- * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT.
+ * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability — and every change of restricted acceptance mode or of its allow-list — is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT. `acceptanceRestricted` and `allowedCompanyIds` may be left out; each is then kept as stored, so a client that does not know them can never lift a restriction.
 
  * @summary Replace the AI provider policy (audited; takes effect without a deployment)
  */

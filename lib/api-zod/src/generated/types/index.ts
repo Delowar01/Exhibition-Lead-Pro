@@ -512,6 +512,7 @@ export * from './platformAiProvidersEffective';
 export * from './platformAiProvidersEffectiveUnavailable';
 export * from './platformAiProvidersPeriod';
 export * from './platformAiProvidersPolicy';
+export * from './platformAiProvidersPolicyAllowedCompaniesItem';
 export * from './platformAiProvidersPolicyProviders';
 export * from './platformAiProvidersPolicyTenantOverridesItem';
 export * from './platformAiProvidersStorage';

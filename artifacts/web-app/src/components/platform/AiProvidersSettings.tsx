@@ -38,6 +38,7 @@ import {
   PROVIDERS,
   PROVIDER_LABEL,
   PROVIDER_VENDOR,
+  accessSummary,
   compactNumber,
   credentialSummary,
   describeSaveFailure,
@@ -399,6 +400,141 @@ function OverridesCard({
   );
 }
 
+// Restricted acceptance mode: while it is on, AI serves only the companies on this list —
+// on every provider, for every feature; every other company is refused by the server
+// before anything is reserved, counted or called. The list is part of the same policy
+// document and is saved with the rest of the page (and its confirmation).
+export function AccessCard({
+  draft,
+  disabled,
+  onChange,
+}: {
+  draft: PolicyDraft;
+  disabled: boolean;
+  onChange: (next: Pick<PolicyDraft, "acceptanceRestricted" | "allowed">) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [chosen, setChosen] = useState<{ id: number; name: string } | null>(null);
+  const params = useMemo(() => ({ limit: 50, ...(search.trim() ? { search: search.trim() } : {}) }), [search]);
+  const companies = useListCompanies(params, { query: { queryKey: getListCompaniesQueryKey(params) } });
+  const listed = new Set(draft.allowed.map((c) => c.companyId));
+  const found = (companies.data?.companies ?? []).filter((c) => !listed.has(c.id));
+  // The chosen company stays in the list while the search text changes under it.
+  const options = chosen && !listed.has(chosen.id) && !found.some((c) => c.id === chosen.id) ? [{ id: chosen.id, name: chosen.name }, ...found] : found;
+  const summary = accessSummary({ acceptanceRestricted: draft.acceptanceRestricted, allowedCount: draft.allowed.length });
+
+  function add() {
+    if (!chosen || listed.has(chosen.id)) return;
+    onChange({ acceptanceRestricted: draft.acceptanceRestricted, allowed: [...draft.allowed, { companyId: chosen.id, companyName: chosen.name }] });
+    setChosen(null);
+  }
+
+  return (
+    <Card data-testid="ai-access">
+      <CardHeader>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <CardTitle className="text-lg">Restricted acceptance mode</CardTitle>
+            <CardDescription>
+              While this is on, AI serves only the companies on the allow-list — with every provider and for every AI feature. Every other company is
+              told that AI is not enabled for it yet; manual, QR and NFC capture keep working. Turn it on, and save, before a provider key is installed.
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-2">
+            <Label htmlFor="ai-access-restricted" className="text-sm font-normal text-muted-foreground">
+              {draft.acceptanceRestricted ? "On" : "Off"}
+            </Label>
+            <Switch
+              id="ai-access-restricted"
+              data-testid="ai-access-restricted"
+              aria-label="Restricted acceptance mode"
+              checked={draft.acceptanceRestricted}
+              disabled={disabled}
+              onCheckedChange={(acceptanceRestricted) => onChange({ acceptanceRestricted, allowed: draft.allowed })}
+            />
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className={cn("rounded-lg border p-3", TONE_SURFACE[summary.tone])} data-testid="ai-access-summary">
+          <StatusBadge tone={summary.tone}>{summary.title}</StatusBadge>
+          <p className="mt-2 text-sm text-foreground [overflow-wrap:anywhere]">{summary.detail}</p>
+        </div>
+
+        {draft.allowed.length === 0 ? (
+          <p className="text-sm text-muted-foreground" data-testid="ai-access-empty">
+            No company is on the allow-list.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Company allowed to use AI</TableHead>
+                  <TableHead className="w-12">
+                    <span className="sr-only">Remove</span>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {draft.allowed.map((c) => (
+                  <TableRow key={c.companyId} data-testid={`ai-access-${c.companyId}`}>
+                    <TableCell className="font-medium [overflow-wrap:anywhere]">{c.companyName ?? `Company ${c.companyId}`}</TableCell>
+                    <TableCell>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        disabled={disabled}
+                        aria-label={`Remove ${c.companyName ?? `company ${c.companyId}`} from the allow-list`}
+                        onClick={() => onChange({ acceptanceRestricted: draft.acceptanceRestricted, allowed: draft.allowed.filter((x) => x.companyId !== c.companyId) })}
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+
+        <div className="grid gap-3 rounded-lg border border-border p-3 sm:grid-cols-2 lg:grid-cols-[1fr_1.4fr_auto] lg:items-end">
+          <div className="space-y-1.5">
+            <Label htmlFor="ai-access-search">Find a company</Label>
+            <Input id="ai-access-search" placeholder="Search by name" value={search} disabled={disabled} onChange={(e) => setSearch(e.target.value)} />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="ai-access-company">Company</Label>
+            <Select
+              value={chosen ? String(chosen.id) : ""}
+              onValueChange={(v) => {
+                const c = options.find((o) => String(o.id) === v);
+                setChosen(c ? { id: c.id, name: c.name } : null);
+              }}
+              disabled={disabled || options.length === 0}
+            >
+              <SelectTrigger id="ai-access-company" data-testid="ai-access-company">
+                <SelectValue placeholder={companies.isLoading ? "Loading…" : options.length === 0 ? "No company found" : "Choose a company"} />
+              </SelectTrigger>
+              <SelectContent className="max-h-72">
+                {options.map((c) => (
+                  <SelectItem key={c.id} value={String(c.id)}>
+                    {c.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <Button type="button" variant="outline" onClick={add} disabled={disabled || !chosen} data-testid="ai-access-add">
+            <Plus className="mr-1.5 h-4 w-4" aria-hidden="true" />
+            Add to allow-list
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export function AiProvidersSettings() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
@@ -575,6 +711,8 @@ export function AiProvidersSettings() {
         </p>
       </div>
 
+      <AccessCard draft={draft} disabled={readOnly || busy} onChange={(next) => patch(next)} />
+
       <Card data-testid="ai-routing">
         <CardHeader>
           <CardTitle className="text-lg">Routing</CardTitle>
@@ -712,7 +850,7 @@ export function AiProvidersSettings() {
         <AlertDialogContent data-testid="ai-confirm-dialog">
           <AlertDialogHeader>
             <AlertDialogTitle>{confirm?.disablesAllAi ? "Turn AI off for every company?" : "Confirm this change"}</AlertDialogTitle>
-            <AlertDialogDescription>This change affects which AI provider answers requests. It applies to every company at once.</AlertDialogDescription>
+            <AlertDialogDescription>This change affects which AI provider answers requests, or which companies may use AI. It applies at once.</AlertDialogDescription>
           </AlertDialogHeader>
           <ul className="list-disc space-y-2 pl-5 text-sm text-foreground" data-testid="ai-confirm-warnings">
             {confirm?.warnings.map((w) => (

@@ -167,7 +167,7 @@ export interface ErrorResponse {
   error: string;
   /** Correlates this response with server logs (also returned as the X-Request-Id header). */
   requestId?: string;
-  /** Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state). */
+  /** Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; AI_TENANT_NOT_AUTHORIZED — 403 when restricted acceptance mode is on and the caller's company is not on the platform's AI allow-list, refused before any rate limit, reservation, provider or fallback and without a ledger row; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state). */
   code?: string;
   /** Present on rate-limit responses; mirrors the Retry-After header. */
   retryAfterSeconds?: number;
@@ -6504,6 +6504,13 @@ export interface PlatformAiPolicy {
      * @maxItems 200
      */
   tenantOverrides: PlatformAiTenantOverride[];
+  /** Restricted acceptance mode. true = AI serves ONLY the companies in `allowedCompanyIds`; every other request (another company, or no company) is refused with 403 AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback. Left out = kept as stored (off while nothing has been saved). */
+  acceptanceRestricted?: boolean;
+  /**
+     * The companies AI may serve while restricted acceptance mode is on (existing companies, each listed once; an empty list with the mode on refuses every company). Ignored while the mode is off. Left out = kept as stored.
+     * @maxItems 200
+     */
+  allowedCompanyIds?: number[];
 }
 
 export interface UpdatePlatformAiProviders {
@@ -6649,12 +6656,22 @@ export type PlatformAiProvidersPolicyTenantOverridesItem = {
   model: string | null;
 };
 
+export type PlatformAiProvidersPolicyAllowedCompaniesItem = {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+};
+
 export type PlatformAiProvidersPolicy = {
   providers: PlatformAiProvidersPolicyProviders;
   primary: PlatformAiProviderName;
   fallbackEnabled: boolean;
   alertThresholdPct: number;
   tenantOverrides: PlatformAiProvidersPolicyTenantOverridesItem[];
+  /** Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies` */
+  acceptanceRestricted: boolean;
+  /** The AI allow-list (applies while `acceptanceRestricted` is true) */
+  allowedCompanies: PlatformAiProvidersPolicyAllowedCompaniesItem[];
 };
 
 /**
@@ -6912,7 +6929,9 @@ export interface AiHealthLast24h {
 export interface AiHealthResponse {
   provider: string;
   model: string;
+  /** true when AI can serve this company now (false also while it is not on the AI allow-list) */
   configured: boolean;
+  /** ok = AI can serve this company; unconfigured = no enabled provider has a credential; not_authorized = restricted acceptance mode is on and this company is not on the platform's AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED). */
   status: string;
   pricingAvailable: boolean;
   last24h: AiHealthLast24h;

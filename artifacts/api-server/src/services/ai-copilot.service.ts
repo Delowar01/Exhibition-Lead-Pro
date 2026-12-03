@@ -518,8 +518,10 @@ export async function generateOutput(
   } catch (err) {
     // Batch 6: rate-limit and budget denials are deliberate pre-provider policy
     // decisions (no tokens consumed) — surface them as clear 429s with their machine
-    // code instead of soft-degrading, so the client can show the right guidance.
-    if (err instanceof AppError && (err.code === "AI_RATE_LIMITED" || err.code === "AI_BUDGET_EXCEEDED")) {
+    // code instead of soft-degrading, so the client can show the right guidance. A
+    // company outside the AI allow-list (restricted acceptance mode) is answered the
+    // same way: a clear 403, and no "unavailable" draft is stored for it.
+    if (err instanceof AppError && (err.code === "AI_RATE_LIMITED" || err.code === "AI_BUDGET_EXCEEDED" || err.code === "AI_TENANT_NOT_AUTHORIZED")) {
       throw err;
     }
     logAiError(`ai-copilot:${outputType}`, err);

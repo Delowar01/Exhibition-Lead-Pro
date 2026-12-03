@@ -1268,9 +1268,12 @@ paths:
       summary: Replace the AI provider policy (audited; takes effect without a deployment)
       description: >
         Platform owner only. The body carries the COMPLETE policy and the version it was read at.
-        A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED
-        (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A
-        stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT.
+        A change that reduces AI availability — and every change of restricted acceptance mode or
+        of its allow-list — is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in
+        `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion`
+        is refused with 409 AI_POLICY_VERSION_CONFLICT. `acceptanceRestricted` and
+        `allowedCompanyIds` may be left out; each is then kept as stored, so a client that does not
+        know them can never lift a restriction.
       requestBody:
         required: true
         content:
@@ -9314,7 +9317,7 @@ components:
           description: Correlates this response with server logs (also returned as the X-Request-Id header).
         code:
           type: string
-          description: Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state).
+          description: Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; AI_TENANT_NOT_AUTHORIZED — 403 when restricted acceptance mode is on and the caller's company is not on the platform's AI allow-list, refused before any rate limit, reservation, provider or fallback and without a ledger row; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state).
         retryAfterSeconds:
           type: integer
           description: Present on rate-limit responses; mirrors the Retry-After header.
@@ -16791,6 +16794,23 @@ components:
           description: Companies the platform owner has pinned to one provider
           items:
             $ref: "#/components/schemas/PlatformAiTenantOverride"
+        acceptanceRestricted:
+          type: boolean
+          description: >-
+            Restricted acceptance mode. true = AI serves ONLY the companies in `allowedCompanyIds`;
+            every other request (another company, or no company) is refused with 403
+            AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback. Left
+            out = kept as stored (off while nothing has been saved).
+        allowedCompanyIds:
+          type: array
+          maxItems: 200
+          description: >-
+            The companies AI may serve while restricted acceptance mode is on (existing companies, each
+            listed once; an empty list with the mode on refuses every company). Ignored while the mode
+            is off. Left out = kept as stored.
+          items:
+            type: integer
+            minimum: 1
 
     UpdatePlatformAiProviders:
       type: object
@@ -16937,7 +16957,7 @@ components:
       properties:
         policy:
           type: object
-          required: [providers, primary, fallbackEnabled, alertThresholdPct, tenantOverrides]
+          required: [providers, primary, fallbackEnabled, alertThresholdPct, tenantOverrides, acceptanceRestricted, allowedCompanies]
           properties:
             providers:
               type: object
@@ -16966,6 +16986,20 @@ components:
                   provider:
                     $ref: "#/components/schemas/PlatformAiProviderName"
                   model:
+                    type: ["string", "null"]
+            acceptanceRestricted:
+              type: boolean
+              description: Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`
+            allowedCompanies:
+              type: array
+              description: The AI allow-list (applies while `acceptanceRestricted` is true)
+              items:
+                type: object
+                required: [companyId, companyName]
+                properties:
+                  companyId:
+                    type: integer
+                  companyName:
                     type: ["string", "null"]
         version:
           type: integer
@@ -17442,8 +17476,13 @@ components:
           type: string
         configured:
           type: boolean
+          description: true when AI can serve this company now (false also while it is not on the AI allow-list)
         status:
           type: string
+          description: >-
+            ok = AI can serve this company; unconfigured = no enabled provider has a credential;
+            not_authorized = restricted acceptance mode is on and this company is not on the
+            platform's AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED).
         pricingAvailable:
           type: boolean
         last24h:

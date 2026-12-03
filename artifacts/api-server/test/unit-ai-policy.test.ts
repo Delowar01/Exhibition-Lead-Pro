@@ -48,6 +48,9 @@ describe("default policy — the owner's stated preference", () => {
       fallbackEnabled: true,
       alertThresholdPct: 80,
       tenantOverrides: [],
+      // Restricted acceptance mode is opt-in: off, with an empty allow-list.
+      acceptanceRestricted: false,
+      allowedCompanyIds: [],
     });
   });
 });
