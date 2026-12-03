@@ -673,7 +673,7 @@ jobs:
           DRES: ${{ inputs.diag_residue }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='diagnose' ARG1='$DW1' ARG2='$DW2' ARG3='$DRES' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='diagnose' ARG1='$DW1' ARG2='$DW2' ARG3='$DRES' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       # ── residue_settle (MUTATION; the ONE recorded tombstone of run 37930815158; no disposable setup, no smoke) ──
       # Three SSH sessions, each streamed over stdin, each re-checking the fixed manifest on the host:
@@ -688,7 +688,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue-eligibility' ARG1='$RESIDUE_MANIFEST' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue-eligibility' ARG1='$RESIDUE_MANIFEST' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Residue settle (MUTATION; eligibility re-read in the same session; provider delete at the exact generation → absence proof at every location → allow-listed removal of the one row)
         if: inputs.mode == 'residue_settle'
@@ -696,7 +696,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue-settle' ARG1='$RESIDUE_MANIFEST' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue-settle' ARG1='$RESIDUE_MANIFEST' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Residue verify (always; READ-ONLY final verification — reports and fails on any deviation from the accepted end state; never deletes)
         if: always() && inputs.mode == 'residue_settle'
@@ -704,7 +704,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue-verify' ARG1='$RESIDUE_MANIFEST' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue-verify' ARG1='$RESIDUE_MANIFEST' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       # ── residue_inspect_4fff751a3395 (READ-ONLY) / residue_settle_4fff751a3395 (MUTATION) — the THREE tombstones of
       #    run 38005492289. Each SSH session streams the scripts over stdin and re-checks the constant manifest on the
@@ -716,7 +716,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue2-eligibility' ARG1='$RESIDUE2_MANIFEST' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue2-eligibility' ARG1='$RESIDUE2_MANIFEST' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Residue (second incident) settle — MUTATION; eligibility re-read in the same session; per row — provider delete at the exact generation → absence proof → allow-listed removal of that row
         if: inputs.mode == 'residue_settle_4fff751a3395'
@@ -724,7 +724,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue2-settle' ARG1='$RESIDUE2_MANIFEST' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue2-settle' ARG1='$RESIDUE2_MANIFEST' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Residue (second incident) verify — always; READ-ONLY final verification; reports and fails on any deviation; never deletes
         if: always() && inputs.mode == 'residue_settle_4fff751a3395'
@@ -732,7 +732,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue2-verify' ARG1='$RESIDUE2_MANIFEST' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='residue2-verify' ARG1='$RESIDUE2_MANIFEST' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       # ── b25phys_inspect (READ-ONLY; physical-test residue; constant manifest; no ARG passed) ────────────────
       # One SSH session streaming the three scripts over stdin. The phase reads the company / users / event /
@@ -745,7 +745,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='b25phys-inspect' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='b25phys-inspect' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       # ── b25phys_postdelete_verify (READ-ONLY; after the operator's portal deletion of company 53; no ARG passed) ──
       - name: B25 physical residue — READ-ONLY post-delete verification (cascade absent, purge job completed, tombstone deleted/LEGACY_RETAINED, provider object retained with the proven generation, inventory unchanged; decides B25_POSTDELETE_PROVIDER_SETTLEMENT_ELIGIBLE; changes nothing)
@@ -754,7 +754,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='b25phys-postdelete-verify' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='b25phys-postdelete-verify' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       # ── preflight (read-only) ───────────────────────────────────────────────
       - name: Preflight (read-only; stops on any difference from the inspection baseline)
@@ -762,7 +762,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='preflight' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/preflight.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='preflight' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/preflight.log"
           MD5="$(grep -oE '^gcs_inventory_md5=[0-9a-f]{32}' "$RUNNER_TEMP/preflight.log" | head -1 | cut -d= -f2)"
           [[ "$MD5" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::preflight did not report the GCS inventory digest"; exit 1; }
           echo "GCS_INVENTORY_MD5=$MD5" >> "$GITHUB_ENV"
@@ -775,7 +775,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='schema-apply' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/schema-apply.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='schema-apply' VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/schema-apply.log"
           grep -q '^second push: No changes detected' "$RUNNER_TEMP/schema-apply.log" || { echo "::error::second push did not report No changes detected"; exit 1; }
           grep -qE "^schema_fingerprint=$FP_AFTER" "$RUNNER_TEMP/schema-apply.log" || { echo "::error::after-fingerprint not reported as $FP_AFTER"; exit 1; }
 
@@ -783,7 +783,7 @@ jobs:
         if: always() && inputs.mode == 'schema_apply'
         env:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
-        run: ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='recover' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+        run: ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='recover' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       # ── postdeploy_verify (after deploy-dev-vps deployed eb2edb0) ──────────
       - name: Post-deployment verification (read-only; storage_objects must be empty before any smoke)
@@ -792,7 +792,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='postdeploy-verify' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/postdeploy.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='postdeploy-verify' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/postdeploy.log"
           MD5="$(grep -oE '^gcs_inventory_md5=[0-9a-f]{32}' "$RUNNER_TEMP/postdeploy.log" | head -1 | cut -d= -f2)"
           [[ "$MD5" =~ ^[0-9a-f]{32}$ ]] || { echo "::error::no GCS inventory digest"; exit 1; }
           echo "GCS_INVENTORY_MD5=$MD5" >> "$GITHUB_ENV"
@@ -811,7 +811,7 @@ jobs:
           [[ "$HASH" =~ ^\$2[aby]\$10\$.{53}$ ]] || { echo "::error::bcrypt hash has an unexpected shape"; exit 1; }
           echo "::add-mask::$HASH"
           EMAIL="b25-smoke-$TAG-owner@b25smoke.invalid"
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='smoke-setup' ARG1='$HASH' ARG2='$EMAIL' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/smoke-setup.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='smoke-setup' ARG1='$HASH' ARG2='$EMAIL' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/smoke-setup.log"
           UID_="$(grep -oE '^disposable_owner_user_id=[0-9]+' "$RUNNER_TEMP/smoke-setup.log" | cut -d= -f2)"
           [[ "$UID_" =~ ^[0-9]+$ ]] || { echo "::error::no disposable owner id"; exit 1; }
           printf '%s' "$PW" > "$RUNNER_TEMP/.po-pw"
@@ -840,7 +840,7 @@ jobs:
           [[ "$D" =~ ^[A-Za-z0-9_-]{43}$ ]] || { echo "::error::smoke state carries no well-formed leak detector"; exit 1; }
           echo "::add-mask::$D"
           [[ "$C" =~ ^[0-9]+(,[0-9]+)*$ ]] && [[ "$U" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "::error::smoke state malformed"; exit 1; }
-          { printf 'B25_LEAK_DETECTOR=%s\n' "$D"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='smoke-verify' ARG1='$C' ARG2='$U' bash -s" | tee "$RUNNER_TEMP/smoke-verify.log"
+          { printf 'B25_LEAK_DETECTOR=%s\n' "$D"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='smoke-verify' ARG1='$C' ARG2='$U' /usr/local/sbin/vps-op lcp light -- bash -s" | tee "$RUNNER_TEMP/smoke-verify.log"
           unset D
           R="$(grep -oE '^smoke_row_ids=[0-9a-f-]{36}(,[0-9a-f-]{36})*' "$RUNNER_TEMP/smoke-verify.log" | head -1 | cut -d= -f2)"
           [[ "$R" =~ ^[0-9a-f-]{36}(,[0-9a-f-]{36})*$ ]] || { echo "::error::smoke-verify did not record the smoke row uuids"; exit 1; }
@@ -850,7 +850,7 @@ jobs:
         if: inputs.mode == 'postdeploy_verify'
         env:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
-        run: ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='recreate-api' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+        run: ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='recreate-api' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Disposable smoke — re-read after recreation, then delete the disposable tenants through the product API
         if: inputs.mode == 'postdeploy_verify'
@@ -867,7 +867,7 @@ jobs:
           C="$(node -e 'const s=require(process.env.SMOKE_OUT);process.stdout.write(s.companies.join(","))')"
           [[ "$C" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "::error::smoke state malformed"; exit 1; }
           [[ "${SMOKE_ROW_IDS:-}" =~ ^[0-9a-f-]{36}(,[0-9a-f-]{36})*$ ]] || { echo "::error::no recorded smoke row uuids"; exit 1; }
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='smoke-settle' ARG1='$C' ARG2='$GCS_INVENTORY_MD5' ARG3='$SMOKE_ROW_IDS' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='smoke-settle' ARG1='$C' ARG2='$GCS_INVENTORY_MD5' ARG3='$SMOKE_ROW_IDS' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Disposable smoke — metrics back to the pre-smoke baseline
         if: inputs.mode == 'postdeploy_verify'
@@ -890,7 +890,7 @@ jobs:
           fi
           if [ -z "$U" ]; then echo "nothing was created; no cleanup needed"; exit 0; fi
           [[ "$C" =~ ^([0-9]+(,[0-9]+)*|none)$ ]] && [[ "$U" =~ ^[0-9]+(,[0-9]+)*$ ]] && [[ "${SMOKE_TAG:-}" =~ ^[a-z0-9]{6,12}$ ]] || { echo "::error::cleanup arguments malformed"; exit 1; }
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='cleanup' ARG1='$C' ARG2='$U' ARG3='$SMOKE_TAG' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='cleanup' ARG1='$C' ARG2='$U' ARG3='$SMOKE_TAG' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
           rm -f "$RUNNER_TEMP/.po-pw" "$RUNNER_TEMP/smoke-state.json"
 
       # ══ B25 STAGE 2A ═══════════════════════════════════════════════════════════════════════════════════════
@@ -901,7 +901,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-precheck' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-precheck' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Stage 2A — READ-ONLY post-switch verification (22 prerequisites; decides B25_STAGE2A_POSTSWITCH_READY; changes nothing)
         if: inputs.mode == 'stage2a_postswitch_verify'
@@ -909,7 +909,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-postswitch-verify' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-postswitch-verify' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       - name: Stage 2A — ACTIVATE (MUTATION; precheck → staged key counted → five locked variables rendered → api recreated → post-switch verify; rollback on any failure)
         if: inputs.mode == 'stage2a_activate'
@@ -917,7 +917,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-activate' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-activate.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-activate' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-activate.log"
           grep -qx 'B25_STAGE2A_ACTIVATED=TRUE' "$RUNNER_TEMP/stage2a-activate.log" || { echo "::error::activation did not report B25_STAGE2A_ACTIVATED=TRUE"; exit 1; }
 
       - name: Stage 2A — ROLLBACK (MUTATION; DRIVER=gcs explicit; fallback off; mirror off; root and key lines preserved; api recreated; nothing deleted)
@@ -926,14 +926,14 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-rollback' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-rollback.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-rollback' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-rollback.log"
           grep -qx 'B25_STAGE2A_ROLLBACK_OK=TRUE' "$RUNNER_TEMP/stage2a-rollback.log" || { echo "::error::rollback did not report B25_STAGE2A_ROLLBACK_OK=TRUE"; exit 1; }
 
       - name: Stage 2A — state (always after activate / rollback; READ-ONLY report; never fails the job by itself)
         if: always() && (inputs.mode == 'stage2a_activate' || inputs.mode == 'stage2a_rollback')
         env:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
-        run: ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-state' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
+        run: ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-state' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh)
 
       # ── stage2a_smoke (MUTATION; disposable; fs primary + strict mirror) ─────────────────────────────────
       - name: Stage 2A smoke — setup (switched state proven; one disposable platform owner; credentials generated here and masked)
@@ -950,7 +950,7 @@ jobs:
           [[ "$HASH" =~ ^\$2[aby]\$10\$.{53}$ ]] || { echo "::error::bcrypt hash has an unexpected shape"; exit 1; }
           echo "::add-mask::$HASH"
           EMAIL="b25-smoke-$TAG-owner@b25smoke.invalid"
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-smoke-setup' ARG1='$HASH' ARG2='$EMAIL' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/smoke-setup.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-smoke-setup' ARG1='$HASH' ARG2='$EMAIL' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/smoke-setup.log"
           UID_="$(grep -oE '^disposable_owner_user_id=[0-9]+' "$RUNNER_TEMP/smoke-setup.log" | cut -d= -f2)"
           [[ "$UID_" =~ ^[0-9]+$ ]] || { echo "::error::no disposable owner id"; exit 1; }
           # Correction 3: the pre-smoke snapshot of the existing tenant (counts, booleans and digests only, one base64
@@ -997,7 +997,7 @@ jobs:
           [[ "$FS" =~ ^[0-9a-f]{64}$ ]] && [[ "$FZ" =~ ^[1-9][0-9]*$ ]] && [[ "$FM" =~ ^B25-STAGE2A-PLAINTEXT-MARKER-[a-z0-9]{6,12}$ ]] && [[ "$LS" =~ ^[0-9a-f]{64}$ ]] && [[ "$LZ" =~ ^[1-9][0-9]*$ ]] || { echo "::error::smoke state carries no well-formed fixture facts"; exit 1; }
           PSET="$(cat "${S2A_PROTECTED_SET_FILE:-/nonexistent}" 2>/dev/null || true)"
           [[ "$PSET" =~ ^[A-Za-z0-9+/=]+$ ]] && [ "${#PSET}" -ge 40 ] && [ "${#PSET}" -le 20000 ] || { echo "::error::pre-smoke protected-set record missing on the runner"; exit 1; }
-          { printf 'B25_PROTECTED_SET=%s\nB25_LEAK_DETECTOR=%s\nB25_FIXTURE_SHA256=%s\nB25_FIXTURE_SIZE=%s\nB25_FIXTURE_MARKER=%s\nB25_LOGO_SHA256=%s\nB25_LOGO_SIZE=%s\n' "$PSET" "$D" "$FS" "$FZ" "$FM" "$LS" "$LZ"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-smoke-verify' ARG1='$C' ARG2='$U' bash -s" | tee "$RUNNER_TEMP/smoke-verify.log"
+          { printf 'B25_PROTECTED_SET=%s\nB25_LEAK_DETECTOR=%s\nB25_FIXTURE_SHA256=%s\nB25_FIXTURE_SIZE=%s\nB25_FIXTURE_MARKER=%s\nB25_LOGO_SHA256=%s\nB25_LOGO_SIZE=%s\n' "$PSET" "$D" "$FS" "$FZ" "$FM" "$LS" "$LZ"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-smoke-verify' ARG1='$C' ARG2='$U' /usr/local/sbin/vps-op lcp light -- bash -s" | tee "$RUNNER_TEMP/smoke-verify.log"
           unset D
           R="$(grep -oE '^smoke_row_ids=[0-9a-f-]{36}(,[0-9a-f-]{36})*' "$RUNNER_TEMP/smoke-verify.log" | head -1 | cut -d= -f2)"
           [[ "$R" =~ ^[0-9a-f-]{36}(,[0-9a-f-]{36})*$ ]] || { echo "::error::stage2a-smoke-verify did not record the smoke row uuids"; exit 1; }
@@ -1022,7 +1022,7 @@ jobs:
           [[ "$FS" =~ ^[0-9a-f]{64}$ ]] && [[ "$FZ" =~ ^[1-9][0-9]*$ ]] && [[ "$FM" =~ ^B25-STAGE2A-PLAINTEXT-MARKER-[a-z0-9]{6,12}$ ]] && [[ "$LS" =~ ^[0-9a-f]{64}$ ]] && [[ "$LZ" =~ ^[1-9][0-9]*$ ]] || { echo "::error::smoke state carries no well-formed fixture facts"; exit 1; }
           PSET="$(cat "${S2A_PROTECTED_SET_FILE:-/nonexistent}" 2>/dev/null || true)"
           [[ "$PSET" =~ ^[A-Za-z0-9+/=]+$ ]] && [ "${#PSET}" -ge 40 ] && [ "${#PSET}" -le 20000 ] || { echo "::error::pre-smoke protected-set record missing on the runner"; exit 1; }
-          { printf 'B25_PROTECTED_SET=%s\nB25_SMOKE_ROW_IDS=%s\nB25_FIXTURE_SHA256=%s\nB25_FIXTURE_SIZE=%s\nB25_FIXTURE_MARKER=%s\nB25_LOGO_SHA256=%s\nB25_LOGO_SIZE=%s\n' "$PSET" "$SMOKE_ROW_IDS" "$FS" "$FZ" "$FM" "$LS" "$LZ"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-recreate-api' bash -s"
+          { printf 'B25_PROTECTED_SET=%s\nB25_SMOKE_ROW_IDS=%s\nB25_FIXTURE_SHA256=%s\nB25_FIXTURE_SIZE=%s\nB25_FIXTURE_MARKER=%s\nB25_LOGO_SHA256=%s\nB25_LOGO_SIZE=%s\n' "$PSET" "$SMOKE_ROW_IDS" "$FS" "$FZ" "$FM" "$LS" "$LZ"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-recreate-api' /usr/local/sbin/vps-op lcp light -- bash -s"
 
       - name: Stage 2A smoke — re-read after recreation, then delete the disposable tenants through the product API
         if: inputs.mode == 'stage2a_smoke'
@@ -1043,7 +1043,7 @@ jobs:
           # and after the allow-listed removal of the recorded tombstones.
           PSET="$(cat "${S2A_PROTECTED_SET_FILE:-/nonexistent}" 2>/dev/null || true)"
           [[ "$PSET" =~ ^[A-Za-z0-9+/=]+$ ]] && [ "${#PSET}" -ge 40 ] && [ "${#PSET}" -le 20000 ] || { echo "::error::pre-smoke protected-set record missing on the runner"; exit 1; }
-          { printf 'B25_PROTECTED_SET=%s\n' "$PSET"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-smoke-settle' ARG1='$C' ARG2='$SMOKE_ROW_IDS' bash -s"
+          { printf 'B25_PROTECTED_SET=%s\n' "$PSET"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-smoke-settle' ARG1='$C' ARG2='$SMOKE_ROW_IDS' /usr/local/sbin/vps-op lcp light -- bash -s"
 
       - name: Stage 2A smoke — metrics back to the pre-smoke baseline
         if: inputs.mode == 'stage2a_smoke'
@@ -1072,7 +1072,7 @@ jobs:
           [[ "$SNAP" =~ ^[A-Za-z0-9+/=]+$ ]] && [ "${#SNAP}" -ge 40 ] && [ "${#SNAP}" -le 20000 ] || { echo "::error::pre-smoke tenant snapshot missing on the runner"; exit 1; }
           PSET="$(cat "${S2A_PROTECTED_SET_FILE:-/nonexistent}" 2>/dev/null || true)"
           [[ "$PSET" =~ ^[A-Za-z0-9+/=]+$ ]] && [ "${#PSET}" -ge 40 ] && [ "${#PSET}" -le 20000 ] || { echo "::error::pre-smoke protected-set record missing on the runner"; exit 1; }
-          { printf 'B25_TENANT_SNAPSHOT=%s\nB25_PROTECTED_SET=%s\n' "$SNAP" "$PSET"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-cleanup' ARG1='$C' ARG2='$U' ARG3='$SMOKE_TAG' bash -s"
+          { printf 'B25_TENANT_SNAPSHOT=%s\nB25_PROTECTED_SET=%s\n' "$SNAP" "$PSET"; cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh; } | ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-cleanup' ARG1='$C' ARG2='$U' ARG3='$SMOKE_TAG' /usr/local/sbin/vps-op lcp light -- bash -s"
           rm -f "$RUNNER_TEMP/.po-pw" "$RUNNER_TEMP/smoke-state.json" "$RUNNER_TEMP/stage2a-tenant-snapshot.b64" "$RUNNER_TEMP/stage2a-protected-set.b64"
 
       # ── Stage 2A CORRECTION 1 — residue of the failed smoke run 38847884691 (constants only; no ARG passed) ──
@@ -1087,7 +1087,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue-eligibility' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue-eligibility' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue.log"
           grep -qx 'B25_STAGE2A_RESIDUE_ELIGIBLE=TRUE' "$RUNNER_TEMP/stage2a-residue.log" || { echo "::error::the host did not report B25_STAGE2A_RESIDUE_ELIGIBLE=TRUE"; exit 1; }
 
       - name: Stage 2A — residue 1c512c90f2c8 — SETTLE (MUTATION; one session — eligibility re-proven → fs and mirror absence re-proven per uuid → exactly the two tombstone rows removed in one row-locked allow-listed transaction → post-settlement proof; the Stage 1 exception is denied by constant)
@@ -1096,7 +1096,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue-settle' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue-settle' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue.log"
           grep -qx 'B25_STAGE2A_RESIDUE_SETTLED=TRUE' "$RUNNER_TEMP/stage2a-residue.log" || { echo "::error::the host did not report B25_STAGE2A_RESIDUE_SETTLED=TRUE"; exit 1; }
 
       # ── Stage 2A CORRECTION 2 — residue of the failed corrected smoke run 38922592504 (constants only; no ARG) ──
@@ -1106,7 +1106,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue2-eligibility' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue2.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue2-eligibility' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue2.log"
           grep -qx 'B25_STAGE2A_RESIDUE2_ELIGIBLE=TRUE' "$RUNNER_TEMP/stage2a-residue2.log" || { echo "::error::the host did not report B25_STAGE2A_RESIDUE2_ELIGIBLE=TRUE"; exit 1; }
 
       - name: Stage 2A — residue 5d408c442c64 — SETTLE (MUTATION; one session — eligibility re-proven → fs and mirror absence re-proven per uuid → exactly the two tombstone rows removed in one row-locked allow-listed transaction → post-settlement proof; the Stage 1 exception is denied by constant)
@@ -1115,7 +1115,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue2-settle' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue2.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue2-settle' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue2.log"
           grep -qx 'B25_STAGE2A_RESIDUE2_SETTLED=TRUE' "$RUNNER_TEMP/stage2a-residue2.log" || { echo "::error::the host did not report B25_STAGE2A_RESIDUE2_SETTLED=TRUE"; exit 1; }
 
       - name: Stage 2A — residue ec7ceda89a58 — READ-ONLY eligibility (26 prerequisites over the exact two tombstones of deleted company 58 + the retrospective incident-window proof of the existing tenant + temporary-stderr metadata; decides B25_STAGE2A_RESIDUE3_ELIGIBLE; changes nothing)
@@ -1124,7 +1124,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue3-eligibility' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue3.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue3-eligibility' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue3.log"
           grep -qx 'B25_STAGE2A_RESIDUE3_ELIGIBLE=TRUE' "$RUNNER_TEMP/stage2a-residue3.log" || { echo "::error::the host did not report B25_STAGE2A_RESIDUE3_ELIGIBLE=TRUE"; exit 1; }
 
       - name: Stage 2A — residue ec7ceda89a58 — SETTLE (MUTATION; one session — eligibility + tenant proof re-proven → fs and mirror absence re-proven per uuid → exactly the two tombstone rows removed in one row-locked allow-listed transaction → post-settlement proof; the Stage 1 exception is denied by constant)
@@ -1133,7 +1133,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue3-settle' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue3.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue3-settle' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue3.log"
           grep -qx 'B25_STAGE2A_RESIDUE3_SETTLED=TRUE' "$RUNNER_TEMP/stage2a-residue3.log" || { echo "::error::the host did not report B25_STAGE2A_RESIDUE3_SETTLED=TRUE"; exit 1; }
 
       # ── Stage 2A CORRECTION 7 — the exact company-60 residue of run 39880703889 (no ARG; constants of the library) ──
@@ -1147,7 +1147,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue4-eligibility' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue4.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue4-eligibility' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue4.log"
           grep -qxE 'B25_STAGE2A_RESIDUE4_(ELIGIBLE|ALREADY_ABSENT)=TRUE' "$RUNNER_TEMP/stage2a-residue4.log" || { echo "::error::the host reported neither B25_STAGE2A_RESIDUE4_ELIGIBLE=TRUE nor B25_STAGE2A_RESIDUE4_ALREADY_ABSENT=TRUE"; exit 1; }
 
       - name: Stage 2A — residue 2c4bfb197fd4 — SETTLE (MUTATION; one session — eligibility re-proven → fs and mirror absence re-proven per uuid → exactly the two tombstone rows removed in one row-locked allow-listed transaction → post-settlement proof; an already-absent residue is skipped without any write; the Stage 1 exception is denied by constant)
@@ -1156,7 +1156,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue4-settle' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue4.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-residue4-settle' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-residue4.log"
           grep -qxE 'B25_STAGE2A_RESIDUE4_(SETTLED|SETTLEMENT_SKIPPED_ALREADY_ABSENT)=TRUE' "$RUNNER_TEMP/stage2a-residue4.log" || { echo "::error::the host reported neither B25_STAGE2A_RESIDUE4_SETTLED=TRUE nor B25_STAGE2A_RESIDUE4_SETTLEMENT_SKIPPED_ALREADY_ABSENT=TRUE"; exit 1; }
 
       - name: Stage 2A — tenant baseline drift — READ-ONLY localization (digest verdict, kept-row counts, company rows created / modified / soft-deleted since the last matching guard, audit action counts, recurring-sweep evidence; prints no tenant value; changes no constant; changes nothing)
@@ -1165,7 +1165,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-tenant-drift' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-tenant-drift.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-tenant-drift' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-tenant-drift.log"
           grep -qx 'B25_STAGE2A_TENANT_DRIFT_REPORTED=TRUE' "$RUNNER_TEMP/stage2a-tenant-drift.log" || { echo "::error::the host did not report B25_STAGE2A_TENANT_DRIFT_REPORTED=TRUE"; exit 1; }
 
       # ── Stage 2A CORRECTION 5 — READ-ONLY protected live inventory inspection (no input, no ARG; every confirmation refused above) ──
@@ -1180,7 +1180,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-protected-inventory-inspect' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-protected-inventory.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-protected-inventory-inspect' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-protected-inventory.log"
           grep -qx 'B25_STAGE2A_PROTECTED_INVENTORY_READY=TRUE' "$RUNNER_TEMP/stage2a-protected-inventory.log" || { echo "::error::the host did not report B25_STAGE2A_PROTECTED_INVENTORY_READY=TRUE"; exit 1; }
 
       # ── Stage 2A CORRECTION 6 — READ-ONLY company-change inspection (no input, no ARG; every confirmation refused above) ──
@@ -1194,7 +1194,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-company-change-inspect' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-company-change.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-company-change-inspect' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-company-change.log"
           grep -qx 'B25_STAGE2A_COMPANY_CHANGE_PROVEN=TRUE' "$RUNNER_TEMP/stage2a-company-change.log" || { echo "::error::the host did not report B25_STAGE2A_COMPANY_CHANGE_PROVEN=TRUE"; exit 1; }
           grep -qx 'B25_STAGE2A_TENANT_START_READINESS=TRUE' "$RUNNER_TEMP/stage2a-company-change.log" || { echo "::error::the host did not report B25_STAGE2A_TENANT_START_READINESS=TRUE"; exit 1; }
 
@@ -1204,7 +1204,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-predeploy-snapshot' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-predeploy.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-predeploy-snapshot' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-predeploy.log"
           grep -qx 'B25_DEPLOY_PREDEPLOY_BASELINE=TRUE' "$RUNNER_TEMP/stage2a-predeploy.log" || { echo "::error::the host did not report B25_DEPLOY_PREDEPLOY_BASELINE=TRUE"; exit 1; }
 
       - name: Release wave 4 deployment — READ-ONLY post-deploy verification (product 096d7506 over cd08c733, healthy, the same protected baseline and schema fingerprint, a fresh api process with no error-level record; decides B25_DEPLOY_POSTDEPLOY_STORAGE_READY; changes nothing)
@@ -1213,7 +1213,7 @@ jobs:
           VPS_DEPLOY_PATH: ${{ secrets.VPS_DEPLOY_PATH }}
         run: |
           set -euo pipefail
-          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-postdeploy-verify' bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-postdeploy.log"
+          ssh vps "DEPLOY_PATH='$VPS_DEPLOY_PATH' PHASE='stage2a-postdeploy-verify' /usr/local/sbin/vps-op lcp light -- bash -s" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee "$RUNNER_TEMP/stage2a-postdeploy.log"
           grep -qx 'B25_DEPLOY_POSTDEPLOY_STORAGE_READY=TRUE' "$RUNNER_TEMP/stage2a-postdeploy.log" || { echo "::error::the host did not report B25_DEPLOY_POSTDEPLOY_STORAGE_READY=TRUE"; exit 1; }
 
       - name: Remove runner-side logs and state (always)
