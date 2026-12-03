@@ -61,45 +61,83 @@ mode is on. During acceptance, AI must reach only the synthetic test company. So
 order is: **restriction first, key second.**
 
 Requires a release that contains restricted acceptance mode (Settings → AI Providers shows
-a "Restricted acceptance mode" card). An earlier release ignores the setting.
+a "Restricted acceptance mode" card). It is stored as its own platform setting
+(`ai_acceptance_restriction`), apart from the provider policy (`ai_providers`), with its
+own version, confirmation and audit action (`platform.ai_acceptance_restriction.update`).
+A release that predates it neither reads nor rewrites that row.
 
 1. Sign in as a Platform Owner → **Settings → AI Providers → Restricted acceptance mode**.
 2. Switch it **on**. Add the synthetic acceptance company to the allow-list with the
    company picker (or leave the list empty to close AI for everyone until later). Never
    add a customer company for acceptance.
-3. **Save changes** and confirm. The dialog says what the change does ("AI serves only
-   the 1 company on the allow-list…"). One audit row `platform.ai_providers.update` is
-   written, with `acceptanceRestricted` / `allowedCompanyIds` in its changed fields.
-4. Check, still before any key: the top of the page carries the note "Restricted
-   acceptance mode is on: AI serves only the 1 company on the allow-list…". As the
-   acceptance company's admin, `GET /api/ai/health` answers `status: "ok"` once a key is
-   present; as any other company's admin it answers `configured: false, status:
-   "not_authorized"` — this needs no key and makes no AI call.
+3. Press **Save restriction** (the card saves on its own; the page's "Save changes" is for
+   the provider policy only) and confirm. The dialog says what the change does ("AI
+   serves only the 1 company on the allow-list…"). One audit row
+   `platform.ai_acceptance_restriction.update` is written.
+4. Check, still before any key: `GET /api/platform/ai/providers` shows
+   `policy.acceptanceRestricted: true`, the intended `policy.allowedCompanies` and
+   `restriction.damaged: false`; the top of the page carries the note "Restricted
+   acceptance mode is on: AI serves only the 1 company on the allow-list…". As any other
+   company's admin, `GET /api/ai/health` answers `configured: false, status:
+   "not_authorized"` with no provider or model — this needs no key and makes no AI call.
+   As the acceptance company's admin it answers `status: "ok"` once a key is present.
 5. Only now install a key (§3).
 
 What a company that is not on the list sees: every AI request answers
 `403 AI_TENANT_NOT_AUTHORIZED` — "AI is not enabled for your organization yet." (on card
 capture followed by "You can still add contacts manually, by QR code or by NFC."). The
 web portal and the mobile app show it as a calm notice, in English and Arabic on mobile.
-Nothing is counted, reserved, called or billed for it, and no ledger row is written;
-features that have a deterministic answer (insights, workflow, executive summaries, the
-Assistant) still give it. Background lead scoring on a new contact is skipped (the
-contact keeps no score).
+Nothing is counted, reserved, called or billed for it, and no ledger row is written. A
+refused card capture writes no scan row, reserves no scan capacity and stores no image;
+a queued photo on a phone is kept on the device and not re-sent until the user taps
+**Sync now**. Features that have a deterministic answer (insights, workflow, executive
+summaries, the Assistant, Copilot follow-up and coaching) still give it. Background lead
+scoring on a new contact is skipped (the contact keeps no score).
 
 **Widening, step by step.** Add companies to the allow-list (each addition is confirmed:
 "N companies will be added… their AI requests will be served… and billed") — they are
-served from their next request. Removing a company refuses it again at once.
+served from their next request. Removing a company refuses it again at once. While the
+mode is off the list applies to nobody, so it may be prepared without a confirmation;
+switching the mode on then announces it.
 
 **Lifting it.** Switch the mode off and save; the confirmation says "every company will be
 able to use AI". Do this only by an owner decision, with spending limits in place (§7).
 
 **Kill switch.** Switching the mode on with an **empty** list closes AI for every company
-at once, without a restart (the confirmation is titled "Turn AI off for every company?").
-Disabling both providers does the same.
+at once, without a restart (the confirmation is titled "Turn AI off for every company?"
+where a provider could serve). Disabling both providers does the same.
 
-**Application rollback.** A release without restricted acceptance mode ignores it: rolling
-the application back to such a release while a key is installed serves every company.
-Before such a rollback, disable the providers in Settings or remove the keys (§6).
+**Damaged setting.** If the stored restriction is not exactly what the application writes
+(a manual database edit, a partial restore), AI is **closed for every company**, the page
+says the stored restriction could not be read, and `restriction.damaged` is
+`true`. Saving the restriction again repairs it.
+
+**The live OCR script** (`artifacts/api-server/scripts/verify-ocr-live.ts`) creates a
+throwaway company that is not on the list: under restricted acceptance mode it stops
+before any call ("restricted acceptance mode is on and the throwaway company … is not on
+the AI allow-list"). Run the live acceptance through the product API as the listed
+acceptance company instead.
+
+### Rollback, roll-forward and restore — the rule
+
+A release without restricted acceptance mode does not apply it: **after an application
+rollback to such a release, any installed key serves every company.** The restriction
+itself survives (its row is never touched by that release), but it is not in force there.
+
+1. **Before any application rollback** to a release without the mode: on the current
+   release, disable both providers in Settings (confirm) **or** remove the keys and
+   recreate the `api` container (§6). Check that an unlisted company's `/api/ai/health`
+   is not `ok`.
+2. **While on the older release:** do not re-enable a provider or install a key there; do
+   not run `verify-ocr-live.ts`.
+3. **After a roll-forward to a release with the mode, or after any restore of
+   `platform_settings` from a backup, and before enabling any provider or key:** check
+   `GET /api/platform/ai/providers` — `policy.acceptanceRestricted` must be `true` with the
+   intended `policy.allowedCompanies`, and `restriction.damaged` must be `false`. A backup
+   taken before the restriction was first saved has no restriction row: the restriction is
+   then **off** — save it again (confirmed) first. Then check that an unlisted company's
+   `/api/ai/health` is `not_authorized`.
+4. Only then re-enable the providers (or reinstall the keys).
 
 ## 3. Configure a key
 
@@ -221,17 +259,20 @@ leave `ANTHROPIC_API_KEY` empty. Either is enough; neither needs a code change.
 | "AI card reading is temporarily unavailable. You can still add the contact manually…" | `503 AI_PROVIDER_UNAVAILABLE` | The provider (and the fallback, if allowed) did not serve: outage, rate limit, timeout, rejected key, or a stopped provider account. | Check the provider's status page and the "API key" line (§4). During a long outage of the primary, make the other provider primary in Settings (immediate). Failed scans can be reprocessed afterwards. |
 | "…the platform's monthly AI spending limit has been reached…" | `503 AI_PLATFORM_LIMIT_REACHED` | The provider's limit in Settings is reached. | Raise the limit, or wait for the month to end. |
 | "AI is not available right now. Please contact your administrator." | `503 AI_MODEL_UNPRICED` | The selected model has no price while a budget or limit applies (a price override was removed). | Restore the price, or select another model. |
-| "AI is not enabled for your organization yet." | `403 AI_TENANT_NOT_AUTHORIZED` | Restricted acceptance mode is on and the company is not on the allow-list (§2a). | Expected during acceptance. To enable the company, add it to the allow-list (owner decision). |
+| "AI is not enabled for your organization yet." | `403 AI_TENANT_NOT_AUTHORIZED` | Restricted acceptance mode is on and the company is not on the allow-list (§2a) — or the stored restriction is damaged, which closes AI for every company. | Expected during acceptance. To enable the company, add it to the allow-list (owner decision). If even listed companies are refused, check `restriction.damaged` and save the restriction again. |
 | "Monthly AI … budget exhausted for your organization" | `429 AI_BUDGET_EXCEEDED` | That company's own budget or plan allowance. | Not a provider problem. |
 | "Could not read the card. Please retake the photo." | `502` | The provider answered, but not with a usable result, refused the image, or rejected the request (for example a model the key has no access to). | Retake; if every scan fails this way, look at the error category in the AI ledger — `provider_rejected` points at the selected model or the account, not at the photos. |
 
 In the API log, AI failures appear as `AI request failed` with a `context` and a short
 provider message; a fallback appears as `AI provider could not serve the request; trying
-the fallback provider once`. Neither contains a key, a prompt or an image. A request
-refused by restricted acceptance mode appears as one WARN line `AI request refused:
-restricted acceptance mode is on and this company is not on the AI allow-list` with the
-feature, the company id and the code only (never the list), and a feature that skipped
-its AI step for that reason logs `AI step skipped` at INFO.
+the fallback provider once`. Neither contains a key, a prompt or an image. Requests
+refused by restricted acceptance mode appear as at most one WARN line per company per
+minute, `AI request refused: restricted acceptance mode is on and this company is not on
+the AI allow-list`, with the feature, the company id, the code and
+`suppressedSincePrevious` (how many refusals of that company the line stands for) — never
+the list. The per-request and per-feature lines for such a refusal are at debug level, so
+a client repeating refused requests cannot flood the log. A damaged stored restriction is
+logged at ERROR when it is read.
 
 The AI ledger (Platform → AI Intelligence, and `ai_invocations`) has one row per attempt
 with its provider, model, status and error category; the fallback attempt of a request has

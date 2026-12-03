@@ -271,6 +271,18 @@ Earlier references: B25 Correction 4 run (2026-10-02, fs driver) API 1480 passed
 > with the stream-integrity tests of the release follow-up (to be updated from
 > the next full run on the integrated head).
 >
+> **Restricted acceptance mode (AI allow-list, release follow-up):** adds the API
+> suites `unit-ai-tenant-allowlist.test.ts` (34), `unit-ai-allowlist-callers.test.ts`
+> (4) and `ai-tenant-allowlist.test.ts` (23, live API), the web unit suites
+> `src/lib/ai-allowlist.test.ts` (7) and `src/components/platform/access-card.test.tsx`
+> (7), the mobile `lib/ai-not-authorized.test.ts` (7) plus one case in
+> `lib/offline-sync.test.ts`, and one Playwright test in `e2e/zj-ai-providers.spec.ts`.
+> They are not yet reflected in the table's totals (to be updated from the next full
+> run on the integrated head). `ai-tenant-allowlist.test.ts` saves the restriction and
+> restores it (off) in `afterAll`; a run interrupted mid-suite can leave it on, which
+> refuses AI to the suites that follow — the next run of that file lifts it first, or
+> save it off in Settings → AI Providers (`GET /api/platform/ai/providers` shows it).
+>
 > **Durable `/metrics` assertion (B24):** `test/b24-metrics-pending.test.ts`
 > proves the live pending count against the real `job_queue` table with its own
 > durable queue instance regardless of the API's driver; its one HTTP-level
