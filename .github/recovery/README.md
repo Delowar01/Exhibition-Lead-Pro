@@ -1,8 +1,8 @@
-# B30 recovery runner (ops/b30-recovery-runner-cd08c733)
+# B30 recovery runner (ops/b30-recovery-runner-096d7506)
 
 Hosted, owner-authorized execution of the reviewed recovery toolkit **v1.4** through a branch-specific GitHub Actions
 workflow served at the repository's **registered** workflow path `.github/workflows/b25-stage1-inspection.yml`
-(workflow id **376505024**). This branch = the locked product commit `cd08c733ee0d1bd329eea59e96707fae42723b83` +
+(workflow id **376505024**). This branch = the locked product commit `096d7506a66b5332336274f666159a723036e2f4` +
 exactly the files listed in `ALLOWED_FILES`. Nothing here changes the product, the database, the Stage 2B tooling, the
 deployment or the production backup script.
 
@@ -30,6 +30,8 @@ operator kit applies), 64 = refused (identity, nesting, usage; the SSH user must
 `lcp`, i.e. `leadpro`), 70 = lock files missing. The Stage 2B tooling of record (`B30_OPS_SHA`, a manifest record) is
 `5b26437`, the tooling re-pinned to `cd08c733`.
 
+**Re-pin of record (mechanical, constants only).** Product `096d7506a66b5332336274f666159a723036e2f4`, schema fingerprint `fae275efc409c5020a792a7fb0d59689`, Stage 2B tooling of record `cb54afaf07ca0b0a20229da8de567f1a4611de35`, migrate image `cardscanner/migrate:b25-stage2b-096d7506a66b`, branch `ops/b30-recovery-runner-096d7506`; re-pinned from `d8ce2e4f1c6c` (product `cd08c733ee0d`) by b30-repin-to-release.sh. Every statement below about earlier versions is history.
+
 ## Why the registered path (registration facts)
 GitHub registers a workflow — assigns the id that the dispatch API and the Actions UI resolve — only when the file
 exists on the default branch or has produced a run. Pushing a `workflow_dispatch`-only file to a new non-default branch
@@ -37,7 +39,7 @@ does **not** register it: the first version of this runner, at `.github/workflow
 and stayed unregistered (GET of that path returned 404). Workflow 376505024 was registered on 2026-10-06 by a
 push-triggered run of the Stage 1 inspection branch, and the Stage 2A / Stage 2B ops branches serve their own files at
 that path (dispatched by id with their ref). This branch does the same: dispatch = workflow 376505024 with
-`ref = ops/b30-recovery-runner-cd08c733`; GitHub runs the file of the dispatched ref, so the Stage 2B branch's file at the same
+`ref = ops/b30-recovery-runner-096d7506`; GitHub runs the file of the dispatched ref, so the Stage 2B branch's file at the same
 path is untouched. Registered path + matching branch file establish code-level dispatch readiness only — a hosted
 dispatch is proven only by a separately authorized run.
 
@@ -66,7 +68,7 @@ pre-copy, anything else fails).
 1. Pins: `b30-runner-lib.sh`, `b30-host-bootstrap.sh` and `toolkit/SHA256SUMS` must hash to the workflow constants;
    the toolkit's SHA256SUMS must verify.
 2. Identity: `github.ref` = this branch, checkout HEAD = `github.sha`, `github.workflow_ref` =
-   `<repository>/.github/workflows/b25-stage1-inspection.yml@refs/heads/ops/b30-recovery-runner-cd08c733` — any other
+   `<repository>/.github/workflows/b25-stage1-inspection.yml@refs/heads/ops/b30-recovery-runner-096d7506` — any other
    branch (`ops/b30-recovery-runner` included), commit or workflow path fails (the old unregistered path included).
 3. Scope: HEAD descends from the product commit and the files differing from it are exactly `ALLOWED_FILES`; only
    `.github/recovery/` and the registered workflow path may differ.

@@ -24,10 +24,10 @@ if [ "${B30_T_IN_NS:-}" != 1 ]; then
 fi
 ROOT="$(git rev-parse --show-toplevel)"; REC="$ROOT/.github/recovery"; KIT="$REC/toolkit"; STUB="$REC/test/stub"
 # ---- pins of record (a re-pin to another release changes exactly these values) ----
-PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"          # the deployed product
+PRODUCT_SHA="096d7506a66b5332336274f666159a723036e2f4"          # the deployed product
 FP_PIN="fae275efc409c5020a792a7fb0d59689"                          # its schema fingerprint (0042 applied as the application role)
-OPS_SHA="5b26437ffb521810f2dda0d0b5f16ca28fc0b436"                # the Stage 2B tooling of record (manifest record; v1.4)
-RUNNER_REF="refs/heads/ops/b30-recovery-runner-cd08c733"           # the branch this runner is served from
+OPS_SHA="cb54afaf07ca0b0a20229da8de567f1a4611de35"                # the Stage 2B tooling of record (manifest record; v1.4)
+RUNNER_REF="refs/heads/ops/b30-recovery-runner-096d7506"           # the branch this runner is served from
 # ---- fixed history (never re-pinned) ----
 V13="de0f2b816c094fd885909a6683eb68d2cb897374"                     # v1.3: the runner this line's v1.4 change is measured against
 V13_PRODUCT="cd08c733ee0d1bd329eea59e96707fae42723b83"; V13_OPS="443fa16468e58eef1e4061cb02932b22eacc6698"

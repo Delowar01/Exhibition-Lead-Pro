@@ -1,5 +1,7 @@
 # Lead Capture Pro — Recovery Toolkit v1.4 (Batch 31 reviewed; Route B prechecks; standard-input and psql corrections; A3 restore correction; re-pinned to the deployed product cd08c733; host coordinator vps-op v3)
 
+**Re-pin of record (mechanical, constants only).** Product `096d7506a66b5332336274f666159a723036e2f4`, schema fingerprint `fae275efc409c5020a792a7fb0d59689`, Stage 2B tooling of record `cb54afaf07ca0b0a20229da8de567f1a4611de35`, migrate image `cardscanner/migrate:b25-stage2b-096d7506a66b`, branch `ops/b30-recovery-runner-096d7506`; re-pinned from `d8ce2e4f1c6c` (product `cd08c733ee0d`) by b30-repin-to-release.sh. Every statement below about earlier versions is history.
+
 **What this is.** Four operator artefacts for the owner-controlled recovery baseline that must exist
 before the Stage 2B production copy: a recovery backup set (database dump + encrypted object-volume
 archive + manifest), an isolated disposable restore rehearsal, a read-only read-back helper, and an
@@ -73,8 +75,8 @@ the API and migrate images). On the VPS, steps 3–6 have still never run.
 
 | file | role | sha256 |
 |---|---|---|
-| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `b8d39571b526e16d929c35753578c9e734dfb1869e31bfa0aa3782ad1f46fabc` |
-| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `c02fc6af474e1071c6a8e4eeb139441267b01ce604b8e48786606ea5af997f2d` |
+| `b30-backup-set.sh` | A2 recovery backup set (VPS) | `9da5b2377fca769944fe23ca8a99e08251a9eb9f2b83cfc8caa25668a15a3f96` |
+| `b30-restore-rehearsal.sh` | A3 isolated disposable restore rehearsal (VPS) | `4270706dbbec4c8ba684c998b0e07921b79d16519d64bb5a221d67539e0e5b0a` |
 | `b30-readback.ts` | read-only decrypt / read-back helper (runs inside the rehearsal) | `b50acc0695c0ef8811a4c3fea7a7ee7216fcd63705261f8d72357e40d074a27c` |
 | `b30-keyid-owner.sh` | A1 owner-side key-id check (owner's machine only) | `91e647ef84ca454dcd20e4d3939bb2bdf247601582002e1eff21e2f024d462d0` |
 
@@ -85,9 +87,9 @@ the API and migrate images). On the VPS, steps 3–6 have still never run.
 
 VPS side (deploy user, inside the product's docker compose project):
 
-- Product checkout = the locked product commit `cd08c733ee0d1bd329eea59e96707fae42723b83`, clean
+- Product checkout = the locked product commit `096d7506a66b5332336274f666159a723036e2f4`, clean
   (`git status --porcelain` empty); `current-deploy.sha` in the state directory = the same commit.
-- The migrate image `cardscanner/migrate:b25-stage2b-cd08c733ee0d` present and labelled
+- The migrate image `cardscanner/migrate:b25-stage2b-096d7506a66b` present and labelled
   `b25.stage2b.commit=<product commit>` (built on the host by an owner-authorized procedure — the Stage 2B
   tooling of record builds it for its own product pin only; the scripts never build it). The image's GNU tar
   is probed before use.

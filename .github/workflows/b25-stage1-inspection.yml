@@ -1,5 +1,5 @@
 # =============================================================================
-# B30 RECOVERY RUNNER (ops/b30-recovery-runner-cd08c733) — hosted execution of the REVIEWED recovery toolkit (v1.4)
+# B30 RECOVERY RUNNER (ops/b30-recovery-runner-096d7506) — hosted execution of the REVIEWED recovery toolkit (v1.4)
 #
 # v1.3 = the runner of ops/b30-recovery-runner (2b316ee) + the A3 restore correction (3225ce2), re-pinned to the deployed
 # product cd08c733 (schema fingerprint fae275ef; migrate image cardscanner/migrate:b25-stage2b-cd08c733ee0d, label
@@ -54,7 +54,7 @@ on:
         type: choice
         options: [b30_recovery_check, b30_recovery_set]
       confirm_product_sha:
-        description: "b30_recovery_set only — type the locked product commit (cd08c733ee0d1bd329eea59e96707fae42723b83); EMPTY for the check mode"
+        description: "b30_recovery_set only — type the locked product commit (096d7506a66b5332336274f666159a723036e2f4); EMPTY for the check mode"
         required: false
         default: ""
       confirm_recovery:
@@ -88,20 +88,20 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  B30_PRODUCT_SHA: cd08c733ee0d1bd329eea59e96707fae42723b83
-  B30_EXPECTED_REF: refs/heads/ops/b30-recovery-runner-cd08c733
+  B30_PRODUCT_SHA: 096d7506a66b5332336274f666159a723036e2f4
+  B30_EXPECTED_REF: refs/heads/ops/b30-recovery-runner-096d7506
   # the registered workflow this branch serves (the id GitHub assigned to this path; shared with the Stage 2A / 2B branches)
   B30_REGISTERED_WORKFLOW_ID: "376505024"
   B30_WORKFLOW_PATH: .github/workflows/b25-stage1-inspection.yml
   # pins: the runner library, the host bootstrap and the toolkit's SHA256SUMS (which in turn pins the five toolkit files)
   B30_LIB_SHA256: e8343afcd2e909f818324a1c875bdb68679645ead203367cf133b9a119d9d67e
   B30_BOOTSTRAP_SHA256: bbd1f748de15bf3cc4528411e0d9bbc72e91c2e4c6009dccb379a32770b6670a
-  B30_SUMS_SHA256: 0372828a76d4dc2ab0d3de34f5c4b5d28886b27b37baa2a6b1ba64111a479d7b
+  B30_SUMS_SHA256: 09e12ef16b6a4d940218ea42ba2c9510cb8b9acee84187e1056f8bc805b33bf6
 
 jobs:
   recovery:
     name: "B30 recovery — ${{ inputs.mode }}"
-    if: github.ref == 'refs/heads/ops/b30-recovery-runner-cd08c733' && github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/ops/b30-recovery-runner-096d7506' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     # v1.4: the coordinator's worst-case waits before a set starts (host lock 600 s, build lock 900 s, admission 900 s)
     # plus the set itself and the steps before it; a job limit that cut a running set would end it INCOMPLETE

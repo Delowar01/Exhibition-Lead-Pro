@@ -36,7 +36,7 @@
 # =============================================================================
 set -euo pipefail
 umask 077
-readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"
+readonly B30_PRODUCT_SHA="096d7506a66b5332336274f666159a723036e2f4"
 readonly B30_VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator (vps-op v3); a fixed path, never from the environment
 readonly B30_LOCK_NAME=".b25-stage2b-copy.lock"
 readonly B30_IMAGE_LABEL="b25.stage2b.commit"

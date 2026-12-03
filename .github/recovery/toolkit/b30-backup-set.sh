@@ -37,8 +37,8 @@ umask 077
 # the script was started under: docker compose exec keeps standard input attached (also with -T), in pgq and in the dump
 # call of the repository's backup script. Under the recovery runner that stream is the host bootstrap itself.
 exec </dev/null
-readonly B30_PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"
-readonly B30_OPS_SHA="5b26437ffb521810f2dda0d0b5f16ca28fc0b436"
+readonly B30_PRODUCT_SHA="096d7506a66b5332336274f666159a723036e2f4"
+readonly B30_OPS_SHA="cb54afaf07ca0b0a20229da8de567f1a4611de35"
 readonly B30_SCHEMA_FINGERPRINT="fae275efc409c5020a792a7fb0d59689"
 readonly B30_VOLUME="card-scanner-pro_objectdata"
 readonly B30_VPS_OP="/usr/local/sbin/vps-op"   # v1.4: the host coordinator (vps-op v3); a fixed path, never from the environment

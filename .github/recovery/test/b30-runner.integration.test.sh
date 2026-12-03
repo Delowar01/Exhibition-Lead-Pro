@@ -43,7 +43,7 @@ if [ "${B30_T_IN_NS:-}" != 1 ]; then
   exec env B30_T_IN_NS=1 unshare --mount --pid --fork --mount-proc --propagation private bash "$0" "$@"
 fi
 ROOT="$(git rev-parse --show-toplevel)"; REC="$ROOT/.github/recovery"; KIT="$REC/toolkit"; STUB="$REC/test/stub"
-PRODUCT_SHA="cd08c733ee0d1bd329eea59e96707fae42723b83"   # the product pin of record (a re-pin changes this value only)
+PRODUCT_SHA="096d7506a66b5332336274f666159a723036e2f4"   # the product pin of record (a re-pin changes this value only)
 PROJECT="card-scanner-pro"; VOLNAME="${PROJECT}_objectdata"; MIG_TAG="cardscanner/migrate:b25-stage2b-${PRODUCT_SHA:0:12}"
 NODE_IMG="${B30_IT_NODE_IMAGE:-node:24-bookworm-slim}"
 refuse() { echo "REFUSED - $*"; exit 3; }
