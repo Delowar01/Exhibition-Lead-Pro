@@ -445,6 +445,41 @@ describe("AI unavailable for every card", () => {
     });
   }
 
+  it("AI_TENANT_NOT_AUTHORIZED (restricted acceptance mode): the refused photo is never re-sent by itself — each waiting photo is tried at most once automatically — and one \"Sync now\" tries them all again", async () => {
+    const d = device();
+    for (const id of ["s1", "s2", "s3"]) addScan(d, id);
+    addContact(d, "c1", "c1@example.test");
+    let refuse = true;
+    d.server.before = (call) => {
+      if (call === "createScan" && refuse) throw httpError(403, { code: "AI_TENANT_NOT_AUTHORIZED", error: "AI is not enabled for your organization yet." });
+    };
+    const first = await sync(d);
+    expect(first).toMatchObject({ synced: 1, failed: 1, stopped: null });
+    expect(d.server.calls.filter((c) => c === "createScan")).toHaveLength(1); // the rest of the scans were not sent in this run
+    const scans = () => ["s1", "s2", "s3"].map((id) => item(d, id)!);
+    const refused = scans().filter((it) => it.status === "failed");
+    expect(refused).toHaveLength(1);
+    expect(refused[0]).toMatchObject({ errorKind: "ai_not_authorized", retryable: false });
+    expect(scans().filter((it) => it.status === "pending")).toHaveLength(2);
+    expect(d.server.contacts).toHaveLength(1);
+    // Hours of automatic runs: the refused photo is never sent again; the two others once each, then nothing.
+    d.server.calls = [];
+    for (let i = 0; i < 6; i++) {
+      d.now += 60 * 60_000;
+      await sync(d);
+    }
+    expect(d.server.calls.filter((c) => c === "createScan")).toHaveLength(2);
+    expect(["s1", "s2", "s3"].map((id) => item(d, id)?.status)).toEqual(["failed", "failed", "failed"]);
+    expect(syncTargets(d.queue, A, { now: d.now + 24 * 60 * 60_000 })).toEqual([]);
+    // AI is enabled for the company: the user's "Sync now" reads all three.
+    refuse = false;
+    d.server.calls = [];
+    await sync(d, { force: true });
+    expect(d.server.calls.filter((c) => c === "createScan")).toHaveLength(3);
+    expect(["s1", "s2", "s3"].map((id) => item(d, id)?.status)).toEqual(["review", "review", "review"]);
+    expect(d.server.contacts).toHaveLength(1); // still only the manual contact: a reading never creates one
+  });
+
   it("a rate limit stops the run; everything keeps waiting", async () => {
     const d = device();
     for (const id of ["s1", "s2"]) addScan(d, id);

@@ -479,11 +479,11 @@ export function retryDelayMs(attempts: number): number {
 
 /**
  * Refusals that concern the ACCOUNT, not the item (plan limit reached, no
- * permission, feature not in the plan). They are not retried unasked, but one
+ * permission, feature not in the plan, AI not enabled for the company yet). They are not retried unasked, but one
  * "Sync now" tries them all again — an administrator may have changed things —
  * so the user does not have to retry item by item.
  */
-const ACCOUNT_WIDE_REFUSALS: ReadonlySet<string> = new Set(["limit", "permission", "not_entitled"]);
+const ACCOUNT_WIDE_REFUSALS: ReadonlySet<string> = new Set(["limit", "permission", "not_entitled", "ai_not_authorized"]);
 
 export function isAccountWideRefusal(kind: string | undefined): boolean {
   return kind !== undefined && ACCOUNT_WIDE_REFUSALS.has(kind);

@@ -10,6 +10,7 @@ import { aiReadinessFromHealth, aiReadinessNoticeKey, aiReadinessTitleKey } from
 import { canRetrySend, classifySendError, sendErrorMessageKey } from "./assistant-error";
 import ar from "./i18n/locales/ar.json";
 import en from "./i18n/locales/en.json";
+import { isAccountWideRefusal } from "./offline-queue-model";
 import { classifySyncFailure, syncProblemKey } from "./offline-sync";
 import { describeScanError, describeScanFailure, scanActionFailureKey } from "./scan-error";
 
@@ -93,10 +94,13 @@ describe("the AI Assistant and the offline sync", () => {
     expect(assistantCanRetry("ai_not_authorized")).toBe(false);
   });
 
-  it("a queued capture that meets the refusal waits with its own explanation (no retry storm: the scans of the run are deferred after ONE request)", () => {
+  it("a queued capture that meets the refusal is not re-sent by itself: failed, not retryable, an account-wide refusal one \"Sync now\" retries", () => {
     const decision = classifySyncFailure({ status: 403, data: BODY }, { kind: "scan" } as Parameters<typeof classifySyncFailure>[1]);
-    expect(decision).toMatchObject({ action: "defer-scans", kind: "ai_not_authorized" });
+    expect(decision).toEqual({ action: "fail", kind: "ai_not_authorized", retryable: false });
+    expect(isAccountWideRefusal("ai_not_authorized")).toBe(true);
     expect(syncProblemKey("ai_not_authorized")).toBe("sync.problem.aiNotAuthorized");
-    expect(text("sync.problem.aiNotAuthorized").en).toMatch(/waits/);
+    expect(text("sync.problem.aiNotAuthorized").en).toMatch(/stays on this device/);
+    expect(text("sync.problem.aiNotAuthorized").en).toMatch(/Sync now/);
+    expect(text("sync.problem.aiNotAuthorized").ar).toMatch(/مزامنة الآن/);
   });
 });

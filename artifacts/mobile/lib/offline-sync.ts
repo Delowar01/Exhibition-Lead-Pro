@@ -267,6 +267,9 @@ function conflictFrom(err: unknown): QueueConflict | null {
  * How the engine treats what an attempt threw (see SyncFailure):
  *   • no answer, expired session, rate limit → STOP the run; items keep waiting;
  *   • AI unavailable for every card           → this and the remaining scans wait;
+ *   • AI not enabled for the company (restricted acceptance mode) → failed, NOT
+ *     retried by itself: the photo stays on the device until the user asks
+ *     ("Sync now" tries all of them again) — automatic runs never re-send it;
  *   • an existing matching contact            → conflict for the user to decide;
  *   • the image, the plan or a permission refuses this item → failed, retried
  *     only when the user asks (repeating it unasked could never succeed);
@@ -299,6 +302,11 @@ export function classifySyncFailure(err: unknown, item: QueueItem): SyncFailure 
     case "server":
     case "unknown":
       return { action: "fail", kind: failure.kind, retryable: true, uncertain: true };
+    case "ai_not_authorized":
+      // Lifting the restriction is a platform decision that can take days: repeating
+      // the request unasked could never succeed and only adds traffic. An account-wide
+      // refusal (offline-queue-model ACCOUNT_WIDE_REFUSALS): one "Sync now" retries all.
+      return { action: "fail", kind: failure.kind, retryable: false };
     default:
       if (isAiWideFailure(failure.kind)) {
         return item.kind === "scan" ? { action: "defer-scans", kind: failure.kind } : { action: "fail", kind: failure.kind, retryable: true };

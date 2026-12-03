@@ -1393,7 +1393,7 @@
       "duplicateMaybeSaved": "{{name}} is already in your contacts. An earlier attempt to send this entry lost its connection, so it may be that very contact — open it to check before you decide.",
       "duplicateUnnamed": "a matching contact",
       "aiDisabled": "AI features are turned off for your organization. This photo waits until they are enabled.",
-      "aiNotAuthorized": "AI is not enabled for your organization yet. This photo waits until it is.",
+      "aiNotAuthorized": "AI is not enabled for your organization yet. This photo stays on this device; once AI is enabled, tap Sync now.",
       "aiNotConfigured": "AI card scanning isn't set up for this environment. This photo waits; contact your administrator.",
       "aiUnavailable": "AI card scanning is temporarily unavailable. This photo waits and is tried again later.",
       "aiBudget": "Your organization's monthly AI budget is used up. This photo waits until the budget is raised or renewed.",
