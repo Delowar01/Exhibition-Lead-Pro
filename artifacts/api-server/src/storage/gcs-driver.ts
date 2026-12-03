@@ -29,9 +29,9 @@
 // precondition `ifGenerationMatch: 0` is the sole numeric value in this file.
 // =============================================================================
 import { randomBytes, randomUUID } from "node:crypto";
-import { PassThrough, type Readable } from "node:stream";
+import { PassThrough, Transform, type Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { Storage, type File, type StorageOptions } from "@google-cloud/storage";
+import { CRC32C, Storage, type File, type StorageOptions } from "@google-cloud/storage";
 import { StorageError, readAll, type DeleteOptions, type GetOptions, type ObjectHead, type ObjectStream, type PutOptions, type PutResult, type StorageDriver } from "./contract.js";
 import { HashingLimiter, assertBeforeDeadline, mapAbort, putSignal, toReadable, verifyExpected } from "./hashing.js";
 import { assertValidStorageKey, healthKey } from "./keys.js";
@@ -76,6 +76,12 @@ function generationOf(metadata: unknown): string | null {
   return null;
 }
 
+/** The provider's crc32c of a stored object (base64, as the JSON API reports it), or null when none is reported. */
+function crc32cOf(metadata: unknown): string | null {
+  const c = (metadata as { crc32c?: unknown } | null | undefined)?.crc32c;
+  return typeof c === "string" && c.length > 0 ? c : null;
+}
+
 /** B25 Correction 9 — read-stream re-open budget (attempts in total) and the linear delay between attempts. */
 const READ_ATTEMPTS = 3;
 const READ_RETRY_DELAY_MS = 200;
@@ -90,6 +96,9 @@ function isTransientReadError(err: unknown): boolean {
 
 export function mapGcsError(err: unknown): StorageError {
   if (err instanceof StorageError) return err;
+  // The SDK's end-of-download validation (crc32c / md5 against the provider's x-goog-hash) failed: the bytes
+  // received are not the stored object. An integrity failure, not an outage — never reported as retryable.
+  if ((err as { code?: unknown } | null)?.code === "CONTENT_DOWNLOAD_MISMATCH") return new StorageError("STORAGE_INTEGRITY", undefined, err, "PROVIDER_CHECKSUM_MISMATCH");
   const status = gcsStatus(err);
   if (status === 404) return new StorageError("STORAGE_NOT_FOUND", undefined, err);
   return new StorageError("STORAGE_UNAVAILABLE", undefined, err);
@@ -165,11 +174,23 @@ export class GcsStorageDriver implements StorageDriver {
     assertBeforeDeadline(opts.publishDeadline);
     const signal = putSignal(opts.timeoutMs);
     const customMetadata = opts.owner ? { [OWNER_METADATA_KEY]: opts.owner } : undefined;
+    // Upload integrity is checked HERE, not by the SDK (`validation: false`): on a checksum mismatch the SDK's own
+    // validation deletes the object through a File that carries no generation — a bare delete, which no code path
+    // may issue (Correction 6). The driver computes the crc32c of exactly the bytes it sends and compares it with
+    // the provider's crc32c of the stored object; a mismatch removes this write's own generation only.
+    const crc = new CRC32C();
+    const crcTap = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        crc.update(chunk);
+        cb(null, chunk);
+      },
+    });
     try {
       await pipeline(
         toReadable(source),
         limiter,
-        f.createWriteStream({ contentType: opts.contentType, resumable: false, metadata: { cacheControl: "private, max-age=0", ...(customMetadata ? { metadata: customMetadata } : {}) }, ...(preconditionOpts ? { preconditionOpts } : {}) }),
+        crcTap,
+        f.createWriteStream({ contentType: opts.contentType, resumable: false, validation: false, metadata: { cacheControl: "private, max-age=0", ...(customMetadata ? { metadata: customMetadata } : {}) }, ...(preconditionOpts ? { preconditionOpts } : {}) }),
         signal ? { signal } : {},
       );
     } catch (err) {
@@ -183,9 +204,18 @@ export class GcsStorageDriver implements StorageDriver {
     // as a completed copy, nothing is deleted, and the owning inventory row
     // (publication-uncertain since before the request) keeps the location
     // discoverable for the sweep's marker + generation cleanup.
-    const generation = generationOf(f.metadata) ?? (await this.proveWrittenGeneration(key, opts.owner));
+    let generation = generationOf(f.metadata);
+    // The stored object's checksum comes from the same provider record that proved the generation: the upload
+    // response, or the HEAD that recovered the generation.
+    let storedCrc32c = generation ? crc32cOf(f.metadata) : null;
+    if (!generation) ({ generation, crc32c: storedCrc32c } = await this.proveWrittenObject(key, opts.owner));
     const result: PutResult = { sizeBytes: limiter.size, sha256: limiter.sha256, generation };
     try {
+      // Fail closed, like the SDK's own validation did: a write whose stored checksum is not reported is UNPROVEN
+      // (the provider reports a crc32c for every object it stores), and a reported checksum must match the crc32c
+      // of exactly the bytes sent. Either way only this write's own, proven generation is removed below.
+      if (storedCrc32c === null) throw new StorageError("STORAGE_INTEGRITY", "the provider reported no checksum for the stored object", undefined, "UPLOAD_CHECKSUM_UNPROVEN");
+      if (storedCrc32c !== crc.toString()) throw new StorageError("STORAGE_INTEGRITY", "the stored object's checksum disagrees with the bytes sent", undefined, "UPLOAD_CHECKSUM_MISMATCH");
       verifyExpected(result, opts);
     } catch (err) {
       // Our own generation only — never a bare delete.
@@ -195,8 +225,8 @@ export class GcsStorageDriver implements StorageDriver {
     return result;
   }
 
-  /** HEAD after a write whose stream reported no generation: the object must exist, carry the expected marker and report a generation. */
-  private async proveWrittenGeneration(key: string, expectedOwner: string | undefined): Promise<string> {
+  /** HEAD after a write whose stream reported no generation: the object must exist, carry the expected marker and report a generation (its crc32c is returned with it). */
+  private async proveWrittenObject(key: string, expectedOwner: string | undefined): Promise<{ generation: string; crc32c: string | null }> {
     let timer: NodeJS.Timeout | undefined;
     let head: ObjectHead | null;
     try {
@@ -212,7 +242,7 @@ export class GcsStorageDriver implements StorageDriver {
     if (!head) throw new StorageError("STORAGE_UNAVAILABLE", "written object is not observable", undefined, "GENERATION_UNPROVEN");
     if (expectedOwner !== undefined && head.owner !== expectedOwner) throw new StorageError("STORAGE_UNAVAILABLE", "written object does not carry this write's ownership marker", undefined, "OWNERSHIP_UNPROVEN");
     if (!head.generation) throw new StorageError("STORAGE_UNAVAILABLE", "provider reported no generation for the written object", undefined, "GENERATION_UNPROVEN");
-    return head.generation;
+    return { generation: head.generation, crc32c: head.crc32c ?? null };
   }
 
   async getStream(key: string, opts: GetOptions = {}): Promise<ObjectStream> {
@@ -220,6 +250,17 @@ export class GcsStorageDriver implements StorageDriver {
     if (!head) throw new StorageError("STORAGE_NOT_FOUND");
     if (opts.maxBytes !== undefined && head.sizeBytes !== null && head.sizeBytes > opts.maxBytes) throw new StorageError("STORAGE_TOO_LARGE");
     const out = new PassThrough();
+    // The returned stream can fail BEFORE its consumer has attached: FsStorageDriver.put (the migration copy)
+    // awaits its directory and temp-file system calls, routes/files.ts awaits its file-name lookup, between
+    // getStream() and their pipeline(). Until then the only 'error' listener on `out` is the internal one of
+    // rs.pipe(out), which unpipes and RE-EMITS an error no one else listens to — an uncaught exception that
+    // terminates the process (an SDK end-of-download checksum failure, CONTENT_DOWNLOAD_MISMATCH, on an object
+    // small enough to arrive in full meanwhile is enough). The error is never lost: `out` is destroyed with it
+    // (out.errored) and every consumer — pipeline(), finished(), async iteration — receives it whenever it
+    // attaches; this listener only keeps it from becoming the process's. It changes nothing else: no end, no
+    // destroy, no re-open timing. A failed validation never ends `out` (the SDK ends its stream only after the
+    // validation passed), so nothing downstream can publish or complete a corrupted download.
+    out.on("error", () => undefined);
     let emitted = 0;
     let attempt = 0;
     let stopRequested = false;
@@ -291,7 +332,7 @@ export class GcsStorageDriver implements StorageDriver {
       const size = meta.size === undefined ? null : Number(meta.size);
       const custom = (meta as { metadata?: Record<string, unknown> }).metadata;
       const owner = custom && typeof custom[OWNER_METADATA_KEY] === "string" ? (custom[OWNER_METADATA_KEY] as string) : null;
-      return { sizeBytes: Number.isFinite(size as number) ? (size as number) : null, contentType: (meta.contentType as string | undefined) ?? null, generation: generationOf(meta), owner };
+      return { sizeBytes: Number.isFinite(size as number) ? (size as number) : null, contentType: (meta.contentType as string | undefined) ?? null, generation: generationOf(meta), owner, crc32c: crc32cOf(meta) };
     } catch (err) {
       if (gcsStatus(err) === 404) return null;
       throw mapGcsError(err);

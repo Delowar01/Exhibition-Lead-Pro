@@ -234,6 +234,10 @@ function readOriginal(value: unknown): ExtractedCardOriginal {
 }
 
 // Central execution seam for all JSON-returning AI features (Batch 6 pipeline):
+//   0. Restricted acceptance mode (Platform Owner policy): while it is on, a request of
+//      a company that is not on the AI allow-list — or of no company — is refused
+//      (403 AI_TENANT_NOT_AUTHORIZED) before anything below: nothing is rate-counted,
+//      resolved, reused, reserved, called (primary or fallback) or recorded
 //   1. AI rate limit (single policy source; denied requests never touch a provider)
 //   2. Tenant gates (enabled/feature flag), then the provider(s) for the request under
 //      the Platform Owner's AI provider policy: one provider, plus the other as the
@@ -294,6 +298,12 @@ async function callJsonWithMeta(opts: {
     if (opts.ctx) opts.ctx.served = { provider: meta.provider, model: meta.model };
     return meta;
   };
+
+  // 0. Who may use AI at all: restricted acceptance mode. The first gate, for every
+  // feature and every provider, so a refused company never reaches the rate limiter,
+  // the duplicate cache, a budget reservation, a spending limit, a provider or the
+  // fallback, and no ledger row is written for it.
+  await platformAi.assertTenantAuthorized(opts.ctx?.companyId, opts.feature);
 
   // 1. AI-specific rate limit — before any tenant gate or provider work.
   const denial = checkAiRateLimit({
@@ -474,10 +484,12 @@ export function aiUnavailableError(err: unknown): AppError | null {
 /** The capture sentence for an AI refusal that says nothing about capture on its own. */
 export const CAPTURE_STILL_WORKS = "You can still add contacts manually, by QR code or by NFC.";
 
-// A platform-limit refusal reaches every AI feature with a neutral message; on the
-// capture paths the user is also told what still works.
+// A platform-limit refusal, and the refusal of a company that is not (yet) on the AI
+// allow-list, reach every AI feature with a neutral message; on the capture paths the
+// user is also told what still works.
+const CAPTURE_HINTED = new Set<string | undefined>([platformAi.AI_PLATFORM_LIMIT_REACHED, platformAi.AI_TENANT_NOT_AUTHORIZED]);
 export function withCaptureHint(err: AppError): AppError {
-  if (err.code !== platformAi.AI_PLATFORM_LIMIT_REACHED || err.message.includes(CAPTURE_STILL_WORKS)) return err;
+  if (!CAPTURE_HINTED.has(err.code) || err.message.includes(CAPTURE_STILL_WORKS)) return err;
   return new AppError(err.statusCode, `${err.message} ${CAPTURE_STILL_WORKS}`, { code: err.code, details: err.details });
 }
 
@@ -1399,6 +1411,13 @@ export async function phraseAssistantAnswer(context: string, appLanguage: AppLan
 }
 
 export function logAiError(context: string, err: unknown): void {
+  // A company outside the AI allow-list is not a failure: the seam has already logged
+  // the refusal (WARN, at most once per company per minute); the feature skipped its AI
+  // step. Kept at debug so a batch for such a company cannot flood the log.
+  if (err instanceof AppError && err.code === platformAi.AI_TENANT_NOT_AUTHORIZED) {
+    logger.debug({ context, code: err.code }, "AI step skipped: AI is not enabled for this company (restricted acceptance mode)");
+    return;
+  }
   logger.error({ err, context }, "AI request failed");
 }
 

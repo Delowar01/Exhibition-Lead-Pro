@@ -2,7 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import type { Contact } from "@workspace/api-client-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { ContactCardImage } from "./ContactCardImage";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -159,9 +160,7 @@ export default function ContactHero({
               collapsed ? "h-11 w-11 rounded-lg" : "h-20 w-20 sm:h-28 sm:w-28 rounded-xl",
             )}
           >
-            {contact.cardImageUrl && (
-              <AvatarImage src={contact.cardImageUrl} alt="" className="object-cover" />
-            )}
+            <ContactCardImage cardImageUrl={contact.cardImageUrl} className="object-cover" />
             <AvatarFallback
               className={cn(
                 "bg-primary-soft text-primary font-semibold rounded-none",

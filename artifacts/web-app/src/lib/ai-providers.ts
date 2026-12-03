@@ -274,3 +274,64 @@ export function describeSaveFailure(err: unknown): SaveFailure {
   }
   return { kind: "other", message: err instanceof Error && err.message ? err.message : "The settings could not be saved." };
 }
+
+// ── Restricted acceptance mode (a document of its own, saved on its own) ─────────────────
+
+/** A company on the AI allow-list. */
+export interface AllowedCompanyDraft {
+  companyId: number;
+  companyName: string | null;
+}
+
+/** The restriction as edited on the page: the mode and the allow-list. */
+export interface AccessDraft {
+  acceptanceRestricted: boolean;
+  allowed: AllowedCompanyDraft[];
+}
+
+export function accessDraftFromStatus(status: PlatformAiProviders): AccessDraft {
+  return {
+    acceptanceRestricted: status.policy.acceptanceRestricted,
+    allowed: status.policy.allowedCompanies.map((c) => ({ companyId: c.companyId, companyName: c.companyName })),
+  };
+}
+
+/** The body of PUT /platform/ai/acceptance-restriction: the mode, the company ids (names are only for reading) and the version it was read at. */
+export function accessBody(draft: AccessDraft, expectedVersion: number, confirm = false) {
+  return {
+    acceptanceRestricted: draft.acceptanceRestricted,
+    allowedCompanyIds: draft.allowed.map((c) => c.companyId),
+    expectedVersion,
+    ...(confirm ? { confirm: true } : {}),
+  };
+}
+
+/** True when saving the restriction would change something (or repair a damaged stored value). */
+export function isAccessDirty(draft: AccessDraft, status: PlatformAiProviders): boolean {
+  if (status.restriction.damaged) return true;
+  const saved = accessDraftFromStatus(status);
+  return draft.acceptanceRestricted !== saved.acceptanceRestricted || JSON.stringify(draft.allowed.map((c) => c.companyId)) !== JSON.stringify(saved.allowed.map((c) => c.companyId));
+}
+
+/**
+ * Who may use AI under restricted acceptance mode as set: everyone (the mode is off), only
+ * the companies on the allow-list, or nobody (the mode is on and the list is empty).
+ */
+export function accessSummary(access: { acceptanceRestricted: boolean; allowedCount: number }): { tone: Tone; title: string; detail: string } {
+  if (!access.acceptanceRestricted) {
+    return { tone: "neutral", title: "Every company may use AI", detail: "Restricted acceptance mode is off: every company is served by the enabled providers." };
+  }
+  const n = access.allowedCount;
+  if (n === 0) {
+    return {
+      tone: "warning",
+      title: "AI is closed to every company",
+      detail: "Restricted acceptance mode is on and the allow-list is empty: every company is told that AI is not enabled for it yet. Manual, QR and NFC capture keep working.",
+    };
+  }
+  return {
+    tone: "info",
+    title: `AI serves only ${n} ${n === 1 ? "company" : "companies"}`,
+    detail: "Restricted acceptance mode is on: only the companies on the allow-list are served. Every other company is told that AI is not enabled for it yet; manual, QR and NFC capture keep working.",
+  };
+}

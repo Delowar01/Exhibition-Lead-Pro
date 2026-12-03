@@ -19,7 +19,7 @@ import { FONT } from "@/components/ui";
 import { useSettings } from "@/contexts/SettingsContext";
 import { useColors } from "@/hooks/useColors";
 import { useLocale } from "@/hooks/useLocale";
-import { aiReadinessFromHealth } from "@/lib/ai-readiness";
+import { aiReadinessFromHealth, aiReadinessNoticeKey, aiReadinessTitleKey } from "@/lib/ai-readiness";
 import { captureEventDecision } from "@/lib/settings-model";
 import { RADIUS, SPACING, TOUCH_TARGET } from "@/constants/tokens";
 
@@ -182,22 +182,25 @@ export default function CaptureScreen() {
               {activeEventId ? t("capture.eventTagged") : noEventAcknowledged ? t("capture.noEventAcknowledgedHint") : t("capture.eventSelectHint")}
             </Text>
           </View>
-          <Feather name="chevron-right" size={20} color={colors.mutedForeground} />
+          <Feather name="chevron-right" directional size={20} color={colors.mutedForeground} />
         </Pressable>
 
-        {/* MOBILE-R1 — AI readiness notice (server-reported; manual / QR / NFC capture stay available) */}
-        {aiReadiness === "unconfigured" ? (
+        {/* MOBILE-R1 — AI readiness notice (server-reported; manual / QR / NFC capture stay available).
+            "not_authorized" (AI not enabled for this organization yet) is a calm notice, not a warning. */}
+        {aiReadinessNoticeKey(aiReadiness) ? (
           <View
             accessibilityRole="alert"
             style={[
               styles.readinessCard,
-              { backgroundColor: colors.warning + "14", borderColor: colors.warning + "66", borderRadius: RADIUS.lg, flexDirection: isRTL ? "row-reverse" : "row" },
+              aiReadiness === "not_authorized"
+                ? { backgroundColor: colors.muted, borderColor: colors.border, borderRadius: RADIUS.lg, flexDirection: isRTL ? "row-reverse" : "row" }
+                : { backgroundColor: colors.warning + "14", borderColor: colors.warning + "66", borderRadius: RADIUS.lg, flexDirection: isRTL ? "row-reverse" : "row" },
             ]}
           >
-            <Feather name="alert-triangle" size={20} color={colors.warning} />
+            <Feather name={aiReadiness === "not_authorized" ? "info" : "alert-triangle"} size={20} color={aiReadiness === "not_authorized" ? colors.mutedForeground : colors.warning} />
             <View style={{ flex: 1 }}>
-              <Text style={[styles.readinessTitle, { color: colors.foreground, textAlign }]}>{t("capture.aiNotConfiguredTitle")}</Text>
-              <Text style={[styles.readinessBody, { color: colors.mutedForeground, textAlign }]}>{t("capture.aiNotConfiguredBody")}</Text>
+              <Text style={[styles.readinessTitle, { color: colors.foreground, textAlign }]}>{t(aiReadinessTitleKey(aiReadiness) ?? "capture.aiNotConfiguredTitle")}</Text>
+              <Text style={[styles.readinessBody, { color: colors.mutedForeground, textAlign }]}>{t(aiReadinessNoticeKey(aiReadiness) ?? "capture.aiNotConfiguredBody")}</Text>
               <Pressable
                 onPress={() => aiHealth.refetch()}
                 disabled={aiHealth.isFetching}

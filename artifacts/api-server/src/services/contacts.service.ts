@@ -6,6 +6,7 @@ import { scoreLead, enrichContact as aiEnrichContact, logAiError } from "../lib/
 import { notifyUser } from "../lib/push.js";
 import * as contactsRepo from "../repositories/contacts.repository.js";
 import * as scansRepo from "../repositories/scans.repository.js";
+import { parseCardImageUrl } from "../lib/card-image-ref.js";
 import * as leadsRepo from "../repositories/leads.repository.js";
 import type { ContactRow } from "../repositories/contacts.repository.js";
 import * as mergeHistoryRepo from "../repositories/merge_history.repository.js";
@@ -45,9 +46,37 @@ function parseTags(tags: string | null): string[] {
   try { return JSON.parse(tags); } catch { return []; }
 }
 
-function formatContact(c: ContactRow, eventName?: string | null, assignedToName?: string | null, organizationName?: string | null) {
+/**
+ * Which card image a contact may be RETURNED with. Every contact response is
+ * built through {@link formatContact}, which takes one of these. Clients request
+ * the value with the session token, so a stored value is returned only when it
+ * is the relative image path of a live scan of the contact's OWN tenant, or an
+ * allowed inline image (lib/card-image-ref.ts); anything else — e.g. a value
+ * written before the write-side check — is returned as null. Rows are never
+ * rewritten: the stored value stays as it is.
+ */
+type CardImageGate = (c: Pick<ContactRow, "companyId" | "cardImageUrl">) => string | null;
+
+/** One query for a whole set of contacts (the scans they name). */
+async function cardImageGate(rows: ReadonlyArray<Pick<ContactRow, "cardImageUrl">>): Promise<CardImageGate> {
+  const scanIds = new Set<number>();
+  for (const c of rows) {
+    const ref = parseCardImageUrl(c.cardImageUrl);
+    if (ref !== null && ref !== "invalid" && ref.kind === "scan") scanIds.add(ref.scanId);
+  }
+  const scanCompany = await scansRepo.liveScanCompanies([...scanIds]);
+  return (c) => {
+    const ref = parseCardImageUrl(c.cardImageUrl);
+    if (ref === null || ref === "invalid" || typeof c.cardImageUrl !== "string") return null;
+    if (ref.kind === "data") return c.cardImageUrl;
+    return scanCompany.get(ref.scanId) === c.companyId ? c.cardImageUrl : null;
+  };
+}
+
+function formatContact(c: ContactRow, cardImage: CardImageGate, eventName?: string | null, assignedToName?: string | null, organizationName?: string | null) {
   return {
     ...c,
+    cardImageUrl: cardImage(c),
     fullName: c.fullName ?? ([c.firstName, c.lastName].filter(Boolean).join(" ") || null),
     tags: parseTags(c.tags),
     talkingPoints: parseTags(c.talkingPoints),
@@ -55,6 +84,11 @@ function formatContact(c: ContactRow, eventName?: string | null, assignedToName?
     assignedToName: assignedToName ?? null,
     organizationName: organizationName ?? null,
   };
+}
+
+/** One contact in the standard response shape (its card image checked). */
+async function formatOne(c: ContactRow, eventName?: string | null, assignedToName?: string | null, organizationName?: string | null) {
+  return formatContact(c, await cardImageGate([c]), eventName, assignedToName, organizationName);
 }
 
 async function namesFor(c: ContactRow) {
@@ -105,10 +139,11 @@ export async function listContacts(user: AuthUser, params: ListContactsParams) {
   const eventIds = [...new Set(rows.map((c) => c.eventId).filter((v): v is number => v != null))];
   const userIds = [...new Set(rows.map((c) => c.assignedToId).filter((v): v is number => v != null))];
   const orgIds = [...new Set(rows.map((c) => c.organizationId).filter((v): v is number => v != null))];
-  const [events, users, orgNameById] = await Promise.all([
+  const [events, users, orgNameById, cardImage] = await Promise.all([
     contactsRepo.eventNamesByIds(eventIds),
     contactsRepo.usersByIds(userIds),
     orgRepo.namesByIds(orgIds),
+    cardImageGate(rows),
   ]);
   const eventNameById = new Map(events.map((e) => [e.id, e.name]));
   const userNameById = new Map(users.map((u) => [u.id, u.name]));
@@ -116,6 +151,7 @@ export async function listContacts(user: AuthUser, params: ListContactsParams) {
   const enriched = rows.map((c) =>
     formatContact(
       c,
+      cardImage,
       c.eventId != null ? eventNameById.get(c.eventId) : null,
       c.assignedToId != null ? userNameById.get(c.assignedToId) : null,
       c.organizationId != null ? orgNameById.get(c.organizationId) : null,
@@ -132,12 +168,13 @@ export async function enrichContactRows(rows: ContactRow[]): Promise<ReturnType<
   const eventIds = [...new Set(rows.map((c) => c.eventId).filter((v): v is number => v != null))];
   const userIds = [...new Set(rows.map((c) => c.assignedToId).filter((v): v is number => v != null))];
   const orgIds = [...new Set(rows.map((c) => c.organizationId).filter((v): v is number => v != null))];
-  const [events, users, orgNameById] = await Promise.all([contactsRepo.eventNamesByIds(eventIds), contactsRepo.usersByIds(userIds), orgRepo.namesByIds(orgIds)]);
+  const [events, users, orgNameById, cardImage] = await Promise.all([contactsRepo.eventNamesByIds(eventIds), contactsRepo.usersByIds(userIds), orgRepo.namesByIds(orgIds), cardImageGate(rows)]);
   const eventNameById = new Map(events.map((e) => [e.id, e.name]));
   const userNameById = new Map(users.map((u) => [u.id, u.name]));
   return rows.map((c) =>
     formatContact(
       c,
+      cardImage,
       c.eventId != null ? eventNameById.get(c.eventId) : null,
       c.assignedToId != null ? userNameById.get(c.assignedToId) : null,
       c.organizationId != null ? orgNameById.get(c.organizationId) : null,
@@ -192,9 +229,28 @@ export type CreateContactResult =
       previousEvents: string[];
       interactionCount: number;
       lastInteractionDate: string | null;
+    } }
+  | { status: 409; body: {
+      code: "scan_already_saved";
+      message: string;
+      contact: ReturnType<typeof formatContact>;
     } };
 
-export async function createContact(user: AuthUser, input: CreateContactInput) {
+/**
+ * May this value be stored as the card image of a contact of `companyId`?
+ * Only `/api/scans/<id>/image` of a scan of that same tenant, or an inline
+ * `data:image/(png|jpeg|webp);base64,…` image (see lib/card-image-ref.ts).
+ * null / undefined (nothing to store) is acceptable.
+ */
+async function cardImageUrlAcceptable(user: AuthUser, companyId: number, value: unknown): Promise<boolean> {
+  const ref = parseCardImageUrl(value);
+  if (ref === "invalid") return false;
+  if (ref?.kind !== "scan") return true;
+  const scan = await scansRepo.findById(user, ref.scanId);
+  return !!scan && scan.companyId === companyId;
+}
+
+export async function createContact(user: AuthUser, input: CreateContactInput): Promise<CreateContactResult> {
   const companyId = user.companyId ?? null;
   if (!companyId) throw new AppError(400, "No company context");
   const { firstName, lastName, jobTitle, contactCompany, email, mobile, officePhone, website, country, address, city, postalCode, latitude, longitude, gpsAccuracy, linkedin, notes, tags, status, followUpDate, followUpTime, eventId, assignedToId, organizationId, cardImageUrl, source, scanId, dedupeResolution, matchedContactId } = input;
@@ -207,6 +263,9 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
   // (target-company-scoped), NOT refAccessible (caller-scoped), so a multi-company
   // caller cannot point this contact at another tenant's organization.
   if (organizationId != null && !(await refInCompany("organizations", companyId, organizationId))) throw new AppError(400, "Invalid organizationId");
+  // The card image is requested by clients with the session token: only the
+  // tenant's own scan image or an inline image is ever stored (lib/card-image-ref.ts).
+  if (!(await cardImageUrlAcceptable(user, companyId, cardImageUrl))) throw new AppError(400, "Invalid cardImageUrl");
   const fullName = [firstName, lastName].filter(Boolean).join(" ") || null;
   const { arabicName } = input;
 
@@ -215,6 +274,28 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
   if (scanId != null) {
     scanRow = await scansRepo.findById(user, scanId);
     if (!scanRow || scanRow.companyId !== companyId) throw new AppError(400, "Invalid scanId");
+  }
+  // A card is saved once: when its scan already names a live contact of this
+  // tenant (an earlier save whose answer was lost, another device, a second
+  // tap), nothing is created and the scan is not re-linked — 409 with that
+  // contact. Recording the capture on that very contact again is allowed (it
+  // changes nothing). Checked here, and again under the scan's row lock inside
+  // the create transaction (two saves arriving at the same time).
+  const scanAlreadySaved = async (linkedId: number): Promise<CreateContactResult | null> => {
+    const linked = await contactsRepo.findById(user, linkedId);
+    if (!linked || linked.companyId !== companyId) return null;
+    return {
+      status: 409,
+      body: {
+        code: "scan_already_saved",
+        message: `This card is already saved as ${linked.fullName ?? "a contact"}.`,
+        contact: await formatOne(linked),
+      },
+    };
+  };
+  if (scanRow && scanRow.contactId != null && !(dedupeResolution === "add_interaction" && matchedContactId === scanRow.contactId)) {
+    const saved = await scanAlreadySaved(scanRow.contactId);
+    if (saved) return saved;
   }
   // Context fields for the permanent interaction record: prefer values already
   // persisted on the scan at capture time, fall back to the create payload.
@@ -240,7 +321,7 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
           body: {
             code: "existing_contact_found",
             message: `${existing.fullName ?? "This contact"} already exists in your contacts.`,
-            contact: formatContact(existing),
+            contact: await formatOne(existing),
             matches,
             previousEvents: summary.eventNames,
             interactionCount: summary.count,
@@ -262,7 +343,7 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
     } else {
       await scansRepo.insert({ companyId, userId: user.id, contactId: existing.id, status: "completed", imageUrl: null, extractedData: null, captureSource: source ?? "manual", extractionMethod: "manual", ...interactionExtra });
     }
-    return { status: 201, body: formatContact(existing) };
+    return { status: 201, body: await formatOne(existing) };
   }
 
   // AI lead qualification is deferred to a background task (see below) so the
@@ -274,13 +355,28 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
   // run commit in ONE transaction (or roll back together); the queue jobs are
   // enqueued only after the commit. The interaction record, status history and
   // background scoring below stay best-effort side effects, as before.
-  const { contact, runs } = await db.transaction(async (tx) => {
+  const created = await db.transaction(async (tx) => {
     // Batch 20: plan limit check under the tenant+resource lock, in the same transaction.
     await assertCapacity(tx, companyId, "contacts", 1);
+    // The originating scan is locked for the rest of this transaction: a second
+    // save of the same card waits here, then finds the link this one commits.
+    if (scanRow) {
+      const lock = await scansRepo.lockScanForContact(tx, user, companyId, scanRow.id);
+      if (!lock) throw new AppError(400, "Invalid scanId");
+      if (lock.liveContactId !== null) return { alreadySavedAs: lock.liveContactId } as const;
+    }
     const contact = await contactsRepo.insert({ companyId, firstName, lastName, fullName, arabicName: arabicName ?? null, jobTitle, contactCompany, email, mobile, officePhone, website, country, address, city: city ?? null, postalCode: postalCode ?? null, latitude: latitude ?? null, longitude: longitude ?? null, gpsAccuracy: gpsAccuracy ?? null, linkedin, notes, tags: JSON.stringify(tags ?? []), status: status ?? "new", leadScore: null, leadTemperature: null, aiReasoning: null, followUpDate: followUpDate ?? null, followUpTime: followUpTime ?? null, eventId: eventId ?? null, assignedToId: assignedToId ?? null, organizationId: organizationId ?? null, cardImageUrl: cardImageUrl ?? null, source: source ?? null }, tx);
     const runs = await persistWorkflowRuns([contactCreatedEvent(contact, user.id)], tx);
-    return { contact, runs };
+    // Linked in the same transaction, so the link commits together with the contact.
+    if (scanRow) await scansRepo.linkScanToContact(companyId, scanRow.id, contact.id, interactionExtra, tx);
+    return { contact, runs, alreadySavedAs: null };
   });
+  if (created.alreadySavedAs !== null) {
+    const saved = await scanAlreadySaved(created.alreadySavedAs);
+    if (saved) return saved;
+    throw new AppError(409, "This card is already saved as a contact");
+  }
+  const { contact, runs } = created;
   await enqueueWorkflowRuns(runs);
   // Record the initial lead status in the append-only history.
   void contactsRepo.insertStatusHistory({ companyId, contactId: contact.id, fromStatus: null, toStatus: contact.status, comment: null, changedById: user.id }).catch(() => {});
@@ -288,12 +384,11 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
   // NOTE (interaction model): scan-time auto-linking as a duplicate was removed —
   // duplicates are now handled BEFORE creation via the human-in-the-loop 409 flow
   // above. Every created contact gets a permanent interaction record: either the
-  // originating scan is linked, or a synthetic "manual" interaction is inserted.
+  // originating scan was linked inside the create transaction, or a synthetic
+  // "manual" interaction is inserted here.
   const finalContact = contact;
   try {
-    if (scanRow) {
-      await scansRepo.linkScanToContact(companyId, scanRow.id, contact.id, interactionExtra);
-    } else {
+    if (!scanRow) {
       await scansRepo.insert({ companyId, userId: user.id, contactId: contact.id, status: "completed", imageUrl: null, extractedData: null, captureSource: source ?? "manual", extractionMethod: "manual", ...interactionExtra });
     }
   } catch {
@@ -336,7 +431,7 @@ export async function createContact(user: AuthUser, input: CreateContactInput) {
     })();
   }
 
-  return { status: 201, body: formatContact(finalContact) };
+  return { status: 201, body: await formatOne(finalContact) };
 }
 
 /** Permanent interaction (capture) history for a contact — newest first. */
@@ -670,6 +765,7 @@ export async function listDuplicates(user: AuthUser) {
   if (linked.length > 0) {
     const originalIds = [...new Set(linked.map((c) => c.duplicateOfId).filter((id): id is number => id != null))];
     const originals = await contactsRepo.byIds(originalIds);
+    const cardImage = await cardImageGate([...linked, ...originals]);
     const origMap = new Map(originals.map((o) => [o.id, o]));
     const byOriginal = new Map<number, ContactRow[]>();
     for (const c of linked) {
@@ -688,13 +784,14 @@ export async function listDuplicates(user: AuthUser) {
         matchValue: (orig.fullName ?? [orig.firstName, orig.lastName].filter(Boolean).join(" ")) || `Contact #${origId}`,
         reasons: reasons.length > 0 ? reasons : ["Auto-linked as a duplicate at scan time"],
         score: 100,
-        contacts: members.map((m) => formatContact(m)),
+        contacts: members.map((m) => formatContact(m, cardImage)),
       });
     }
   }
 
   // ── 2. Similarity groups — unlinked contacts only (legacy / still-pending)
   const rows = await contactsRepo.duplicatesUnlinked(user);
+  const cardImage = await cardImageGate(rows);
 
   const byKey = (extract: (c: ContactRow) => string | null) => {
     const map = new Map<string, ContactRow[]>();
@@ -725,7 +822,7 @@ export async function listDuplicates(user: AuthUser) {
       if (seen.has(idKey)) continue;
       seen.add(idKey);
       const { reasons, score } = explainGroup(members);
-      allGroups.push({ matchType, matchValue: key, reasons, score, contacts: members.map((m) => formatContact(m)) });
+      allGroups.push({ matchType, matchValue: key, reasons, score, contacts: members.map((m) => formatContact(m, cardImage)) });
     }
   }
 
@@ -763,7 +860,7 @@ export async function listDuplicates(user: AuthUser) {
         matchValue: normCompany(members[0])!,
         reasons: [`Similar names at the same company (${Math.round(best * 100)}% match)`],
         score: Math.round(60 + best * 20),
-        contacts: members.map((m) => formatContact(m)),
+        contacts: members.map((m) => formatContact(m, cardImage)),
       });
     }
   }
@@ -841,13 +938,22 @@ export async function mergeContacts(
   for (const field of MERGE_BACKFILL_FIELDS) {
     if (!isEmpty(primary[field])) continue;
     for (const d of dups) {
-      if (!isEmpty(d[field])) { updates[field] = d[field]; break; }
+      if (isEmpty(d[field])) continue;
+      // A stored card image of another shape (or of another tenant's scan) is
+      // left where it is, never carried onto the surviving contact.
+      if (field === "cardImageUrl" && !(await cardImageUrlAcceptable(user, primary.companyId, d[field]))) continue;
+      updates[field] = d[field];
+      break;
     }
   }
   // Explicit per-field winning values override the backfill heuristic (the user
   // resolved a conflict in the merge UI). Only allow the known backfill fields.
   for (const [field, value] of Object.entries(body.fieldValues ?? {})) {
-    if (MERGE_OVERRIDABLE_FIELDS.has(field)) updates[field] = value;
+    if (!MERGE_OVERRIDABLE_FIELDS.has(field)) continue;
+    if (field === "cardImageUrl" && !(await cardImageUrlAcceptable(user, primary.companyId, value))) {
+      throw new AppError(400, "Invalid cardImageUrl");
+    }
+    updates[field] = value;
   }
   const tagSet = new Set<string>(parseTags(primary.tags));
   for (const d of dups) for (const t of parseTags(d.tags)) tagSet.add(t);
@@ -874,7 +980,7 @@ export async function mergeContacts(
   );
 
   const { eventName, assignedToName, organizationName } = await namesFor(merged);
-  return formatContact(merged, eventName, assignedToName, organizationName);
+  return formatOne(merged, eventName, assignedToName, organizationName);
 }
 
 // Undo a previously-recorded contact merge: re-create the merged-away duplicates,
@@ -964,13 +1070,20 @@ export async function mergeHistory(user: AuthUser, params: MergeHistoryParams) {
   const nameById = new Map(users.map((u) => [u.id, u.name]));
   const parseIds = (raw: string): number[] => { try { return JSON.parse(raw); } catch { return []; } };
   const parseObj = (raw: string | null): Record<string, unknown> | null => { if (!raw) return null; try { return JSON.parse(raw); } catch { return null; } };
-  const entries = rows.map((r) => ({
+  const choices = rows.map((r) => parseObj(r.fieldChoices));
+  // A recorded card-image choice is returned under the same rule as a contact's
+  // card image (the stored history is not changed).
+  const recorded = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  const cardImage = await cardImageGate(choices.map((c) => ({ cardImageUrl: recorded(c?.cardImageUrl) })));
+  const safeChoices = (c: Record<string, unknown> | null, companyId: number) =>
+    c && "cardImageUrl" in c ? { ...c, cardImageUrl: cardImage({ companyId, cardImageUrl: recorded(c.cardImageUrl) }) } : c;
+  const entries = rows.map((r, i) => ({
     id: r.id,
     companyId: r.companyId,
     entityType: r.entityType,
     primaryId: r.primaryId,
     mergedIds: parseIds(r.mergedIds),
-    fieldChoices: parseObj(r.fieldChoices),
+    fieldChoices: safeChoices(choices[i], r.companyId),
     performedById: r.performedById ?? null,
     performedByName: r.performedById != null ? (nameById.get(r.performedById) ?? null) : null,
     undoneAt: r.undoneAt ? r.undoneAt.toISOString() : null,
@@ -997,7 +1110,7 @@ export async function getContact(user: AuthUser, id: number) {
   const c = await contactsRepo.findById(user, id);
   if (!c) throw new AppError(404, "Contact not found");
   const { eventName, assignedToName, organizationName } = await namesFor(c);
-  return formatContact(c, eventName, assignedToName, organizationName);
+  return formatOne(c, eventName, assignedToName, organizationName);
 }
 
 export interface UpdateContactInput {
@@ -1061,7 +1174,7 @@ export async function updateContact(user: AuthUser, id: number, body: UpdateCont
     void contactsRepo.insertStatusHistory({ companyId: existing.companyId, contactId: id, fromStatus: existing.status, toStatus: status, comment: statusComment ?? null, changedById: user.id }).catch(() => {});
   }
   const { eventName, assignedToName, organizationName } = await namesFor(c);
-  return formatContact(c, eventName, assignedToName, organizationName);
+  return formatOne(c, eventName, assignedToName, organizationName);
 }
 
 // MOBILE-R2 — later event assignment: assign many contacts to an event, move them to
@@ -1158,7 +1271,7 @@ export async function enrichContact(user: AuthUser, id: number) {
   if (!updated) throw new AppError(404, "Contact not found");
 
   const { eventName, assignedToName, organizationName } = await namesFor(updated);
-  return formatContact(updated, eventName, assignedToName, organizationName);
+  return formatOne(updated, eventName, assignedToName, organizationName);
 }
 
 export async function statusHistory(user: AuthUser, id: number) {

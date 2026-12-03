@@ -53,7 +53,10 @@ function status(over: Partial<PlatformAiProviders> = {}): PlatformAiProviders {
         gemini: { enabled: true, model: "gemini-2.5-flash", monthlyLimitMicroUsd: null },
       },
       tenantOverrides: [],
+      acceptanceRestricted: false,
+      allowedCompanies: [],
     },
+    restriction: { version: 0, persisted: false, damaged: false, updatedAt: null, updatedByName: null },
     version: 3,
     persisted: true,
     storage: "ok",
@@ -128,6 +131,8 @@ describe("the form and the policy document", () => {
           gemini: { enabled: true, model: "gemini-2.5-flash", monthlyLimitMicroUsd: null },
         },
         tenantOverrides: [{ companyId: 7, companyName: "Acme", provider: "anthropic", model: null }],
+        acceptanceRestricted: false,
+        allowedCompanies: [],
       },
     });
     const draft = draftFromStatus(s);

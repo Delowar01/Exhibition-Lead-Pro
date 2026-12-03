@@ -346,6 +346,7 @@ import type {
   SavedSearchList,
   SavedSearchUpdate,
   Scan,
+  ScanAlreadySaved,
   ScanInput,
   ScanList,
   ScopedAnalytics,
@@ -391,6 +392,7 @@ import type {
   UnreadCountResponse,
   UpdateAiSettings,
   UpdateNotificationPreferenceInput,
+  UpdatePlatformAiAcceptanceRestriction,
   UpdatePlatformAiProviders,
   User,
   UserDetail,
@@ -4194,7 +4196,7 @@ export const getUpdatePlatformAiProvidersUrl = () => {
 }
 
 /**
- * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT.
+ * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT. Restricted acceptance mode is not part of this document: it has its own endpoint, PUT /platform/ai/acceptance-restriction, and this save never changes it.
 
  * @summary Replace the AI provider policy (audited; takes effect without a deployment)
  */
@@ -4213,7 +4215,7 @@ export const updatePlatformAiProviders = async (updatePlatformAiProviders: Updat
 
 
 
-export const getUpdatePlatformAiProvidersMutationOptions = <TError = ErrorType<ErrorResponse>,
+export const getUpdatePlatformAiProvidersMutationOptions = <TError = ErrorType<ErrorResponse | void>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updatePlatformAiProviders>>, TError,{data: BodyType<UpdatePlatformAiProviders>}, TContext>, request?: SecondParameter<typeof customFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof updatePlatformAiProviders>>, TError,{data: BodyType<UpdatePlatformAiProviders>}, TContext> => {
 
@@ -4242,12 +4244,12 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type UpdatePlatformAiProvidersMutationResult = NonNullable<Awaited<ReturnType<typeof updatePlatformAiProviders>>>
     export type UpdatePlatformAiProvidersMutationBody = BodyType<UpdatePlatformAiProviders>
-    export type UpdatePlatformAiProvidersMutationError = ErrorType<ErrorResponse>
+    export type UpdatePlatformAiProvidersMutationError = ErrorType<ErrorResponse | void>
 
     /**
  * @summary Replace the AI provider policy (audited; takes effect without a deployment)
  */
-export const useUpdatePlatformAiProviders = <TError = ErrorType<ErrorResponse>,
+export const useUpdatePlatformAiProviders = <TError = ErrorType<ErrorResponse | void>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updatePlatformAiProviders>>, TError,{data: BodyType<UpdatePlatformAiProviders>}, TContext>, request?: SecondParameter<typeof customFetch>}
  ): UseMutationResult<
         Awaited<ReturnType<typeof updatePlatformAiProviders>>,
@@ -4256,6 +4258,79 @@ export const useUpdatePlatformAiProviders = <TError = ErrorType<ErrorResponse>,
         TContext
       > => {
       return useMutation(getUpdatePlatformAiProvidersMutationOptions(options));
+    }
+
+export const getUpdatePlatformAiAcceptanceRestrictionUrl = () => {
+
+
+
+
+  return `/api/platform/ai/acceptance-restriction`
+}
+
+/**
+ * Platform owner only. While `acceptanceRestricted` is true, AI serves ONLY the companies in `allowedCompanyIds`: every other AI request (another company, or none) is refused with 403 AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback, and without a ledger row. Stored as a document of its own (its own version, audit action `platform.ai_acceptance_restriction.update`), so a release that predates it never rewrites it. Every change of the mode, and every change of the allow-list while the mode is on, is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`; a change of the list while the mode is off applies to nobody and is saved without one. A stale `expectedVersion` (the `restriction.version` it was read at) is refused with 409 AI_POLICY_VERSION_CONFLICT. A company added to the list must exist (400, POLICY_ALLOWED_COMPANY_UNKNOWN); one listed before and deleted since is dropped. The answer is the same status as GET /platform/ai/providers.
+
+ * @summary Replace restricted acceptance mode — which companies may use AI at all (audited; takes effect without a deployment)
+ */
+export const updatePlatformAiAcceptanceRestriction = async (updatePlatformAiAcceptanceRestriction: UpdatePlatformAiAcceptanceRestriction, options?: RequestInit): Promise<PlatformAiProviders> => {
+
+  return customFetch<PlatformAiProviders>(getUpdatePlatformAiAcceptanceRestrictionUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...options?.headers },
+    body: JSON.stringify(
+      updatePlatformAiAcceptanceRestriction,)
+  }
+);}
+
+
+
+
+export const getUpdatePlatformAiAcceptanceRestrictionMutationOptions = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updatePlatformAiAcceptanceRestriction>>, TError,{data: BodyType<UpdatePlatformAiAcceptanceRestriction>}, TContext>, request?: SecondParameter<typeof customFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof updatePlatformAiAcceptanceRestriction>>, TError,{data: BodyType<UpdatePlatformAiAcceptanceRestriction>}, TContext> => {
+
+const mutationKey = ['updatePlatformAiAcceptanceRestriction'];
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updatePlatformAiAcceptanceRestriction>>, {data: BodyType<UpdatePlatformAiAcceptanceRestriction>}> = (props) => {
+          const {data} = props ?? {};
+
+          return  updatePlatformAiAcceptanceRestriction(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdatePlatformAiAcceptanceRestrictionMutationResult = NonNullable<Awaited<ReturnType<typeof updatePlatformAiAcceptanceRestriction>>>
+    export type UpdatePlatformAiAcceptanceRestrictionMutationBody = BodyType<UpdatePlatformAiAcceptanceRestriction>
+    export type UpdatePlatformAiAcceptanceRestrictionMutationError = ErrorType<ErrorResponse>
+
+    /**
+ * @summary Replace restricted acceptance mode — which companies may use AI at all (audited; takes effect without a deployment)
+ */
+export const useUpdatePlatformAiAcceptanceRestriction = <TError = ErrorType<ErrorResponse>,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updatePlatformAiAcceptanceRestriction>>, TError,{data: BodyType<UpdatePlatformAiAcceptanceRestriction>}, TContext>, request?: SecondParameter<typeof customFetch>}
+ ): UseMutationResult<
+        Awaited<ReturnType<typeof updatePlatformAiAcceptanceRestriction>>,
+        TError,
+        {data: BodyType<UpdatePlatformAiAcceptanceRestriction>},
+        TContext
+      > => {
+      return useMutation(getUpdatePlatformAiAcceptanceRestrictionMutationOptions(options));
     }
 
 export const getPlatformListSubscriptionsUrl = (params?: PlatformListSubscriptionsParams,) => {
@@ -8765,7 +8840,7 @@ export const createContact = async (contactInput: ContactInput, options?: Reques
 
 
 
-export const getCreateContactMutationOptions = <TError = ErrorType<ExistingContactFound>,
+export const getCreateContactMutationOptions = <TError = ErrorType<ExistingContactFound | ScanAlreadySaved>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createContact>>, TError,{data: BodyType<ContactInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
 ): UseMutationOptions<Awaited<ReturnType<typeof createContact>>, TError,{data: BodyType<ContactInput>}, TContext> => {
 
@@ -8794,12 +8869,12 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
     export type CreateContactMutationResult = NonNullable<Awaited<ReturnType<typeof createContact>>>
     export type CreateContactMutationBody = BodyType<ContactInput>
-    export type CreateContactMutationError = ErrorType<ExistingContactFound>
+    export type CreateContactMutationError = ErrorType<ExistingContactFound | ScanAlreadySaved>
 
     /**
  * @summary Create contact
  */
-export const useCreateContact = <TError = ErrorType<ExistingContactFound>,
+export const useCreateContact = <TError = ErrorType<ExistingContactFound | ScanAlreadySaved>,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createContact>>, TError,{data: BodyType<ContactInput>}, TContext>, request?: SecondParameter<typeof customFetch>}
  ): UseMutationResult<
         Awaited<ReturnType<typeof createContact>>,

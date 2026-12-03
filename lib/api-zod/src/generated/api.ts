@@ -1476,8 +1476,20 @@ export const GetPlatformAiProvidersResponse = zod.object({
   "companyName": zod.string().nullable(),
   "provider": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
   "model": zod.string().nullable()
-}))
+})),
+  "acceptanceRestricted": zod.boolean().describe('Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`. Stored apart from the provider policy (see `restriction`); saved through PUT \/platform\/ai\/acceptance-restriction.'),
+  "allowedCompanies": zod.array(zod.object({
+  "companyId": zod.number(),
+  "companyName": zod.string().nullable()
+})).describe('The AI allow-list (applies while `acceptanceRestricted` is true)')
 }),
+  "restriction": zod.object({
+  "version": zod.number().describe('0 while it has never been saved (no restriction applies); send it back as `expectedVersion`'),
+  "persisted": zod.boolean(),
+  "damaged": zod.boolean().describe('true = the stored document could not be read as written; AI is closed for every company until it is saved again'),
+  "updatedAt": zod.coerce.date().nullable(),
+  "updatedByName": zod.string().nullable()
+}).describe('The stored state of restricted acceptance mode (a document of its own)'),
   "version": zod.number().describe('0 while nothing has been saved (the defaults are in effect)'),
   "persisted": zod.boolean(),
   "storage": zod.enum(['ok', 'unavailable']).describe('unavailable = the settings table has not been added to this database; the defaults apply and cannot be changed'),
@@ -1549,7 +1561,7 @@ export const GetPlatformAiProvidersResponse = zod.object({
 
 
 /**
- * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT.
+ * Platform owner only. The body carries the COMPLETE policy and the version it was read at. A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT. Restricted acceptance mode is not part of this document: it has its own endpoint, PUT /platform/ai/acceptance-restriction, and this save never changes it.
 
  * @summary Replace the AI provider policy (audited; takes effect without a deployment)
  */
@@ -1621,8 +1633,152 @@ export const UpdatePlatformAiProvidersResponse = zod.object({
   "companyName": zod.string().nullable(),
   "provider": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
   "model": zod.string().nullable()
-}))
+})),
+  "acceptanceRestricted": zod.boolean().describe('Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`. Stored apart from the provider policy (see `restriction`); saved through PUT \/platform\/ai\/acceptance-restriction.'),
+  "allowedCompanies": zod.array(zod.object({
+  "companyId": zod.number(),
+  "companyName": zod.string().nullable()
+})).describe('The AI allow-list (applies while `acceptanceRestricted` is true)')
 }),
+  "restriction": zod.object({
+  "version": zod.number().describe('0 while it has never been saved (no restriction applies); send it back as `expectedVersion`'),
+  "persisted": zod.boolean(),
+  "damaged": zod.boolean().describe('true = the stored document could not be read as written; AI is closed for every company until it is saved again'),
+  "updatedAt": zod.coerce.date().nullable(),
+  "updatedByName": zod.string().nullable()
+}).describe('The stored state of restricted acceptance mode (a document of its own)'),
+  "version": zod.number().describe('0 while nothing has been saved (the defaults are in effect)'),
+  "persisted": zod.boolean(),
+  "storage": zod.enum(['ok', 'unavailable']).describe('unavailable = the settings table has not been added to this database; the defaults apply and cannot be changed'),
+  "updatedAt": zod.coerce.date().nullable(),
+  "updatedByName": zod.string().nullable(),
+  "simulationAvailable": zod.boolean().describe('true outside production only — deterministic test models may be selected'),
+  "providers": zod.array(zod.object({
+  "provider": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
+  "label": zod.string(),
+  "enabled": zod.boolean(),
+  "model": zod.string(),
+  "credentials": zod.object({
+  "configured": zod.boolean().describe('A key is present on the server (presence only)'),
+  "state": zod.enum(['missing', 'present_unverified', 'verified', 'rejected', 'account_stopped']).describe('missing = no key on the server; present_unverified = a key is present and no call has been made with it since the server started; verified = the provider accepted it on the most recent call; rejected = the provider rejected it; account_stopped = the provider reported a billing problem or that the account\'s spend limit is reached.\n'),
+  "checkedAt": zod.coerce.date().nullable(),
+  "envVar": zod.string().describe('The NAME of the server environment variable that holds the key (never its value)')
+}),
+  "models": zod.array(zod.object({
+  "id": zod.string(),
+  "simulated": zod.boolean().describe('true = a deterministic test model (never offered in production)'),
+  "priced": zod.boolean(),
+  "inputMicroUsdPerMTok": zod.number().nullable().describe('Price of one million input tokens, in micro-USD'),
+  "outputMicroUsdPerMTok": zod.number().nullable().describe('Price of one million output tokens, in micro-USD'),
+  "longContext": zod.object({
+  "aboveInputTokens": zod.number(),
+  "inputMicroUsdPerMTok": zod.number(),
+  "outputMicroUsdPerMTok": zod.number()
+}).nullable().describe('A dearer tier that applies to a request whose input is larger than `aboveInputTokens`')
+})),
+  "month": zod.object({
+  "providerCalls": zod.number().describe('Calls that reached the provider'),
+  "succeeded": zod.number(),
+  "failed": zod.number(),
+  "servedAsFallback": zod.number().describe('Successful calls this provider served after the other provider could not'),
+  "inputTokens": zod.number(),
+  "outputTokens": zod.number(),
+  "costMicroUsd": zod.number().describe('Estimated cost in micro-USD'),
+  "byModel": zod.array(zod.object({
+  "model": zod.string(),
+  "providerCalls": zod.number(),
+  "succeeded": zod.number(),
+  "failed": zod.number(),
+  "inputTokens": zod.number(),
+  "outputTokens": zod.number(),
+  "costMicroUsd": zod.number(),
+  "priced": zod.boolean().describe('false = no price is configured for this model, so its cost is recorded as 0')
+}))
+}).describe('Month to date, all tenants and system calls, from the AI invocation ledger'),
+  "limit": zod.object({
+  "monthlyLimitMicroUsd": zod.number().nullable(),
+  "usedPct": zod.number().nullable(),
+  "state": zod.enum(['none', 'ok', 'approaching', 'reached'])
+})
+})),
+  "effective": zod.object({
+  "provider": zod.string().nullable(),
+  "model": zod.string().nullable(),
+  "fallbackProvider": zod.string().nullable(),
+  "fallbackModel": zod.string().nullable(),
+  "unavailable": zod.union([zod.literal('none_enabled'),zod.literal('none_configured'),zod.literal(null)]).nullable(),
+  "notes": zod.array(zod.string())
+}).describe('What serves a tenant without an override right now'),
+  "period": zod.object({
+  "from": zod.coerce.date(),
+  "resetAt": zod.coerce.date()
+}),
+  "pricingVersion": zod.string()
+})
+
+
+/**
+ * Platform owner only. While `acceptanceRestricted` is true, AI serves ONLY the companies in `allowedCompanyIds`: every other AI request (another company, or none) is refused with 403 AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback, and without a ledger row. Stored as a document of its own (its own version, audit action `platform.ai_acceptance_restriction.update`), so a release that predates it never rewrites it. Every change of the mode, and every change of the allow-list while the mode is on, is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`) until it is sent again with `confirm: true`; a change of the list while the mode is off applies to nobody and is saved without one. A stale `expectedVersion` (the `restriction.version` it was read at) is refused with 409 AI_POLICY_VERSION_CONFLICT. A company added to the list must exist (400, POLICY_ALLOWED_COMPANY_UNKNOWN); one listed before and deleted since is dropped. The answer is the same status as GET /platform/ai/providers.
+
+ * @summary Replace restricted acceptance mode — which companies may use AI at all (audited; takes effect without a deployment)
+ */
+export const updatePlatformAiAcceptanceRestrictionBodyAllowedCompanyIdsItemMax = 2147483647;
+
+export const updatePlatformAiAcceptanceRestrictionBodyAllowedCompanyIdsMax = 200;
+
+export const updatePlatformAiAcceptanceRestrictionBodyExpectedVersionMin = 0;
+
+
+
+export const UpdatePlatformAiAcceptanceRestrictionBody = zod.object({
+  "acceptanceRestricted": zod.boolean().describe('true = AI serves ONLY the companies in `allowedCompanyIds`; false = every company may use AI'),
+  "allowedCompanyIds": zod.array(zod.number().min(1).max(updatePlatformAiAcceptanceRestrictionBodyAllowedCompanyIdsItemMax)).max(updatePlatformAiAcceptanceRestrictionBodyAllowedCompanyIdsMax).describe('The companies AI may serve while the mode is on — existing companies, each listed once. An empty list with the mode on refuses every company. Applies to nobody while the mode is off.'),
+  "expectedVersion": zod.number().min(updatePlatformAiAcceptanceRestrictionBodyExpectedVersionMin).describe('The `restriction.version` the status was read at (0 while it has never been saved)'),
+  "confirm": zod.boolean().optional().describe('Send true to apply a change the server reported as affecting which companies may use AI')
+})
+
+export const updatePlatformAiAcceptanceRestrictionResponsePolicyProvidersAnthropicMonthlyLimitMicroUsdMin = 0;
+
+export const updatePlatformAiAcceptanceRestrictionResponsePolicyProvidersGeminiMonthlyLimitMicroUsdMin = 0;
+
+
+
+export const UpdatePlatformAiAcceptanceRestrictionResponse = zod.object({
+  "policy": zod.object({
+  "providers": zod.object({
+  "anthropic": zod.object({
+  "enabled": zod.boolean().describe('A disabled provider serves no request — not as primary, not as fallback, not for a pinned tenant'),
+  "model": zod.string().describe('One of the provider\'s selectable models (see `providers[].models`)'),
+  "monthlyLimitMicroUsd": zod.number().min(updatePlatformAiAcceptanceRestrictionResponsePolicyProvidersAnthropicMonthlyLimitMicroUsdMin).nullable().describe('Monthly spending limit in micro-USD (1 USD = 1,000,000); null = no limit')
+}),
+  "gemini": zod.object({
+  "enabled": zod.boolean().describe('A disabled provider serves no request — not as primary, not as fallback, not for a pinned tenant'),
+  "model": zod.string().describe('One of the provider\'s selectable models (see `providers[].models`)'),
+  "monthlyLimitMicroUsd": zod.number().min(updatePlatformAiAcceptanceRestrictionResponsePolicyProvidersGeminiMonthlyLimitMicroUsdMin).nullable().describe('Monthly spending limit in micro-USD (1 USD = 1,000,000); null = no limit')
+})
+}),
+  "primary": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
+  "fallbackEnabled": zod.boolean(),
+  "alertThresholdPct": zod.number(),
+  "tenantOverrides": zod.array(zod.object({
+  "companyId": zod.number(),
+  "companyName": zod.string().nullable(),
+  "provider": zod.enum(['anthropic', 'gemini']).describe('anthropic = Claude, gemini = Gemini'),
+  "model": zod.string().nullable()
+})),
+  "acceptanceRestricted": zod.boolean().describe('Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`. Stored apart from the provider policy (see `restriction`); saved through PUT \/platform\/ai\/acceptance-restriction.'),
+  "allowedCompanies": zod.array(zod.object({
+  "companyId": zod.number(),
+  "companyName": zod.string().nullable()
+})).describe('The AI allow-list (applies while `acceptanceRestricted` is true)')
+}),
+  "restriction": zod.object({
+  "version": zod.number().describe('0 while it has never been saved (no restriction applies); send it back as `expectedVersion`'),
+  "persisted": zod.boolean(),
+  "damaged": zod.boolean().describe('true = the stored document could not be read as written; AI is closed for every company until it is saved again'),
+  "updatedAt": zod.coerce.date().nullable(),
+  "updatedByName": zod.string().nullable()
+}).describe('The stored state of restricted acceptance mode (a document of its own)'),
   "version": zod.number().describe('0 while nothing has been saved (the defaults are in effect)'),
   "persisted": zod.boolean(),
   "storage": zod.enum(['ok', 'unavailable']).describe('unavailable = the settings table has not been added to this database; the defaults apply and cannot be changed'),
@@ -5673,7 +5829,7 @@ export const ListContactsResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -5692,6 +5848,11 @@ export const ListContactsResponse = zod.object({
  * @summary Create contact
  */
 export const createContactBodyStatusDefault = `new`;
+export const createContactBodyCardImageUrlMax = 13981039;
+
+
+export const createContactBodyCardImageUrlRegExp = new RegExp('^(\/api\/scans\/[1-9][0-9]{0,9}\/image|data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+\/]+={0,2})$');
+
 
 export const CreateContactBody = zod.object({
   "firstName": zod.string().nullish(),
@@ -5720,8 +5881,8 @@ export const CreateContactBody = zod.object({
   "eventId": zod.number().nullish(),
   "assignedToId": zod.number().nullish(),
   "organizationId": zod.number().nullish(),
-  "cardImageUrl": zod.string().nullish(),
-  "scanId": zod.number().nullish().describe('The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record.'),
+  "cardImageUrl": zod.string().max(createContactBodyCardImageUrlMax).regex(createContactBodyCardImageUrlRegExp).nullish().describe('The captured card image. Exactly one of two forms: the relative path of a scan image of the SAME tenant (`\/api\/scans\/{scanId}\/image`, no host, no query), or an inline `data:image\/(png|jpeg|webp);base64,…` image no larger than the scan image limit (10 MB decoded). Anything else is refused with 400; a path naming a scan of another tenant or no scan is refused with 400 \"Invalid cardImageUrl\".'),
+  "scanId": zod.number().nullish().describe('The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record. A scan already linked to a live contact is saved once: the server responds 409 ScanAlreadySaved with that contact and creates or re-links nothing (recording the capture on that same contact with add_interaction stays allowed).'),
   "dedupeResolution": zod.union([zod.literal('add_interaction'),zod.literal('create_separate'),zod.literal(null)]).nullish().describe('Explicit human resolution when a probable existing contact is detected. Omitted → the server responds 409 with ExistingContactFound when a high-confidence match exists (no contact is created). \"add_interaction\" records the capture as a new interaction on the matched contact instead of creating a duplicate. \"create_separate\" forces creation of a separate contact (manual override). No automatic merging or linking ever occurs.'),
   "matchedContactId": zod.number().nullish().describe('Required with dedupeResolution=add_interaction — the existing contact to attach the interaction to.')
 })
@@ -5770,7 +5931,7 @@ export const GetContactResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -5850,7 +6011,7 @@ export const UpdateContactResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -5934,7 +6095,7 @@ export const GetContactDuplicatesResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -5992,7 +6153,7 @@ export const MergeContactsResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -6146,7 +6307,7 @@ export const EnrichContactResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -6936,7 +7097,7 @@ export const SearchContactsResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -8033,7 +8194,7 @@ export const ListCrmOrganizationContactsResponse = zod.object({
   "enrichedAt": zod.coerce.date().nullish(),
   "followUpDate": zod.coerce.date().nullish(),
   "followUpTime": zod.string().nullish(),
-  "cardImageUrl": zod.string().nullish(),
+  "cardImageUrl": zod.string().nullish().describe('The captured card image: the relative path of a live scan image of the contact\'s own tenant (`\/api\/scans\/{scanId}\/image`) or an inline `data:image\/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).'),
   "eventId": zod.number().nullish(),
   "eventName": zod.string().nullish(),
   "assignedToId": zod.number().nullish(),
@@ -10111,10 +10272,10 @@ export const GetAiUsageResponse = zod.object({
  * @summary AI provider configuration & recent reliability for the tenant
  */
 export const GetAiHealthResponse = zod.object({
-  "provider": zod.string(),
-  "model": zod.string(),
-  "configured": zod.boolean(),
-  "status": zod.string(),
+  "provider": zod.string().nullable().describe('null while AI is not enabled for this company (status not_authorized)'),
+  "model": zod.string().nullable().describe('null while AI is not enabled for this company (status not_authorized)'),
+  "configured": zod.boolean().describe('true when AI can serve this company now (false also while it is not on the AI allow-list)'),
+  "status": zod.string().describe('ok = AI can serve this company; unconfigured = no enabled provider has a credential; not_authorized = restricted acceptance mode is on and this company is not on the platform\'s AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED).'),
   "pricingAvailable": zod.boolean(),
   "last24h": zod.object({
   "requests": zod.number(),

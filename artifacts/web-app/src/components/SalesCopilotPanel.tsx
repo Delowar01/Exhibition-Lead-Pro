@@ -25,7 +25,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogT
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/contexts/AuthContext";
 import { copyTextToClipboard } from "@/lib/clipboard";
-import { describeAiError } from "@/lib/ai-errors";
+import { aiErrorToastVariant, describeAiError } from "@/lib/ai-errors";
 import { Bot, Sparkles, Check, X, ShieldCheck, Cpu, Copy, Pencil, Info, Mail, MessageCircle, Compass, AlertTriangle, Lightbulb, Languages, RefreshCw, StickyNote, AlertCircle } from "lucide-react";
 
 type EntityType = "lead" | "contact" | "organization";
@@ -528,7 +528,7 @@ export function SalesCopilotPanel({
         },
         onError: (err: unknown) => {
           const info = describeAiError(err, "Generation failed");
-          toast({ title: info.title, description: info.description, variant: "destructive" });
+          toast({ title: info.title, description: info.description, variant: aiErrorToastVariant(info) });
         },
       },
     );
@@ -550,7 +550,7 @@ export function SalesCopilotPanel({
         },
         onError: (err: unknown) => {
           const info = describeAiError(err, "Regeneration failed");
-          toast({ title: info.title, description: `${info.description} Your current draft was kept.`, variant: "destructive" });
+          toast({ title: info.title, description: `${info.description} Your current draft was kept.`, variant: aiErrorToastVariant(info) });
         },
         onSettled: () => setRegeneratingType(null),
       },

@@ -349,3 +349,120 @@ export function availabilityImpact(
   }
   return { warnings, disablesAllAi };
 }
+
+// ── Restricted acceptance mode (who may use AI at all) ───────────────────────────────────
+//
+// A separate document from the provider policy above, stored under its OWN settings key
+// (services/platform-ai.service.ts), so that a release which does not know it can neither
+// read nor rewrite it: a rollback and a later roll-forward leave it as it was.
+
+export interface AcceptanceRestriction {
+  /** While true, AI serves ONLY the companies in `allowedCompanyIds`; every other request is refused. */
+  acceptanceRestricted: boolean;
+  /** The companies AI may serve while the mode is on (ignored while it is off). */
+  allowedCompanyIds: number[];
+}
+
+export const MAX_ALLOWED_COMPANIES = 200;
+
+/** What applies while nothing has been saved: no restriction (the mode is opt-in). */
+export const UNRESTRICTED: AcceptanceRestriction = Object.freeze({ acceptanceRestricted: false, allowedCompanyIds: [] as number[] }) as AcceptanceRestriction;
+
+/** What a damaged stored restriction means: AI closed for every company. */
+export const CLOSED: AcceptanceRestriction = Object.freeze({ acceptanceRestricted: true, allowedCompanyIds: [] as number[] }) as AcceptanceRestriction;
+
+const isCompanyId = (v: unknown): v is number => intInRange(v, 1, 2_147_483_647);
+
+/**
+ * May AI serve a request of this company? Always while the mode is off. While it is on:
+ * only a company on the allow-list — a request without a company (a system call) is
+ * never on it.
+ */
+export function tenantAuthorized(r: AcceptanceRestriction, companyId: number | null | undefined): boolean {
+  if (!r.acceptanceRestricted) return true;
+  return companyId != null && r.allowedCompanyIds.includes(companyId);
+}
+
+// A STORED restriction is only ever written by this application, whole and valid. So
+// anything that is not exactly that — not an object, a flag that is not a boolean, a
+// list that is not a list of distinct company ids — is damage, and damage closes AI for
+// every company until the Platform Owner saves the restriction again. (No stored
+// document at all means it was never saved: no restriction.)
+export function parseStoredRestriction(raw: unknown): { value: AcceptanceRestriction; damaged: boolean } {
+  const closed = { value: { ...CLOSED, allowedCompanyIds: [] }, damaged: true };
+  if (!isRecord(raw)) return closed;
+  const keys = Object.keys(raw);
+  if (keys.length !== 2 || !keys.includes("acceptanceRestricted") || !keys.includes("allowedCompanyIds")) return closed;
+  if (typeof raw.acceptanceRestricted !== "boolean" || !Array.isArray(raw.allowedCompanyIds)) return closed;
+  const ids = raw.allowedCompanyIds;
+  if (ids.length > MAX_ALLOWED_COMPANIES || !ids.every(isCompanyId) || new Set(ids).size !== ids.length) return closed;
+  return { value: { acceptanceRestricted: raw.acceptanceRestricted, allowedCompanyIds: [...(ids as number[])] }, damaged: false };
+}
+
+// A restriction sent by a client: both fields, validated strictly.
+export function validateRestriction(input: unknown): { ok: true; value: AcceptanceRestriction } | { ok: false; issues: PolicyIssue[] } {
+  const issues: PolicyIssue[] = [];
+  const bad = (field: string, code: string, message: string) => issues.push({ field, code, message });
+  if (!isRecord(input)) return { ok: false, issues: [{ field: "restriction", code: "POLICY_INVALID", message: "The restriction must be an object." }] };
+  for (const k of Object.keys(input)) if (k !== "acceptanceRestricted" && k !== "allowedCompanyIds") bad(k, "POLICY_UNKNOWN_FIELD", `Unknown field: ${k}`);
+  const value: AcceptanceRestriction = { acceptanceRestricted: false, allowedCompanyIds: [] };
+  if (typeof input.acceptanceRestricted !== "boolean") bad("acceptanceRestricted", "POLICY_RESTRICTION_INVALID", "acceptanceRestricted must be true or false.");
+  else value.acceptanceRestricted = input.acceptanceRestricted;
+  if (!Array.isArray(input.allowedCompanyIds)) {
+    bad("allowedCompanyIds", "POLICY_ALLOWED_COMPANIES_INVALID", "allowedCompanyIds must be a list of company ids (it may be empty).");
+  } else if (input.allowedCompanyIds.length > MAX_ALLOWED_COMPANIES) {
+    bad("allowedCompanyIds", "POLICY_ALLOWED_COMPANIES_TOO_MANY", `At most ${MAX_ALLOWED_COMPANIES} companies on the AI allow-list.`);
+  } else {
+    const seen = new Set<number>();
+    for (const [i, id] of input.allowedCompanyIds.entries()) {
+      const f = `allowedCompanyIds.${i}`;
+      if (!isCompanyId(id)) {
+        bad(f, "POLICY_ALLOWED_COMPANY_INVALID", "Each entry must be a company id.");
+        continue;
+      }
+      if (seen.has(id)) {
+        bad(f, "POLICY_ALLOWED_COMPANY_DUPLICATE", `Company ${id} is listed more than once.`);
+        continue;
+      }
+      seen.add(id);
+      value.allowedCompanyIds.push(id);
+    }
+  }
+  return issues.length > 0 ? { ok: false, issues } : { ok: true, value };
+}
+
+const companies = (n: number) => `${n} ${n === 1 ? "company" : "companies"}`;
+
+// What a change of the restriction does, for the confirmation the server asks for. Who
+// may use AI is the most consequential decision there is, in both directions:
+// restricting refuses every company left off the list; lifting it or adding a company
+// lets them use — and spend on — every enabled provider. So every change of the mode,
+// and every change of the list while the mode is on, is announced. (While the mode is
+// off the list applies to nobody: editing it changes nothing now, and switching the mode
+// on later announces the list it then applies.) Never names a company.
+export function accessImpact(before: AcceptanceRestriction, after: AcceptanceRestriction): { warnings: string[]; closesEveryTenant: boolean } {
+  const warnings: string[] = [];
+  const added = after.allowedCompanyIds.filter((id) => !before.allowedCompanyIds.includes(id)).length;
+  const removed = before.allowedCompanyIds.filter((id) => !after.allowedCompanyIds.includes(id)).length;
+  const emptyAfter = after.acceptanceRestricted && after.allowedCompanyIds.length === 0;
+  const closesEveryTenant = emptyAfter && !(before.acceptanceRestricted && before.allowedCompanyIds.length === 0);
+  if (!before.acceptanceRestricted && after.acceptanceRestricted) {
+    warnings.push(
+      emptyAfter
+        ? "Restricted acceptance mode will be on with an empty allow-list: every AI request of every company is refused. Manual, QR and NFC capture keep working."
+        : `Restricted acceptance mode will be on: AI serves only the ${companies(after.allowedCompanyIds.length)} on the allow-list; every other company's AI requests are refused. Manual, QR and NFC capture keep working.`,
+    );
+  } else if (before.acceptanceRestricted && !after.acceptanceRestricted) {
+    warnings.push("Restricted acceptance mode will be lifted: every company will be able to use AI, and the enabled providers will serve and bill their requests.");
+  } else if (after.acceptanceRestricted) {
+    if (added > 0) warnings.push(`${companies(added)} will be added to the AI allow-list: their AI requests will be served by the enabled providers and billed.`);
+    if (removed > 0) {
+      warnings.push(
+        emptyAfter
+          ? "The AI allow-list will be empty: every AI request of every company is refused while restricted acceptance mode is on."
+          : `${companies(removed)} will be removed from the AI allow-list: their AI requests will be refused.`,
+      );
+    }
+  }
+  return { warnings, closesEveryTenant };
+}

@@ -28,6 +28,12 @@ export function isTimeoutError(err: unknown): boolean {
 
 // Best-effort JSON parse of a model response: tries the whole string, then the first
 // {...} span. Throws a clear error when nothing parseable is present.
+//
+// The error never carries the engine's own parse message: V8 quotes a piece of the text
+// it could not parse (`Unexpected token 'D', ..."astName": Doe"... is not valid JSON`),
+// so a model answer — a name or a phone number read from a card — would reach the
+// ledger's error_message (redactError) and the "AI request failed" log line. Only the
+// fixed sentence below leaves this function.
 export function extractJson(text: string): unknown {
   const trimmed = text.trim();
   try {
@@ -36,7 +42,11 @@ export function extractJson(text: string): unknown {
     const start = trimmed.indexOf("{");
     const end = trimmed.lastIndexOf("}");
     if (start !== -1 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        // fall through to the content-free error
+      }
     }
     throw new Error("AI response was not valid JSON");
   }

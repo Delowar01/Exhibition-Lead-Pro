@@ -1,0 +1,198 @@
+#!/bin/bash
+# =============================================================================
+# lcp-compose — root-owned, allow-listed compose wrapper for the LCP deploy
+# account, so that account no longer needs the docker group (root-equivalent).
+# =============================================================================
+# STATUS: INERT HOST TEMPLATE. It must NOT be installed before the owner has
+# approved the key-split / docker-group phase (docs/VPS_COORDINATION_AND_HARDENING.md
+# §2). It is a defence-in-depth filter, not a proven boundary: a policy over a
+# rendered compose model can only refuse what it knows about. Until installed,
+# deploy-vps.sh and backup-postgres.sh call docker compose directly (unchanged).
+#
+# Installation (later, owner / infrastructure terminal, after that approval):
+#   install -o root -g root -m 0755 ops/host/lcp-compose /usr/local/sbin/lcp-compose
+#   install -d -o root -g root -m 0755 /etc/lcp-compose
+#   install -o root -g root -m 0644 docker/docker-compose.yml docker/compose.vps.yml /etc/lcp-compose/
+#   visudo -f /etc/sudoers.d/lcp-compose:
+#     Defaults!/usr/local/sbin/lcp-compose env_reset
+#     leadpro ALL=(root) NOPASSWD: /usr/local/sbin/lcp-compose
+#
+# What it does:
+# * runs `docker compose` for the project card-scanner-pro ONLY (`-p` fixed; a
+#   COMPOSE_PROJECT_NAME in the env file cannot retarget another project), with
+#   the project directory fixed and the compose model read from the ROOT-OWNED
+#   pinned copies in /etc/lcp-compose — the deploy account owns the checkout and
+#   could otherwise edit the policy's input. The checkout's two compose files
+#   must be byte-identical to the pinned copies (a deployment that changes them
+#   is refused until the owner has reviewed and re-pinned them);
+# * reads the env file ONCE, through one descriptor whose real path, owner and
+#   mode are verified, into a root-owned private snapshot (mode 600, removed at
+#   the end). Compose gets only the snapshot: `--env-file` for interpolation and
+#   a root-generated override that points the api's `env_file` at it — root
+#   compose never reads the account's .env symlink, so swapping it after the
+#   checks changes nothing (review RR-06). The raw pinned model may name no
+#   env_file but the documented `.env` (api) or migrate's own file (checked before resolution, which
+#   would fold env_file into environment and hide it — review RR-07);
+# * applies the policy to EVERY allowed vector, read-only ones included, and
+#   runs compose as a child so the snapshot is always removed;
+# * ONLY for the exact argument vectors of the deployment and the nightly backup
+#   (list below — anything else is refused before docker is called);
+# * before every build / up / run, renders the merged model and refuses it
+#   unless it passes the policy: top-level keys only name / services / volumes /
+#   networks; name = card-scanner-pro; services ⊆ {api, web, postgres} with their
+#   images; an ALLOW-LIST of service keys (no user, privileged, cap_add, devices,
+#   device_cgroup_rules, security_opt, sysctls, oom_score_adj, runtime, tmpfs,
+#   ulimits, extra_hosts, pid / ipc / network_mode / userns / cgroup, …);
+#   group_add numeric and never 0; bind mounts only from the two allow-listed
+#   host paths; named volumes only pgdata / objectdata / redisdata, and those
+#   top-level volumes local to this project (no driver, driver_opts, external or
+#   foreign name); networks only this project's default bridge; host ports only
+#   on 127.0.0.1; build only context = the checkout with the two Dockerfiles
+#   (keys context / dockerfile / target / args); env_file only docker/.env,
+#   which must be the documented symlink to the mode-600 env file of the deploy
+#   account, and that file may set no COMPOSE_* (except COMPOSE_PROFILES) and no
+#   DOCKER_* name.
+# Residual risk (stated, not solved — must be settled before any installation):
+# * the build context and the Dockerfiles stay in the account's checkout: build
+#   steps run account-chosen code inside BuildKit's sandbox (no host mounts, no
+#   privilege, no build network options), and whether a symlinked Dockerfile or
+#   context entry is ever followed by the root client is not proven offline;
+# * the image's USER is account-chosen (`user:` is refused, `USER root` in the
+#   Dockerfile is not). Never pin the writable objects bind mount
+#   (/opt/lead-capture-pro/data/objects) unless the host guarantees that no
+#   setuid file created there can be executed by the account: the parent
+#   /opt/lead-capture-pro/data root-owned 0700, or the filesystem mounted nosuid
+#   (review RR-08).
+# Owner-attended operations (release kits, Stage 2A/2B tooling, recovery
+# toolkit, the uid migration) are NOT covered: they run in an owner-opened ops
+# window with temporary docker access.
+#
+# Test-only overrides (refused under sudo): LCP_COMPOSE_APP_DIR,
+# LCP_COMPOSE_STATE_DIR, LCP_COMPOSE_DOCKER, LCP_COMPOSE_DEPLOY_USER,
+# LCP_COMPOSE_PIN_DIR, LCP_COMPOSE_RUN_DIR.
+# =============================================================================
+set -uo pipefail
+export LC_ALL=C
+APP_DIR=/opt/lead-capture-pro/app; STATE_DIR=/opt/lead-capture-pro/env; DOCKER=/usr/bin/docker; DEPLOY_USER=leadpro
+PIN_DIR=/etc/lcp-compose; PROJECT=card-scanner-pro; RUN_DIR=/run
+if [ -n "${LCP_COMPOSE_APP_DIR:-}${LCP_COMPOSE_STATE_DIR:-}${LCP_COMPOSE_DOCKER:-}${LCP_COMPOSE_DEPLOY_USER:-}${LCP_COMPOSE_PIN_DIR:-}${LCP_COMPOSE_RUN_DIR:-}" ]; then
+  [ -z "${SUDO_USER:-}" ] || { echo "lcp-compose: REFUSED (test overrides under sudo)" >&2; exit 126; }
+  APP_DIR="${LCP_COMPOSE_APP_DIR:-$APP_DIR}"; STATE_DIR="${LCP_COMPOSE_STATE_DIR:-$STATE_DIR}"
+  DOCKER="${LCP_COMPOSE_DOCKER:-$DOCKER}"; DEPLOY_USER="${LCP_COMPOSE_DEPLOY_USER:-$DEPLOY_USER}"
+  PIN_DIR="${LCP_COMPOSE_PIN_DIR:-$PIN_DIR}"; RUN_DIR="${LCP_COMPOSE_RUN_DIR:-$RUN_DIR}"
+fi
+DIR="$APP_DIR/docker"
+refuse() { logger -t lcp-compose -- "REFUSE $1" 2>/dev/null || true; echo "lcp-compose: REFUSED — $1" >&2; exit 126; }
+
+# ── the exact argument vectors (one per line, fields separated by US 0x1f) ───
+US=$'\x1f'
+ALLOWED=(
+  "config${US}--services"
+  "build${US}api"
+  "build${US}web"
+  "run${US}--rm${US}--no-deps${US}--entrypoint${US}${US}api${US}sh${US}-c${US}test -r \"\$GOOGLE_APPLICATION_CREDENTIALS\""
+  "run${US}--rm${US}--no-deps${US}--entrypoint${US}${US}api${US}sh${US}-c${US}test -d /data/objects && test -O /data/objects && test -w /data/objects"
+  "up${US}-d${US}--wait${US}--wait-timeout${US}120${US}postgres"
+  "up${US}-d${US}--no-deps${US}api${US}web"
+  "ps${US}--format${US}table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+  "ps${US}--status${US}running${US}postgres${US}--format${US}{{.Name}}"
+  "logs${US}--tail${US}25${US}api${US}web"
+  "exec${US}-T${US}postgres${US}sh${US}-c${US}exec pg_dump -U \"\$POSTGRES_USER\" \"\$POSTGRES_DB\""
+)
+argv="$(printf "%s$US" "$@")"; argv="${argv%"$US"}"
+allowed=0; for a in "${ALLOWED[@]}"; do [ "$a" = "$argv" ] && allowed=1; done
+[ "$allowed" = 1 ] || refuse "argument vector not allow-listed ($(printf '%s' "${1:-}" | tr -cd 'a-z' | cut -c1-12) …)"
+
+# ── fixed files ───────────────────────────────────────────────────────────────
+# root-owned pinned compose model: directory and files owned by root, not
+# group/world-writable, regular files, no symlinks
+root_only() { [ "$(stat -c '%u' "$1")" = 0 ] && [ $(( 0$(stat -c '%a' "$1") & 022 )) = 0 ]; }
+{ [ -d "$PIN_DIR" ] && [ ! -L "$PIN_DIR" ] && root_only "$PIN_DIR"; } || refuse "the pinned compose directory $PIN_DIR is missing or not root-only"
+for f in docker-compose.yml compose.vps.yml; do
+  { [ -f "$PIN_DIR/$f" ] && [ ! -L "$PIN_DIR/$f" ] && root_only "$PIN_DIR/$f"; } || refuse "pinned $f is missing or not root-only"
+  { [ -f "$DIR/$f" ] && [ ! -L "$DIR/$f" ]; } || refuse "$f is not a regular file"
+  cmp -s "$PIN_DIR/$f" "$DIR/$f" || refuse "$f differs from the root-owned pinned copy — the owner reviews the change and re-pins it"
+done
+for f in "$DIR/Dockerfile.api" "$DIR/Dockerfile.web"; do
+  [ -f "$f" ] && [ ! -L "$f" ] || refuse "$(basename "$f") is not a regular file"
+done
+[ -L "$DIR/.env" ] && [ "$(readlink "$DIR/.env")" = "$STATE_DIR/.env" ] || refuse "docker/.env is not the documented symlink to $STATE_DIR/.env"
+[ -f "$STATE_DIR/.env" ] && [ ! -L "$STATE_DIR/.env" ] || refuse "the env file is not a regular file"
+
+# ── the env file, read once into a root-owned snapshot (review RR-06) ────────
+# One descriptor: whatever was opened is what is checked and copied. Its real
+# path must be the configured file (a symlink swapped in after the test above
+# shows up here), and owner / mode / type are read from the descriptor itself.
+PRIV="$(umask 077; mktemp -d "$RUN_DIR/lcp-compose.XXXXXX")" || refuse "cannot create a private directory in $RUN_DIR"
+trap 'rm -rf "$PRIV"' EXIT
+exec 3< "$STATE_DIR/.env" || refuse "cannot open the env file"
+[ "$(readlink "/proc/$$/fd/3")" = "$STATE_DIR/.env" ] || refuse "the env file changed while it was opened"
+[ "$(stat -L -c '%F|%a|%U' "/proc/$$/fd/3")" = "regular file|600|$DEPLOY_USER" ] || refuse "the env file is not a mode-600 regular file owned by $DEPLOY_USER"
+( umask 077; cat <&3 > "$PRIV/env" ) || refuse "cannot snapshot the env file"
+exec 3<&-
+# compose reads COMPOSE_* (project name, files, …) and may read DOCKER_* from the env file: none but the profile list.
+if grep -E '^[[:space:]]*(export[[:space:]]+)?(COMPOSE_[A-Za-z0-9_]*|DOCKER_[A-Za-z0-9_]*)[[:space:]]*=' "$PRIV/env" | grep -qvE '^[[:space:]]*COMPOSE_PROFILES='; then
+  refuse "the env file sets a COMPOSE_* / DOCKER_* name other than COMPOSE_PROFILES"
+fi
+# The api's env_file points at the snapshot, never at the checkout's .env symlink.
+printf 'services:\n  api:\n    env_file: !override\n      - %s\n' "$PRIV/env" > "$PRIV/env-override.yml"
+
+compose_raw() { "$DOCKER" compose -p "$PROJECT" --project-directory "$DIR" --env-file "$PRIV/env" -f "$PIN_DIR/docker-compose.yml" -f "$PIN_DIR/compose.vps.yml" "$@"; }
+compose() { compose_raw -f "$PRIV/env-override.yml" "$@"; }
+
+# ── env_file on the RAW pinned model (review RR-07) ──────────────────────────
+# Rendering resolves env_file into environment and drops the key, so the rule is
+# checked before path resolution, interpolation and normalisation.
+raw="$(compose_raw config --no-interpolate --no-normalize --no-path-resolution --format json 2>/dev/null)" || refuse "the pinned model could not be read"
+envf="$(printf '%s' "$raw" | jq -r '[.services | to_entries[] | .key as $s | (.value.env_file // [])
+  | (if type == "array" then . else [.] end)[] | (if type == "object" then .path else . end) | "\($s)=\(.)"] | join(" ")' 2>/dev/null)" \
+  || refuse "the pinned model could not be checked"
+# Only the documented relative names: the api's .env (the only one a vector starts) and the one-shot
+# migrate service's (never started by this wrapper). Rendering would hide anything else.
+for pair in $envf; do case "$pair" in api=.env|migrate=.env|migrate=migrate.env) ;; *) refuse "policy: env_file other than the api's .env ($pair)";; esac; done
+[[ " $envf " == *" api=.env "* ]] || refuse "policy: the api's env_file is not the documented .env"
+
+# ── policy on the merged model, before EVERY call (read-only ones included) ───
+cfg="$(compose config --format json 2>/dev/null)" || refuse "the merged configuration could not be rendered"
+verdict="$(printf '%s' "$cfg" | jq -r --arg app "$APP_DIR" --arg env "$STATE_DIR/.env" --arg proj "$PROJECT" '
+  def bad(m): "DENY " + m;
+  def svc_keys: ["build","command","cpus","depends_on","entrypoint","env_file","environment","group_add","healthcheck","image","mem_limit","mem_reservation","networks","ports","profiles","restart","volumes"];
+  [ ( keys - ["name","services","volumes","networks"] | if length > 0 then bad("top-level keys " + (join(","))) else empty end ),
+    ( if .name != $proj then bad("project name") else empty end ),
+    ( (.volumes // {}) | to_entries[] |
+      ( if (.key | IN("pgdata","objectdata","redisdata")) | not then bad("top-level volume " + .key) else empty end ),
+      ( if ((.value // {}) | keys - ["name"]) != [] then bad("top-level volume " + .key + ": driver / options / external") else empty end ),
+      ( if (.value.name // ($proj + "_" + .key)) != ($proj + "_" + .key) then bad("top-level volume " + .key + ": foreign name") else empty end ) ),
+    ( (.networks // {}) | to_entries[] |
+      ( if .key != "default" then bad("network " + .key) else empty end ),
+      ( if ((.value // {}) | keys - ["name","ipam"]) != [] or ((.value.ipam // {}) != {}) then bad("network " + .key + ": driver / options / external") else empty end ),
+      ( if (.value.name // ($proj + "_default")) != ($proj + "_default") then bad("network " + .key + ": foreign name") else empty end ) ),
+    ( .services | keys - ["api","postgres","web"] | if length > 0 then bad("unexpected services") else empty end ),
+    ( .services | to_entries[] | .key as $s | .value as $v |
+      ( $v | keys - svc_keys | if length > 0 then bad($s + ": service keys " + join(",")) else empty end ),
+      ( { api: "cardscanner/api:latest", web: "cardscanner/web:latest", postgres: "postgres:16-alpine" }[$s] as $img
+        | if $v.image != $img then bad($s + ": image") else empty end ),
+      ( ($v.group_add // [])[] | tostring | if test("^[0-9]+$") and (. != "0") then empty else bad($s + ": group_add") end ),
+      ( ($v.networks // {}) | keys - ["default"] | if length > 0 then bad($s + ": networks") else empty end ),
+      ( ($v.ports // [])[] | if (.host_ip // "") != "127.0.0.1" then bad($s + ": port not on loopback") else empty end ),
+      ( ($v.volumes // [])[] |
+        if .type == "volume" then (if (.source | IN("pgdata","objectdata","redisdata")) then empty else bad($s + ": named volume") end)
+        elif .type == "bind" then
+          (if (.source == "/opt/lead-capture-pro/env/gcs-service-account.json" and (.read_only // false)) or .source == "/opt/lead-capture-pro/data/objects"
+           then empty else bad($s + ": bind mount") end)
+        else bad($s + ": mount type") end ),
+      ( if $v.build then
+          ( $v.build | keys - ["context","dockerfile","target","args"] | if length > 0 then bad($s + ": build keys " + join(",")) else empty end ),
+          ( if $v.build.context != $app then bad($s + ": build context") else empty end ),
+          ( if ($v.build.dockerfile | IN("docker/Dockerfile.api","docker/Dockerfile.web")) | not then bad($s + ": dockerfile") else empty end )
+        else empty end )
+    )
+  ] | if length == 0 then "ALLOW" else .[0] end' 2>/dev/null)" || refuse "the merged configuration could not be checked"
+[ "$verdict" = ALLOW ] || refuse "policy: ${verdict#DENY }"
+logger -t lcp-compose -- "ALLOW $(printf '%s' "$1")" 2>/dev/null || true
+# A child, not exec: the snapshot is removed when it ends. A stop is passed on.
+compose "$@" &
+CHILD=$!
+trap 'kill -TERM "$CHILD" 2>/dev/null' TERM INT HUP
+while :; do wait "$CHILD"; rc=$?; kill -0 "$CHILD" 2>/dev/null || break; done
+exit "$rc"

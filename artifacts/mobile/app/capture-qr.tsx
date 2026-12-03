@@ -10,7 +10,6 @@ import { useRouter } from "expo-router";
 import React, { useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Alert,
   Linking,
   Platform,
   Pressable,
@@ -21,9 +20,7 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { FONT, PrimaryButton } from "@/components/ui";
-import { extractedToContact, parseQrBest } from "@/lib/contact-parse";
-import { useOffline } from "@/contexts/OfflineContext";
-import { useSettings } from "@/contexts/SettingsContext";
+import { parseQrBest } from "@/lib/contact-parse";
 import { useColors } from "@/hooks/useColors";
 import { useLocale } from "@/hooks/useLocale";
 
@@ -31,11 +28,8 @@ export default function CaptureQrScreen() {
   const colors = useColors();
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { t } = useLocale();
+  const { t, isRTL } = useLocale();
   const [permission, requestPermission] = useCameraPermissions();
-  const { isOnline, enqueueContact } = useOffline();
-  const { activeEventId } = useSettings();
-  const eventId = activeEventId ?? null;
   const scannedRef = useRef(false);
   const [scanned, setScanned] = useState(false);
 
@@ -54,21 +48,10 @@ export default function CaptureQrScreen() {
     // this, Android scans yield an empty/company-only contact even though the QR
     // was detected. iOS/web populate only `result.data` and degrade gracefully.
     const data = parseQrBest(result.raw, result.data);
-    // QR data is parsed entirely on-device, so we can queue a ready contact
-    // when offline — no server OCR required.
-    if (!isOnline) {
-      const payload = { ...extractedToContact(data), eventId };
-      const label =
-        [data.firstName, data.lastName].filter(Boolean).join(" ") ||
-        data.company ||
-        t("qr.contactFallback");
-      if (!enqueueContact(payload, { label, source: "qr", eventId })) {
-        Alert.alert(t("sync.notSignedInTitle"), t("sync.notSignedInBody"));
-        return;
-      }
-      router.replace("/contacts");
-      return;
-    }
+    // Online or offline, the decoded card goes to the review screen: a contact
+    // is created only by the user's explicit Save there (offline, the reviewed
+    // contact is kept on the device and sent later). Owner ruling: no contact
+    // from unreviewed capture output.
     router.replace({
       pathname: "/scan-review",
       params: { data: JSON.stringify(data), source: "qr" },
@@ -131,7 +114,7 @@ export default function CaptureQrScreen() {
         colors={["rgba(0,0,0,0.65)", "transparent"]}
         style={[styles.topOverlay, { paddingTop: topPad + 12 }]}
       >
-        <View style={styles.topRow}>
+        <View style={[styles.topRow, { flexDirection: isRTL ? "row-reverse" : "row" }]}>
           <Pressable onPress={() => router.back()} hitSlop={12} style={styles.closeBtn}>
             <Feather name="x" size={22} color="#FFFFFF" />
           </Pressable>

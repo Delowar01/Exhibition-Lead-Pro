@@ -29,6 +29,10 @@ export class AppError extends Error {
   }
 }
 
+// Refusals logged where they are decided, at a bounded rate (restricted acceptance mode:
+// services/platform-ai.service.ts).
+const QUIET_CODES: ReadonlySet<string> = new Set(["AI_TENANT_NOT_AUTHORIZED"]);
+
 function requestId(req: Request): string | undefined {
   const id = (req as Request & { id?: unknown }).id;
   return id === undefined ? undefined : String(id);
@@ -76,6 +80,9 @@ export function errorHandler(
   // only (it carries no raw cause, but it is never handed to the generic
   // serializer either); everything else keeps the full error for diagnostics.
   if (err instanceof StorageError) req.log?.error({ error: describeError(err), causeInfo: err.causeInfo }, "Unhandled storage error");
+  // An expected refusal that its source already logs (throttled) is not an error to log
+  // once more per request: a client repeating it must not be able to flood the log.
+  else if (err instanceof AppError && err.code !== undefined && QUIET_CODES.has(err.code)) req.log?.debug({ code: err.code }, "Request refused");
   else req.log?.error({ err }, "Unhandled request error");
 
   if (res.headersSent) {

@@ -1,10 +1,22 @@
 import { ApiError } from "@workspace/api-client-react";
 
+/** The API's code for a company that is not (yet) on the platform's AI allow-list. */
+export const AI_TENANT_NOT_AUTHORIZED = "AI_TENANT_NOT_AUTHORIZED";
+export const AI_NOT_ENABLED_DESCRIPTION =
+  "AI is not enabled for your organization yet. Everything else keeps working — you can still add contacts manually.";
+
 export interface AiErrorInfo {
   title: string;
   description: string;
   /** Whether "try again" is likely to help (network / transient AI outage). */
   retryable: boolean;
+  /** An expected state rather than a failure (AI not enabled yet): shown as a plain notice, not an error. */
+  notice?: boolean;
+}
+
+/** The toast style for an AI error: a plain notice for an expected state, otherwise an error. */
+export function aiErrorToastVariant(info: AiErrorInfo): "default" | "destructive" {
+  return info.notice ? "default" : "destructive";
 }
 
 // Maps a failed AI request (assistant send, copilot generate, note save…) to a
@@ -17,6 +29,17 @@ export function describeAiError(err: unknown, fallbackTitle = "Something went wr
     const serverMessage = typeof body.error === "string" ? body.error : "";
     const code = typeof body.code === "string" ? body.code : "";
     const retryAfter = typeof body.retryAfterSeconds === "number" ? body.retryAfterSeconds : null;
+    // Restricted acceptance mode: AI has not been switched on for this organization yet.
+    // Not an error of the user's, not a permission problem, and retrying will not help —
+    // everything that is not AI keeps working.
+    if (code === AI_TENANT_NOT_AUTHORIZED) {
+      return {
+        title: "AI is not enabled yet",
+        description: AI_NOT_ENABLED_DESCRIPTION,
+        retryable: false,
+        notice: true,
+      };
+    }
     if (err.status === 401 || err.status === 403) {
       return {
         title: "Not allowed",

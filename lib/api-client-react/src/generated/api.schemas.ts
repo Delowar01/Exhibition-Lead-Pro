@@ -167,7 +167,7 @@ export interface ErrorResponse {
   error: string;
   /** Correlates this response with server logs (also returned as the X-Request-Id header). */
   requestId?: string;
-  /** Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state). */
+  /** Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; AI_TENANT_NOT_AUTHORIZED — 403 when restricted acceptance mode is on and the caller's company is not on the platform's AI allow-list, refused before any rate limit, reservation, provider or fallback and without a ledger row; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state). */
   code?: string;
   /** Present on rate-limit responses; mirrors the Retry-After header. */
   retryAfterSeconds?: number;
@@ -1779,7 +1779,10 @@ export interface Contact {
   followUpDate?: string | null;
   /** @nullable */
   followUpTime?: string | null;
-  /** @nullable */
+  /**
+     * The captured card image: the relative path of a live scan image of the contact's own tenant (`/api/scans/{scanId}/image`) or an inline `data:image/(png|jpeg|webp);base64,…` image. A stored value of any other form is returned as null (the stored row is not changed).
+     * @nullable
+     */
   cardImageUrl?: string | null;
   /** @nullable */
   eventId?: number | null;
@@ -1882,10 +1885,15 @@ export interface ContactInput {
   assignedToId?: number | null;
   /** @nullable */
   organizationId?: number | null;
-  /** @nullable */
+  /**
+     * The captured card image. Exactly one of two forms: the relative path of a scan image of the SAME tenant (`/api/scans/{scanId}/image`, no host, no query), or an inline `data:image/(png|jpeg|webp);base64,…` image no larger than the scan image limit (10 MB decoded). Anything else is refused with 400; a path naming a scan of another tenant or no scan is refused with 400 "Invalid cardImageUrl".
+     * @maxLength 13981039
+     * @nullable
+     * @pattern ^(/api/scans/[1-9][0-9]{0,9}/image|data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2})$
+     */
   cardImageUrl?: string | null;
   /**
-     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record.
+     * The scan (interaction) this contact is being created from. When set, the scan is permanently linked to the created (or matched) contact as an interaction record. A scan already linked to a live contact is saved once: the server responds 409 ScanAlreadySaved with that contact and creates or re-links nothing (recording the capture on that same contact with add_interaction stays allowed).
      * @nullable
      */
   scanId?: number | null;
@@ -3226,6 +3234,22 @@ export interface ExistingContactFound {
   interactionCount: number;
   /** @nullable */
   lastInteractionDate?: string | null;
+}
+
+export type ScanAlreadySavedCode = typeof ScanAlreadySavedCode[keyof typeof ScanAlreadySavedCode];
+
+
+export const ScanAlreadySavedCode = {
+  scan_already_saved: 'scan_already_saved',
+} as const;
+
+/**
+ * Returned (409) by POST /contacts when the scan named by scanId is already linked to a live contact of the tenant: the card was saved before (an earlier save whose answer was lost, another device). Nothing is created and the scan is not re-linked.
+ */
+export interface ScanAlreadySaved {
+  code: ScanAlreadySavedCode;
+  message: string;
+  contact: Contact;
 }
 
 export type OrganizationMatchMatchType = typeof OrganizationMatchMatchType[keyof typeof OrganizationMatchMatchType];
@@ -6493,6 +6517,23 @@ export interface UpdatePlatformAiProviders {
   confirm?: boolean;
 }
 
+export interface UpdatePlatformAiAcceptanceRestriction {
+  /** true = AI serves ONLY the companies in `allowedCompanyIds`; false = every company may use AI */
+  acceptanceRestricted: boolean;
+  /**
+     * The companies AI may serve while the mode is on — existing companies, each listed once. An empty list with the mode on refuses every company. Applies to nobody while the mode is off.
+     * @maxItems 200
+     */
+  allowedCompanyIds: number[];
+  /**
+     * The `restriction.version` the status was read at (0 while it has never been saved)
+     * @minimum 0
+     */
+  expectedVersion: number;
+  /** Send true to apply a change the server reported as affecting which companies may use AI */
+  confirm?: boolean;
+}
+
 export interface PlatformAiModelUsage {
   model: string;
   providerCalls: number;
@@ -6625,12 +6666,37 @@ export type PlatformAiProvidersPolicyTenantOverridesItem = {
   model: string | null;
 };
 
+export type PlatformAiProvidersPolicyAllowedCompaniesItem = {
+  companyId: number;
+  /** @nullable */
+  companyName: string | null;
+};
+
 export type PlatformAiProvidersPolicy = {
   providers: PlatformAiProvidersPolicyProviders;
   primary: PlatformAiProviderName;
   fallbackEnabled: boolean;
   alertThresholdPct: number;
   tenantOverrides: PlatformAiProvidersPolicyTenantOverridesItem[];
+  /** Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`. Stored apart from the provider policy (see `restriction`); saved through PUT /platform/ai/acceptance-restriction. */
+  acceptanceRestricted: boolean;
+  /** The AI allow-list (applies while `acceptanceRestricted` is true) */
+  allowedCompanies: PlatformAiProvidersPolicyAllowedCompaniesItem[];
+};
+
+/**
+ * The stored state of restricted acceptance mode (a document of its own)
+ */
+export type PlatformAiProvidersRestriction = {
+  /** 0 while it has never been saved (no restriction applies); send it back as `expectedVersion` */
+  version: number;
+  persisted: boolean;
+  /** true = the stored document could not be read as written; AI is closed for every company until it is saved again */
+  damaged: boolean;
+  /** @nullable */
+  updatedAt: string | null;
+  /** @nullable */
+  updatedByName: string | null;
 };
 
 /**
@@ -6679,6 +6745,8 @@ export type PlatformAiProvidersPeriod = {
 
 export interface PlatformAiProviders {
   policy: PlatformAiProvidersPolicy;
+  /** The stored state of restricted acceptance mode (a document of its own) */
+  restriction: PlatformAiProvidersRestriction;
   /** 0 while nothing has been saved (the defaults are in effect) */
   version: number;
   persisted: boolean;
@@ -6886,9 +6954,19 @@ export interface AiHealthLast24h {
 }
 
 export interface AiHealthResponse {
-  provider: string;
-  model: string;
+  /**
+     * null while AI is not enabled for this company (status not_authorized)
+     * @nullable
+     */
+  provider: string | null;
+  /**
+     * null while AI is not enabled for this company (status not_authorized)
+     * @nullable
+     */
+  model: string | null;
+  /** true when AI can serve this company now (false also while it is not on the AI allow-list) */
   configured: boolean;
+  /** ok = AI can serve this company; unconfigured = no enabled provider has a credential; not_authorized = restricted acceptance mode is on and this company is not on the platform's AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED). */
   status: string;
   pricingAvailable: boolean;
   last24h: AiHealthLast24h;

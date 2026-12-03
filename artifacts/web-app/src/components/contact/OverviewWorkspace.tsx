@@ -19,7 +19,8 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { ContactCardImage } from "./ContactCardImage";
 import { Progress } from "@/components/ui/progress";
 import { useToast } from "@/hooks/use-toast";
 import {
@@ -365,7 +366,7 @@ export default function OverviewWorkspace({
           )}
           <div className="flex items-start gap-4">
             <Avatar className="h-14 w-14 border border-border shrink-0">
-              {contact.cardImageUrl && <AvatarImage src={contact.cardImageUrl} alt="" className="object-cover" />}
+              <ContactCardImage cardImageUrl={contact.cardImageUrl} className="object-cover" />
               <AvatarFallback className="bg-primary-soft text-primary font-semibold">
                 {initialsOf(contact.firstName, contact.lastName)}
               </AvatarFallback>

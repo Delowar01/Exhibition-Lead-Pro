@@ -21,14 +21,15 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   ApiError,
   type ExtractedCardData,
-  useCreateContact,
   useCreateScan,
 } from "@workspace/api-client-react";
 
 import { FONT, PrimaryButton } from "@/components/ui";
 import { useOffline } from "@/contexts/OfflineContext";
 import { useSettings } from "@/contexts/SettingsContext";
-import { describeScanError } from "@/lib/scan-error";
+import { worthKeepingForLater } from "@/lib/api-failure";
+import { enqueueFailureKeys, type EnqueueResult } from "@/lib/offline-queue-store-model";
+import { describeScanFailure } from "@/lib/scan-error";
 import { useColors } from "@/hooks/useColors";
 import { useLocale } from "@/hooks/useLocale";
 import {
@@ -140,12 +141,13 @@ export default function CaptureCameraScreen() {
     ? params.mode
     : "single") as CaptureMode;
 
-  const { t } = useLocale();
+  const { t, isRTL } = useLocale();
+  // Phase 2 Batch 1 — Arabic: overlays (close button, banners, Done) follow the reading direction.
+  const rowDir = isRTL ? ("row-reverse" as const) : ("row" as const);
   const cameraRef = useRef<CameraView>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const createScan = useCreateScan();
-  const createContact = useCreateContact();
-  const { isOnline, enqueueScan } = useOffline();
+  const { isOnline, enqueueScan, captureOwner } = useOffline();
   const { activeEventId, activeEventName, language } = useSettings();
   const eventId = activeEventId ?? null;
 
@@ -350,11 +352,49 @@ export default function CaptureCameraScreen() {
     return raw?.base64 ? `data:image/jpeg;base64,${raw.base64}` : "card";
   }, [measureFrame, winW, winH]);
 
-  // #3 Rapid — OCR + save happen in the background so the camera frees instantly.
+  const queueLabel = useCallback(
+    () => (source === "signature" ? t("scanReview.sourceSignature") : t("scanReview.sourceCard")),
+    [source, t],
+  );
+
+  // Keep a capture on the device: while offline, or when sending it failed for
+  // a reason that is not the photo's fault. `progress` = the server already
+  // read the card (only the contact is missing), so no photo is stored again.
+  const keepForLater = useCallback(
+    (
+      imageData: string | null,
+      gps: Gps,
+      progress?: { scanId: number; extracted: ExtractedCardData },
+      // The account that took the photo (read before anything was sent): a
+      // capture kept after a failed send belongs to it, whoever is signed in by then.
+      capturedBy?: string | null,
+    ): Promise<EnqueueResult> =>
+      enqueueScan(
+        imageData,
+        {
+          label: queueLabel(),
+          source,
+          owner: capturedBy,
+          appLanguage: language === "ar" ? ("ar" as const) : ("en" as const),
+          eventId,
+          latitude: gps.latitude,
+          longitude: gps.longitude,
+          gpsAccuracy: gps.gpsAccuracy,
+        },
+        progress,
+      ),
+    [enqueueScan, queueLabel, source, language, eventId],
+  );
+
+  // #3 Rapid — the card is read in the background so the camera frees instantly.
+  //
+  // Owner ruling: no CRM contact is created from an unreviewed card reading.
+  // The reading (scan id + extracted fields) is kept on the device as a card
+  // WAITING FOR REVIEW, for the account that took the photo; the contact is
+  // created only when the user opens it (Sync Center / Home) and taps Save.
   //
   // perfTiming carries the device-side capture metrics captured before the call
-  // so the background task can assemble and record a complete ScanMetric once
-  // both OCR and contact creation finish.
+  // so the background task can assemble and record a complete ScanMetric.
   const processRapid = useCallback(
     async (
       imageData: string,
@@ -369,11 +409,13 @@ export default function CaptureCameraScreen() {
         tStart: number;
       } | null,
       quality: CaptureQuality | null,
+      capturedBy: string | null,
     ) => {
       const tOcr = Date.now();
+      let scan: Awaited<ReturnType<typeof createScan.mutateAsync>>;
       try {
         scanLog("rapid: OCR started", { bytes: imageData.length, language });
-        const scan = await createScan.mutateAsync({
+        scan = await createScan.mutateAsync({
           data: {
             imageData,
             appLanguage: language,
@@ -386,43 +428,64 @@ export default function CaptureCameraScreen() {
             qualityMeta: quality?.meta ?? null,
           },
         });
-        const uploadAndOcrMs = Date.now() - tOcr;
-        const extracted = scan.extractedData ?? {};
-        scanLog("rapid: OCR completed", { confidence: scan.confidence, uploadAndOcrMs });
-        const tContact = Date.now();
-        await createContact.mutateAsync({ data: extractedToContact(extracted, gps, eventId) });
-        const contactMs = Date.now() - tContact;
-        const totalMs = perfTiming ? Date.now() - perfTiming.tStart : uploadAndOcrMs + contactMs;
-        scanLog("rapid: contact saved", { contactMs, totalMs });
-        if (__DEV__ && perfTiming) {
-          addScanMetric({
-            id: String(perfTiming.tStart),
-            ts: perfTiming.tStart,
-            mode: "rapid",
-            source,
-            captureRawMs: perfTiming.captureRawMs,
-            processMs: perfTiming.processMs,
-            uploadAndOcrMs,
-            contactMs,
-            totalMs,
-            captureW: perfTiming.srcW,
-            captureH: perfTiming.srcH,
-            uploadW: perfTiming.outW,
-            payloadKb: perfTiming.payloadKb,
-            confidence: scan.confidence ?? null,
-          });
-        }
-        setSavedCount((c) => c + 1);
-        setLastSaved(contactDisplayName(extracted, t("capture.newContactFallback")));
       } catch (e) {
         scanLog("rapid: FAILED", {
           status: e instanceof ApiError ? e.status : undefined,
           message: e instanceof Error ? e.message : String(e),
         });
+        // Phase 2 Batch 1: a rapid capture is not dropped when reading it failed
+        // for a reason that is not the photo's fault (no connection, session
+        // ended, AI unavailable or over budget). The photo is kept on the device
+        // and read later; it, too, waits for the user's review afterwards.
+        const d = describeScanFailure(e);
+        const reason = d.serverMessage || t(d.key);
+        if (worthKeepingForLater(d.kind)) {
+          const kept = await keepForLater(imageData, gps, undefined, capturedBy);
+          if (kept.ok) {
+            setSavedCount((c) => c + 1);
+            setLastSaved(t("capture.offlineSuffix", { label: queueLabel() }));
+            setErrorMsg(`${reason} ${t("capture.keptForLater")}`);
+            return;
+          }
+        }
         setFailedCount((c) => c + 1);
+        setErrorMsg(reason);
+        return;
       }
+      const uploadAndOcrMs = Date.now() - tOcr;
+      const extracted = scan.extractedData ?? {};
+      scanLog("rapid: OCR completed", { confidence: scan.confidence, uploadAndOcrMs });
+      // The reading waits for the user's review; no contact request is made here.
+      const kept = await keepForLater(null, gps, { scanId: scan.id, extracted }, capturedBy);
+      if (!kept.ok) {
+        const msg = enqueueFailureKeys(kept.reason);
+        setFailedCount((c) => c + 1);
+        setErrorMsg(t(msg.body));
+        return;
+      }
+      const totalMs = perfTiming ? Date.now() - perfTiming.tStart : uploadAndOcrMs;
+      if (__DEV__ && perfTiming) {
+        addScanMetric({
+          id: String(perfTiming.tStart),
+          ts: perfTiming.tStart,
+          mode: "rapid",
+          source,
+          captureRawMs: perfTiming.captureRawMs,
+          processMs: perfTiming.processMs,
+          uploadAndOcrMs,
+          contactMs: 0,
+          totalMs,
+          captureW: perfTiming.srcW,
+          captureH: perfTiming.srcH,
+          uploadW: perfTiming.outW,
+          payloadKb: perfTiming.payloadKb,
+          confidence: scan.confidence ?? null,
+        });
+      }
+      setSavedCount((c) => c + 1);
+      setLastSaved(t("capture.readyForReview", { name: contactDisplayName(extracted, t("capture.newContactFallback")) }));
     },
-    [createScan, createContact, eventId, language, source, captureSource, t],
+    [createScan, eventId, language, source, captureSource, t, keepForLater, queueLabel],
   );
 
   // Phase 7: turn raw failures into specific, actionable messages instead of a
@@ -430,19 +493,12 @@ export default function CaptureCameraScreen() {
   // maps by HTTP status, then detects offline/network/timeout faults.
   const captureErrorMessage = useCallback(
     (err: unknown): string => {
-      if (err instanceof ApiError) {
-        // Batch 7: shared mapper — adds AI budget/rate-limit (429), AI-disabled
-        // (403 code) and no-readable-card (422) handling on top of the status map.
-        const d = describeScanError(err.status, err.data);
-        return d.serverMessage || t(d.key);
-      }
-      if (
-        err instanceof TypeError ||
-        (err instanceof Error && /network|fetch|timeout|connection/i.test(err.message))
-      ) {
-        return t("capture.errNetwork");
-      }
-      return t("capture.captureFailed");
+      // Phase 2 Batch 1: one shared classification (lib/api-failure.ts) for the
+      // camera, batch review, scan review and the Assistant — AI budget, rate
+      // limit, AI off / not configured / unavailable, no readable card, image
+      // refused, no connection, session ended.
+      const d = describeScanFailure(err);
+      return d.serverMessage || t(d.key);
     },
     [t],
   );
@@ -453,6 +509,10 @@ export default function CaptureCameraScreen() {
     setErrorMsg(null);
     if (Platform.OS !== "web") Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
 
+    // The photo taken in this run, so a failed send can still keep it — for the
+    // account that is signed in NOW, not for whoever is signed in when it fails.
+    const capturedBy = captureOwner();
+    let captured: { imageData: string; gps: Gps } | null = null;
     try {
       const tStart = Date.now();
       const imageData = await captureImage();
@@ -461,6 +521,7 @@ export default function CaptureCameraScreen() {
       const payloadKb = Math.round((imageData.length * 0.75) / 1024);
       scanLog("image captured", { mode, source, captureMs, payloadKb, pictureSize });
       const gps = { ...gpsRef.current };
+      captured = { imageData, gps };
 
       // On-device capture quality (advisory). Pixel analysis of the CROPPED
       // card thumbnail (exposure + edge sharpness) — surfaced as a transient
@@ -545,7 +606,10 @@ export default function CaptureCameraScreen() {
               });
             }
           } catch (e) {
-            if (setBatchOcrResult(batchId, { status: "error", extracted: null, scanId: null }, batchSession)) {
+            // The reason travels with the result, so batch review shows the same
+            // specific message the camera would (AI unavailable, budget, no card…).
+            const d = describeScanFailure(e);
+            if (setBatchOcrResult(batchId, { status: "error", extracted: null, scanId: null, errorKey: d.key, errorKind: d.kind }, batchSession)) {
               setPendingOcr(getPendingOcrCount());
             }
             scanLog("batch: OCR error", {
@@ -561,19 +625,12 @@ export default function CaptureCameraScreen() {
       // Offline: the image needs server-side OCR we can't run here, so queue
       // the raw capture — it's OCR'd and turned into a contact on sync.
       if (!isOnline) {
-        const queueLabel = source === "signature" ? t("scanReview.sourceSignature") : t("scanReview.sourceCard");
-        const meta = {
-          label: queueLabel,
-          source,
-          appLanguage: language === "ar" ? ("ar" as const) : ("en" as const),
-          eventId,
-          latitude: gps.latitude,
-          longitude: gps.longitude,
-          gpsAccuracy: gps.gpsAccuracy,
-        };
-        if (!enqueueScan(imageData, meta)) {
-          // No signed-in tenant account: nothing is kept (fail closed).
-          setErrorMsg(t("sync.notSignedInBody"));
+        const kept = await keepForLater(imageData, gps, undefined, capturedBy);
+        if (!kept.ok) {
+          // NOT kept — no signed-in tenant account, the device is out of space
+          // or refused to store it. Say exactly that; never count it as saved.
+          setErrorMsg(t(enqueueFailureKeys(kept.reason).body));
+          if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
           return;
         }
         if (mode === "single") {
@@ -586,7 +643,7 @@ export default function CaptureCameraScreen() {
         // rapid: queued; keep the camera open for the next capture.
         setRapidCount((c) => c + 1);
         setSavedCount((c) => c + 1);
-        setLastSaved(t("capture.offlineSuffix", { label: queueLabel }));
+        setLastSaved(t("capture.offlineSuffix", { label: queueLabel() }));
         if (Platform.OS !== "web") Haptics.selectionAsync();
         return;
       }
@@ -672,12 +729,24 @@ export default function CaptureCameraScreen() {
       const rapidPerfTiming = capturePerfRef.current
         ? { ...capturePerfRef.current, payloadKb, tStart }
         : null;
-      void processRapid(imageData, gps, rapidPerfTiming, quality);
+      void processRapid(imageData, gps, rapidPerfTiming, quality, capturedBy);
     } catch (e) {
       scanLog("capture: FAILED", {
         status: e instanceof ApiError ? e.status : undefined,
         message: e instanceof Error ? e.message : String(e),
       });
+      // Sending failed for a reason that is not the photo's fault (connection
+      // lost, session ended, AI unavailable): keep the photo instead of asking
+      // the user to find the card and take it again.
+      const d = describeScanFailure(e);
+      if (captured && mode !== "batch" && worthKeepingForLater(d.kind)) {
+        const kept = await keepForLater(captured.imageData, captured.gps, undefined, capturedBy);
+        if (kept.ok) {
+          setErrorMsg(`${d.serverMessage || t(d.key)} ${t("capture.keptForLater")}`);
+          if (Platform.OS !== "web") Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+          return;
+        }
+      }
       setErrorMsg(captureErrorMessage(e));
       if (Platform.OS !== "web") {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
@@ -785,12 +854,14 @@ export default function CaptureCameraScreen() {
         colors={["rgba(0,0,0,0.8)", "transparent"]}
         style={[styles.topOverlay, { paddingTop: topPad + 12 }]}
       >
-        <View style={styles.topRow}>
+        <View style={[styles.topRow, { flexDirection: rowDir }]}>
           <Pressable onPress={() => router.back()} hitSlop={12} style={styles.closeBtn}>
             <Feather name="x" size={24} color="#FFFFFF" />
           </Pressable>
           <View style={[styles.modePill, { backgroundColor: colors.primary }]}>
-            <Text style={styles.modePillText}>{mode.toUpperCase()}</Text>
+            <Text style={styles.modePillText}>
+              {t(mode === "rapid" ? "capture.modeRapid" : mode === "batch" ? "capture.modeBatch" : "capture.modeSingle").toUpperCase()}
+            </Text>
           </View>
           <View style={{ width: 44 }} /> {/* Spacer to balance the row */}
         </View>
@@ -802,7 +873,7 @@ export default function CaptureCameraScreen() {
           {/* MOBILE-R2 — the event every capture on this screen is saved with, or an explicit "No Event" badge */}
           <View
             accessibilityLabel={eventId ? (activeEventName ?? "") : t("capture.noEventBadge")}
-            style={[styles.eventChip, { backgroundColor: eventId ? "rgba(255,255,255,0.18)" : "rgba(245,158,11,0.28)", borderColor: eventId ? "rgba(255,255,255,0.35)" : "#F59E0B" }]}
+            style={[styles.eventChip, { flexDirection: rowDir, backgroundColor: eventId ? "rgba(255,255,255,0.18)" : "rgba(245,158,11,0.28)", borderColor: eventId ? "rgba(255,255,255,0.35)" : "#F59E0B" }]}
           >
             <Feather name={eventId ? "map-pin" : "calendar"} size={12} color="#FFFFFF" />
             <Text style={styles.eventChipText} numberOfLines={1}>
@@ -825,10 +896,10 @@ export default function CaptureCameraScreen() {
       <View style={[styles.feedbackContainer, { top: topPad + 120 }]} pointerEvents="none">
         {/* Rapid feedback */}
         {mode === "rapid" && rapidCount > 0 ? (
-          <View style={styles.rapidBanner}>
+          <View style={[styles.rapidBanner, { flexDirection: rowDir }]}>
             <Feather name="check-circle" size={18} color="#FFFFFF" />
             <Text style={styles.rapidBannerText}>
-              {t("capture.savedCount", { count: savedCount })}
+              {t("capture.toReviewCount", { count: savedCount })}
               {failedCount > 0 ? t("capture.failedSuffix", { count: failedCount }) : ""}
               {lastSaved ? ` · ${lastSaved}` : ""}
             </Text>
@@ -837,7 +908,7 @@ export default function CaptureCameraScreen() {
 
         {/* Batch counter */}
         {mode === "batch" && batchCount > 0 ? (
-          <View style={[styles.rapidBanner, { backgroundColor: "#FB923C" }]}>
+          <View style={[styles.rapidBanner, { backgroundColor: "#FB923C", flexDirection: rowDir }]}>
             <Feather name="layers" size={18} color="#FFFFFF" />
             <Text style={styles.rapidBannerText}>
               {pendingOcr > 0
@@ -849,9 +920,9 @@ export default function CaptureCameraScreen() {
 
         {/* Error feedback */}
         {errorMsg ? (
-          <View style={[styles.errorBanner]}>
+          <View style={[styles.errorBanner, { flexDirection: rowDir }]}>
             <Feather name="alert-circle" size={18} color="#FFFFFF" />
-            <Text style={styles.rapidBannerText}>{errorMsg}</Text>
+            <Text style={[styles.rapidBannerText, { textAlign: isRTL ? "right" : "left" }]}>{errorMsg}</Text>
           </View>
         ) : null}
       </View>
@@ -859,7 +930,7 @@ export default function CaptureCameraScreen() {
       {/* Capture-quality indicator (advisory, transient) */}
       {qualityBand ? (
         <View
-          style={[styles.qualityBanner, { bottom: insets.bottom + 160, backgroundColor: qualityBand.color }]}
+          style={[styles.qualityBanner, { bottom: insets.bottom + 160, backgroundColor: qualityBand.color, flexDirection: rowDir }]}
           pointerEvents="none"
         >
           <Feather name={qualityBand.icon} size={16} color="#FFFFFF" />
@@ -906,7 +977,7 @@ export default function CaptureCameraScreen() {
             onPress={finishBatch}
             accessibilityRole="button"
             accessibilityLabel={t("capture.done")}
-            style={({ pressed }) => [styles.doneBtn, { backgroundColor: "rgba(255,255,255,0.2)", opacity: pressed ? 0.7 : 1 }]}
+            style={({ pressed }) => [styles.doneBtn, { backgroundColor: "rgba(255,255,255,0.2)", opacity: pressed ? 0.7 : 1, flexDirection: rowDir }]}
           >
             <Text style={styles.doneBtnText}>
               {batchCount > 0
@@ -915,7 +986,7 @@ export default function CaptureCameraScreen() {
                   : t("capture.doneReview", { count: batchCount })
                 : t("capture.done")}
             </Text>
-            <Feather name="chevron-right" size={20} color="#FFFFFF" />
+            <Feather name="chevron-right" directional size={20} color="#FFFFFF" />
           </Pressable>
         ) : null}
       </View>
@@ -992,6 +1063,9 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
     zIndex: 20,
+    // Phase 2 Batch 1: a long message (an AI or storage explanation, Arabic
+    // text) wraps inside the screen instead of running off both edges.
+    paddingHorizontal: 16,
   },
   rapidBanner: {
     flexDirection: "row",
@@ -1001,13 +1075,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingVertical: 12,
     borderRadius: 999,
+    maxWidth: "100%",
     shadowColor: "#000",
     shadowOffset: { width: 0, height: 4 },
     shadowOpacity: 0.3,
     shadowRadius: 8,
     elevation: 5,
   },
-  rapidBannerText: { color: "#FFFFFF", fontSize: 15, fontFamily: FONT.semibold },
+  rapidBannerText: { color: "#FFFFFF", fontSize: 15, lineHeight: 21, fontFamily: FONT.semibold, flexShrink: 1 },
   qualityBanner: {
     position: "absolute",
     alignSelf: "center",
@@ -1026,7 +1101,9 @@ const styles = StyleSheet.create({
     backgroundColor: "#EF4444",
     paddingHorizontal: 20,
     paddingVertical: 12,
-    borderRadius: 999,
+    // rounded, not a pill: its text may run over several lines
+    borderRadius: 20,
+    maxWidth: "100%",
   },
   bottomBar: {
     position: "absolute",

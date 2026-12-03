@@ -191,6 +191,25 @@ cost allowances sized for Gemini are reached that much sooner. Therefore: `0042`
 then the deployment without a Claude key, then the owner saves an explicit policy
 (model per provider, spending limits), and only then is the key configured.
 
+**Restricted acceptance mode (release that contains it).** Without it, any key — Gemini or
+Claude — serves every company the moment it is installed. With it, the activation order
+is: (1) save restricted acceptance mode **on**, with the allow-list holding only the
+synthetic acceptance company (or empty), together with the explicit policy above —
+before **any** key; (2) install the key; (3) live acceptance on the listed company only;
+(4) widen the list company by company, each addition confirmed; (5) lift the restriction
+last, by an owner decision. Every step is a "Save restriction" in Settings (confirmed,
+audited as `platform.ai_acceptance_restriction.update`, no restart); the restriction is
+stored under its own key (`ai_acceptance_restriction`), which a release without the mode
+neither reads nor rewrites. The procedure is `docs/AI_PROVIDER_OPERATIONS.md` §2a.
+
+**Rule for every rollback, roll-forward and restore** (`docs/AI_PROVIDER_OPERATIONS.md`
+§2a): **before any application rollback**, disable the providers or remove the keys — a
+release without the mode serves every company with any key. **After a roll-forward, or
+after any restore of `platform_settings` from a backup, and before enabling any provider
+or key**, check that `GET /api/platform/ai/providers` shows `policy.acceptanceRestricted:
+true` with the intended allow-list and `restriction.damaged: false` (a backup taken before
+the restriction was first saved restores it as off: save it again first).
+
 ### 4.3 Merge and retarget order
 
 Every push to `develop` deploys. Each wave is one fast-forward push of an existing commit;
@@ -223,7 +242,7 @@ documentation deployment.
 | 1 | as in the Plan Builder procedure §6 (R1 before, R2 after the backfill) | redeploy `6a8dad1` under its own authorization; the freeze stays | additive objects stay; never dropped |
 | 2 | failed health check → automatic; green health with a failed sign-in, 5xx or an entitlement difference → manual | redeploy `d1e884b` | none to repair. Manual prices entered in wave 2 in a non-two-decimal currency would be misread by the older editor |
 | `0042` | any error | nothing was applied; stop; a new attempt needs a new authorization | — |
-| 3 | as wave 2 | redeploy `740f581` | `platform_settings` and a saved policy stay, ignored, and are intact on return; run the `ai_settings` check of §3.1 |
+| 3 | as wave 2 | **first**, if any provider key is installed: disable the providers in Settings or remove the keys (§4.2); then redeploy `740f581` | `platform_settings`, a saved policy and the saved acceptance restriction stay, ignored, and are intact on return; run the `ai_settings` check of §3.1; on return, check the restriction (§4.2) before enabling any provider or key |
 
 ### 4.6 Stop conditions
 
@@ -241,6 +260,10 @@ documentation deployment.
 - A backfill verdict other than `DRY_RUN_OK` / `APPLIED`.
 - Live providers: a rejected key, a stopped account, a call attributed to the wrong
   provider, a cost that does not match the price table.
+- Restricted acceptance mode: before installing or enabling a key — or after a rollback,
+  roll-forward or restore — `GET /api/platform/ai/providers` not showing
+  `policy.acceptanceRestricted: true` with the intended allow-list, or showing
+  `restriction.damaged: true`; an AI ledger row of a company that is not on the list.
 
 ## 5. Backup health — open blocker
 

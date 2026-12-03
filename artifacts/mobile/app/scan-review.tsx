@@ -26,12 +26,14 @@ import {
   ApiError,
   type CaptureAnalysis,
   type CaptureFields,
+  type ContactInput,
   type ContactMatch,
   type ExistingContactFound,
   type ExtractedCardData,
   type ExtractedCardOriginal,
   type FieldValidation,
   getBaseUrl,
+  getScan,
   type LeadScorePreview,
   type OrganizationMatch,
   type SmartSuggestion,
@@ -54,7 +56,13 @@ import { useOffline } from "@/contexts/OfflineContext";
 import { useSettings } from "@/contexts/SettingsContext";
 import { useColors } from "@/hooks/useColors";
 import { useLocale } from "@/hooks/useLocale";
+import { alreadySavedContactId } from "@/lib/api-failure";
+import { trustedCardImageUrl } from "@/lib/card-image-url";
 import { formatGregorian } from "@/lib/date";
+import { reviewEventId } from "@/lib/offline-queue-model";
+import { enqueueFailureKeys } from "@/lib/offline-queue-store-model";
+import { saveReviewedOnline, withoutCardImage } from "@/lib/review-save";
+import { scanActionFailureKey } from "@/lib/scan-error";
 
 function parseNum(v?: string): number | null {
   if (!v) return null;
@@ -89,6 +97,10 @@ export default function ScanReviewScreen() {
     acc?: string;
     scanId?: string;
     meta?: string;
+    /** A capture waiting for review in the offline queue (Sync Center): its contact is created only by Save here. */
+    reviewItemId?: string;
+    /** The event the capture was made at ("" = no event); a capture reviewed later keeps it. */
+    eventId?: string;
   }>();
   const scanMeta = useMemo(() => {
     try {
@@ -107,9 +119,17 @@ export default function ScanReviewScreen() {
     }
   }, [params.meta]);
   const createContact = useCreateContact();
-  const { isOnline, enqueueContact } = useOffline();
+  const { isOnline, enqueueContact, captureOwner, completeReview, saveReviewedOffline, reviewItem } = useOffline();
+  // One save at a time: a second tap while the first is being stored or sent must not queue the card twice.
+  const savingRef = useRef(false);
   const { activeEventId } = useSettings();
-  const eventId = activeEventId ?? null;
+  const reviewItemId = typeof params.reviewItemId === "string" && params.reviewItemId.length > 0 ? params.reviewItemId : null;
+  // The queued capture this review saves (null once it is gone).
+  const queuedForReview = useMemo(() => (reviewItemId ? reviewItem(reviewItemId) : null), [reviewItemId, reviewItem]);
+  const capturedEventId = /^[1-9][0-9]{0,9}$/.test(params.eventId ?? "") ? Number(params.eventId) : null;
+  // A capture reviewed later keeps the event it was captured at — "no event"
+  // included — and never takes the event that is active when it is reviewed.
+  const eventId = reviewItemId ? (queuedForReview ? reviewEventId(queuedForReview) : capturedEventId) : activeEventId ?? null;
   const gps = {
     latitude: parseNum(params.lat),
     longitude: parseNum(params.lng),
@@ -135,7 +155,8 @@ export default function ScanReviewScreen() {
   });
 
   const { token } = useAuth();
-  const scanId = params.scanId ? Number(params.scanId) : 0;
+  // A route parameter is untrusted text: only a positive integer names a scan.
+  const scanId = /^[1-9][0-9]{0,9}$/.test(params.scanId ?? "") ? Number(params.scanId) : 0;
   const reprocess = useReprocessScan();
   const rerunAi = useScoreScan();
   const replaceImage = useReplaceScanImage();
@@ -147,7 +168,7 @@ export default function ScanReviewScreen() {
   // review existing). The submitted payload is retained so the chosen
   // resolution can be replayed with an explicit dedupeResolution.
   const [existingMatch, setExistingMatch] = useState<ExistingContactFound | null>(null);
-  const [pendingPayload, setPendingPayload] = useState<Record<string, unknown> | null>(null);
+  const [pendingPayload, setPendingPayload] = useState<ContactInput | null>(null);
   const [resolving, setResolving] = useState(false);
 
   // Build the contact-form value object from OCR extraction. Used to seed the
@@ -178,9 +199,18 @@ export default function ScanReviewScreen() {
 
   // Live source-of-truth for the review form. Kept in sync via ContactForm's
   // onChange so the intelligence panel can analyze edits and Apply can write back.
-  const [formValues, setFormValues] = useState<ContactFormValues>(() =>
-    buildFormValues(extracted),
-  );
+  // A contact draft an older build queued without review also carries what was
+  // typed with it (notes, organization): shown here, never dropped.
+  const [formValues, setFormValues] = useState<ContactFormValues>(() => {
+    const values = buildFormValues(extracted);
+    const draft = queuedForReview?.kind === "contact" ? queuedForReview.payload : undefined;
+    if (!draft) return values;
+    return {
+      ...values,
+      notes: typeof draft.notes === "string" && draft.notes.trim() !== "" ? draft.notes : values.notes,
+      organizationId: typeof draft.organizationId === "number" ? draft.organizationId : values.organizationId,
+    };
+  });
 
   // Capture Intelligence (Stage 5E): additive, advisory-only analysis of the
   // captured fields. Never auto-applies, auto-links, or auto-merges.
@@ -223,9 +253,10 @@ export default function ScanReviewScreen() {
   const [rotation, setRotation] = useState(0);
 
   const ocrLang = language === "ar" ? "ar" : "en";
-  const base = getBaseUrl();
-  const imageUri =
-    scanId && base ? `${base}/api/scans/${scanId}/image?v=${imageVersion}` : null;
+  // The scan image is requested with the session token: only the API's own
+  // scan-image route on the configured API origin (lib/card-image-url.ts).
+  const imagePath = scanId > 0 ? trustedCardImageUrl(`/api/scans/${scanId}/image`, getBaseUrl()) : null;
+  const imageUri = imagePath ? `${imagePath}?v=${imageVersion}` : null;
   const imageHeaders = token ? { Authorization: `Bearer ${token}` } : undefined;
 
   const scale = useSharedValue(1);
@@ -260,8 +291,9 @@ export default function ScanReviewScreen() {
         setFormValues(buildFormValues(res.extractedData));
         setFormKey((k) => k + 1);
       }
-    } catch {
-      Alert.alert(t("scanReview.reprocessErrorTitle"), t("scanReview.reprocessErrorBody"));
+    } catch (err) {
+      // Same causes, same advice as on the camera screen (AI unavailable, budget, no card, no connection…).
+      Alert.alert(t("scanReview.reprocessErrorTitle"), t(scanActionFailureKey(err, "scanReview.reprocessErrorBody")));
     }
   }
 
@@ -270,8 +302,8 @@ export default function ScanReviewScreen() {
     try {
       const res = await rerunAi.mutateAsync({ id: scanId });
       setScorePreview(res);
-    } catch {
-      Alert.alert(t("scanReview.aiErrorTitle"), t("scanReview.aiErrorBody"));
+    } catch (err) {
+      Alert.alert(t("scanReview.aiErrorTitle"), t(scanActionFailureKey(err, "scanReview.aiErrorBody")));
     }
   }
 
@@ -304,8 +336,8 @@ export default function ScanReviewScreen() {
         setFormValues(buildFormValues(res.extractedData));
         setFormKey((k) => k + 1);
       }
-    } catch {
-      Alert.alert(t("scanReview.replaceErrorTitle"), t("scanReview.replaceErrorBody"));
+    } catch (err) {
+      Alert.alert(t("scanReview.replaceErrorTitle"), t(scanActionFailureKey(err, "scanReview.replaceErrorBody")));
     }
   }
 
@@ -356,13 +388,19 @@ export default function ScanReviewScreen() {
   }, [extracted, t]);
 
   async function handleSave(values: ContactFormValues) {
-    const payload = {
+    await runOnce(() => saveReviewed(values));
+  }
+
+  async function saveReviewed(values: ContactFormValues) {
+    // The account saving this card (read before anything is sent).
+    const savedBy = captureOwner();
+    const payload: ContactInput = {
       ...toContactPayload(values),
       eventId,
       latitude: gps.latitude,
       longitude: gps.longitude,
       gpsAccuracy: gps.gpsAccuracy,
-      cardImageUrl: params.scanId ? `/api/scans/${params.scanId}/image` : null,
+      cardImageUrl: scanId > 0 ? `/api/scans/${scanId}/image` : null,
       // Link the originating scan so the created (or matched) contact records
       // this capture as a permanent interaction.
       scanId: scanId || undefined,
@@ -371,43 +409,103 @@ export default function ScanReviewScreen() {
       // records the interaction as NFC. Other modes keep their existing payload.
       ...(params.source === "nfc" ? { source: "nfc" } : {}),
     };
-    if (!isOnline) {
+    // Keep the reviewed contact on the device (it still carries its scan id, so
+    // the sync links it to the card that was read). The form stays open — and
+    // the user is told why — when it could NOT be kept.
+    const keepOffline = async (body: ContactInput, answerLost = false) => {
       const label =
-        [payload.firstName, payload.lastName].filter(Boolean).join(" ") ||
-        payload.contactCompany ||
+        [body.firstName, body.lastName].filter(Boolean).join(" ") ||
+        body.contactCompany ||
         t("contacts.newContact");
-      const kept = enqueueContact(payload, {
+      const meta = {
         label,
         source: params.source ?? "card",
         eventId,
         latitude: gps.latitude,
         longitude: gps.longitude,
         gpsAccuracy: gps.gpsAccuracy,
-      });
-      if (!kept) {
-        Alert.alert(t("sync.notSignedInTitle"), t("sync.notSignedInBody"));
+        owner: savedBy,
+        answerLost,
+      };
+      // A card from the review queue is replaced, in one stored change, by the
+      // reviewed contact; it names the scan, so it is never created twice.
+      const kept = reviewItemId ? await saveReviewedOffline(reviewItemId, body, meta) : await enqueueContact(body, meta);
+      if (!kept.ok) {
+        const msg = enqueueFailureKeys(kept.reason);
+        Alert.alert(t(msg.title), t(msg.body));
         return;
       }
       router.replace("/contacts");
+    };
+    if (!isOnline) {
+      await keepOffline(payload);
       return;
     }
-    try {
-      await createContact.mutateAsync({ data: payload });
-      router.replace("/contacts");
-    } catch (err) {
-      // A high-confidence existing contact was detected. The server does NOT
-      // merge — surface the match and let the user resolve it explicitly.
-      if (
-        err instanceof ApiError &&
-        err.status === 409 &&
-        (err.data as ExistingContactFound | undefined)?.code === "existing_contact_found"
-      ) {
-        setPendingPayload(payload);
-        setExistingMatch(err.data as ExistingContactFound);
-        return;
+    const send = async (body: ContactInput) => {
+      const outcome = await saveReviewedOnline(body, { fromReviewQueue: reviewItemId !== null }, {
+        getScan: (id) => getScan(id),
+        createContact: (data) => createContact.mutateAsync({ data }),
+      });
+      switch (outcome.kind) {
+        case "saved":
+          if (reviewItemId) await completeReview(reviewItemId);
+          router.replace("/contacts");
+          return;
+        case "already-saved":
+          // This card is already a contact: nothing was created a second time.
+          createContact.reset();
+          if (reviewItemId) await completeReview(reviewItemId);
+          router.replace(`/contact/${outcome.contactId}`);
+          return;
+        case "keep-offline":
+          // The connection dropped (or the session ended) while saving: the reviewed
+          // details are kept and sent later instead of being lost with this screen.
+          await keepOffline(body, outcome.answerLost);
+          return;
+        case "card-gone":
+          // The server no longer holds this card (its scan was deleted). The details
+          // are saved without the card image only when the user chooses so.
+          createContact.reset();
+          Alert.alert(t("scanReview.cardGoneTitle"), t("scanReview.cardGoneBody"), [
+            { text: t("common.cancel"), style: "cancel" },
+            { text: t("scanReview.saveWithoutImage"), onPress: () => void runOnce(() => send(withoutCardImage(body))) },
+          ]);
+          return;
+        case "existing-match":
+          // A high-confidence existing contact was detected. The server does NOT
+          // merge — surface the match and let the user resolve it explicitly.
+          setPendingPayload(body);
+          setExistingMatch(outcome.match);
+          return;
+        case "failed":
+          // Surfaced via createContact.isError below.
+          return;
       }
-      // Other errors surfaced via createContact.isError below.
+    };
+    await send(payload);
+  }
+
+  // One save at a time, also for a choice made later in a dialog.
+  async function runOnce(action: () => Promise<void>) {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    try {
+      await action();
+    } finally {
+      savingRef.current = false;
     }
+  }
+
+  // This card is already saved as a contact (409 scan_already_saved): nothing new
+  // was created — complete the review and open that contact.
+  async function openAlreadySaved(err: unknown): Promise<boolean> {
+    const savedId = alreadySavedContactId(err);
+    if (savedId === null) return false;
+    createContact.reset();
+    setExistingMatch(null);
+    if (reviewItemId) await completeReview(reviewItemId);
+    router.replace(`/contact/${savedId}`);
+    return true;
   }
 
   // Record this capture as a new interaction on the already-existing contact
@@ -425,9 +523,10 @@ export default function ScanReviewScreen() {
         },
       });
       setExistingMatch(null);
+      if (reviewItemId) await completeReview(reviewItemId);
       router.replace(`/contact/${targetId}`);
-    } catch {
-      // surfaced via createContact.isError
+    } catch (err) {
+      await openAlreadySaved(err); // otherwise surfaced via createContact.isError
     } finally {
       setResolving(false);
     }
@@ -442,9 +541,10 @@ export default function ScanReviewScreen() {
         data: { ...pendingPayload, dedupeResolution: "create_separate" },
       });
       setExistingMatch(null);
+      if (reviewItemId) await completeReview(reviewItemId);
       router.replace("/contacts");
-    } catch {
-      // surfaced via createContact.isError
+    } catch (err) {
+      await openAlreadySaved(err); // otherwise surfaced via createContact.isError
     } finally {
       setResolving(false);
     }

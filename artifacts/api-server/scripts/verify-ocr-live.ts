@@ -167,8 +167,12 @@ async function main() {
   });
   if (cu.status !== 201) throw new Error(`user create failed: ${cu.status}`);
   const adminToken = await loginToken({ email: adminEmail, password: PW });
+  // The ai_invocations rows of this run are NOT deleted: the ledger is append-only, the
+  // calls were billed, and the platform's monthly spend per provider (spending limits,
+  // Settings → AI Providers, the comparison with the provider's console) is summed from
+  // it. Deleting the company below detaches them (company_id / user_id → NULL, the
+  // schema's ON DELETE SET NULL), exactly as for any deleted tenant.
   const cleanup = async () => {
-    await db.delete(aiInvocationsTable).where(eq(aiInvocationsTable.companyId, companyId));
     await db.delete(aiUsageReservationsTable).where(eq(aiUsageReservationsTable.companyId, companyId));
     await db.delete(aiSettingsTable).where(eq(aiSettingsTable.companyId, companyId));
     await db.delete(scansTable).where(eq(scansTable.companyId, companyId));
@@ -185,7 +189,13 @@ async function main() {
     if (st.status !== 200) throw new Error(`ai settings failed: ${st.status} ${await st.text()}`);
     await setOverride(platformToken, companyId, wanted);
     pinned = true;
-    const health = (await (await api("GET", "/ai/health", adminToken)).json()) as { provider?: string; model?: string; configured?: boolean };
+    const health = (await (await api("GET", "/ai/health", adminToken)).json()) as { provider?: string | null; model?: string | null; configured?: boolean; status?: string };
+    if (health.status === "not_authorized") {
+      throw new Error(
+        `restricted acceptance mode is on and the throwaway company ${companyId} is not on the AI allow-list, so nothing can be served (and nothing was called). ` +
+          "Run the live acceptance through the product API as the listed acceptance company instead, or — by an owner decision — lift the restriction or add this company in Settings → AI Providers first.",
+      );
+    }
     if (health.provider !== wanted || health.configured !== true) {
       throw new Error(`the tenant would be served by "${health.provider}" (configured: ${health.configured}), not by "${wanted}" — is ${wanted} enabled in Settings → AI Providers, and is its key on the server?`);
     }

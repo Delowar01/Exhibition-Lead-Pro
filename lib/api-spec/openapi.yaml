@@ -1270,7 +1270,9 @@ paths:
         Platform owner only. The body carries the COMPLETE policy and the version it was read at.
         A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED
         (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A
-        stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT.
+        stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT. Restricted
+        acceptance mode is not part of this document: it has its own endpoint,
+        PUT /platform/ai/acceptance-restriction, and this save never changes it.
       requestBody:
         required: true
         content:
@@ -1286,6 +1288,53 @@ paths:
                 $ref: "#/components/schemas/PlatformAiProviders"
         "400":
           description: Invalid policy (AI_POLICY_INVALID; per-field issues in `context.issues`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Confirmation required (AI_POLICY_CONFIRMATION_REQUIRED) or version conflict (AI_POLICY_VERSION_CONFLICT)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The settings storage is not available in this database yet (AI_POLICY_STORAGE_UNAVAILABLE)
+
+  /platform/ai/acceptance-restriction:
+    put:
+      operationId: updatePlatformAiAcceptanceRestriction
+      tags: [platform]
+      summary: Replace restricted acceptance mode — which companies may use AI at all (audited; takes effect without a deployment)
+      description: >
+        Platform owner only. While `acceptanceRestricted` is true, AI serves ONLY the companies in
+        `allowedCompanyIds`: every other AI request (another company, or none) is refused with 403
+        AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback, and
+        without a ledger row. Stored as a document of its own (its own version, audit action
+        `platform.ai_acceptance_restriction.update`), so a release that predates it never rewrites
+        it. Every change of the mode, and every change of the allow-list while the mode is on, is
+        refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`)
+        until it is sent again with `confirm: true`; a change of the list while the mode is off
+        applies to nobody and is saved without one. A stale `expectedVersion` (the
+        `restriction.version` it was read at) is refused with 409 AI_POLICY_VERSION_CONFLICT. A
+        company added to the list must exist (400, POLICY_ALLOWED_COMPANY_UNKNOWN); one listed
+        before and deleted since is dropped. The answer is the same status as GET
+        /platform/ai/providers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePlatformAiAcceptanceRestriction"
+      responses:
+        "200":
+          description: The restriction as stored, with fresh status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlatformAiProviders"
+        "400":
+          description: Invalid restriction (AI_POLICY_INVALID; per-field issues in `context.issues`)
           content:
             application/json:
               schema:
@@ -2671,13 +2720,17 @@ paths:
                 $ref: "#/components/schemas/Contact"
         "409":
           description: >-
-            A probable existing contact was found (high-confidence match) and no
-            dedupeResolution was provided. Nothing was created; the client must present the
-            options to the user and re-submit with an explicit resolution.
+            Nothing was created. Either a probable existing contact was found
+            (high-confidence match) and no dedupeResolution was provided
+            (ExistingContactFound: the client must present the options to the user and
+            re-submit with an explicit resolution), or the scan named by scanId is already
+            saved as a live contact (ScanAlreadySaved: the save is complete).
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ExistingContactFound"
+                oneOf:
+                  - $ref: "#/components/schemas/ExistingContactFound"
+                  - $ref: "#/components/schemas/ScanAlreadySaved"
 
   /contacts/{id}:
     get:
@@ -9310,7 +9363,7 @@ components:
           description: Correlates this response with server logs (also returned as the X-Request-Id header).
         code:
           type: string
-          description: Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state).
+          description: Optional machine-readable error code (e.g. AI_RATE_LIMITED, AI_BUDGET_EXCEEDED, AI_DISABLED, AI_FEATURE_DISABLED, AI_NOT_CONFIGURED — 503 when no enabled AI provider holds a credential; no provider call is made; AI_PROVIDER_UNAVAILABLE — 503 when no AI provider could serve a card-reading request; AI_PLATFORM_LIMIT_REACHED — 503 when the platform's monthly AI spending limit for the provider is reached; AI_TENANT_NOT_AUTHORIZED — 403 when restricted acceptance mode is on and the caller's company is not on the platform's AI allow-list, refused before any rate limit, reservation, provider or fallback and without a ledger row; METRICS_UNAVAILABLE — 503 when GET /metrics cannot read the job-queue state).
         retryAfterSeconds:
           type: integer
           description: Present on rate-limit responses; mirrors the Retry-After header.
@@ -11226,6 +11279,11 @@ components:
           type: ["string", "null"]
         cardImageUrl:
           type: ["string", "null"]
+          description: >-
+            The captured card image: the relative path of a live scan image of the contact's
+            own tenant (`/api/scans/{scanId}/image`) or an inline
+            `data:image/(png|jpeg|webp);base64,…` image. A stored value of any other form is
+            returned as null (the stored row is not changed).
         eventId:
           type: ["integer", "null"]
         eventName:
@@ -11318,11 +11376,22 @@ components:
           type: ["integer", "null"]
         cardImageUrl:
           type: ["string", "null"]
+          maxLength: 13981039
+          pattern: "^(/api/scans/[1-9][0-9]{0,9}/image|data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2})$"
+          description: >-
+            The captured card image. Exactly one of two forms: the relative path of a scan
+            image of the SAME tenant (`/api/scans/{scanId}/image`, no host, no query), or an
+            inline `data:image/(png|jpeg|webp);base64,…` image no larger than the scan image
+            limit (10 MB decoded). Anything else is refused with 400; a path naming a scan of
+            another tenant or no scan is refused with 400 "Invalid cardImageUrl".
         scanId:
           type: ["integer", "null"]
           description: >-
             The scan (interaction) this contact is being created from. When set, the scan is
             permanently linked to the created (or matched) contact as an interaction record.
+            A scan already linked to a live contact is saved once: the server responds 409
+            ScanAlreadySaved with that contact and creates or re-links nothing (recording the
+            capture on that same contact with add_interaction stays allowed).
         dedupeResolution:
           type: ["string", "null"]
           enum: [add_interaction, create_separate, null]
@@ -12770,6 +12839,22 @@ components:
         lastInteractionDate:
           type: ["string", "null"]
           format: date-time
+
+    ScanAlreadySaved:
+      type: object
+      required: [code, message, contact]
+      description: >-
+        Returned (409) by POST /contacts when the scan named by scanId is already linked to a
+        live contact of the tenant: the card was saved before (an earlier save whose answer was
+        lost, another device). Nothing is created and the scan is not re-linked.
+      properties:
+        code:
+          type: string
+          enum: [scan_already_saved]
+        message:
+          type: string
+        contact:
+          $ref: "#/components/schemas/Contact"
 
     OrganizationMatch:
       type: object
@@ -16770,6 +16855,32 @@ components:
           type: boolean
           description: Send true to apply a change the server reported as affecting AI availability
 
+    UpdatePlatformAiAcceptanceRestriction:
+      type: object
+      required: [acceptanceRestricted, allowedCompanyIds, expectedVersion]
+      properties:
+        acceptanceRestricted:
+          type: boolean
+          description: true = AI serves ONLY the companies in `allowedCompanyIds`; false = every company may use AI
+        allowedCompanyIds:
+          type: array
+          maxItems: 200
+          description: >-
+            The companies AI may serve while the mode is on — existing companies, each listed once.
+            An empty list with the mode on refuses every company. Applies to nobody while the mode is
+            off.
+          items:
+            type: integer
+            minimum: 1
+            maximum: 2147483647
+        expectedVersion:
+          type: integer
+          minimum: 0
+          description: The `restriction.version` the status was read at (0 while it has never been saved)
+        confirm:
+          type: boolean
+          description: Send true to apply a change the server reported as affecting which companies may use AI
+
     PlatformAiModelUsage:
       type: object
       required: [model, providerCalls, succeeded, failed, inputTokens, outputTokens, costMicroUsd, priced]
@@ -16897,11 +17008,11 @@ components:
     PlatformAiProviders:
       type: object
       required:
-        [policy, version, persisted, storage, updatedAt, updatedByName, simulationAvailable, providers, effective, period, pricingVersion]
+        [policy, restriction, version, persisted, storage, updatedAt, updatedByName, simulationAvailable, providers, effective, period, pricingVersion]
       properties:
         policy:
           type: object
-          required: [providers, primary, fallbackEnabled, alertThresholdPct, tenantOverrides]
+          required: [providers, primary, fallbackEnabled, alertThresholdPct, tenantOverrides, acceptanceRestricted, allowedCompanies]
           properties:
             providers:
               type: object
@@ -16931,6 +17042,41 @@ components:
                     $ref: "#/components/schemas/PlatformAiProviderName"
                   model:
                     type: ["string", "null"]
+            acceptanceRestricted:
+              type: boolean
+              description: >-
+                Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`.
+                Stored apart from the provider policy (see `restriction`); saved through
+                PUT /platform/ai/acceptance-restriction.
+            allowedCompanies:
+              type: array
+              description: The AI allow-list (applies while `acceptanceRestricted` is true)
+              items:
+                type: object
+                required: [companyId, companyName]
+                properties:
+                  companyId:
+                    type: integer
+                  companyName:
+                    type: ["string", "null"]
+        restriction:
+          type: object
+          required: [version, persisted, damaged, updatedAt, updatedByName]
+          description: The stored state of restricted acceptance mode (a document of its own)
+          properties:
+            version:
+              type: integer
+              description: 0 while it has never been saved (no restriction applies); send it back as `expectedVersion`
+            persisted:
+              type: boolean
+            damaged:
+              type: boolean
+              description: true = the stored document could not be read as written; AI is closed for every company until it is saved again
+            updatedAt:
+              type: ["string", "null"]
+              format: date-time
+            updatedByName:
+              type: ["string", "null"]
         version:
           type: integer
           description: 0 while nothing has been saved (the defaults are in effect)
@@ -17401,13 +17547,20 @@ components:
       required: [provider, model, configured, status, pricingAvailable, last24h, checkedAt]
       properties:
         provider:
-          type: string
+          type: ["string", "null"]
+          description: null while AI is not enabled for this company (status not_authorized)
         model:
-          type: string
+          type: ["string", "null"]
+          description: null while AI is not enabled for this company (status not_authorized)
         configured:
           type: boolean
+          description: true when AI can serve this company now (false also while it is not on the AI allow-list)
         status:
           type: string
+          description: >-
+            ok = AI can serve this company; unconfigured = no enabled provider has a credential;
+            not_authorized = restricted acceptance mode is on and this company is not on the
+            platform's AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED).
         pricingAvailable:
           type: boolean
         last24h:
