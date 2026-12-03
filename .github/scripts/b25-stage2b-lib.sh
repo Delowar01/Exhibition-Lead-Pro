@@ -149,8 +149,11 @@ s2b_forbidden_present() {   # <files…> → true when a forbidden operation str
   grep -hvE '^readonly S2B_FORBIDDEN_RE=' "$@" | grep -qE "$S2B_FORBIDDEN_RE"
 }
 # ---- the summary of migrate-storage (sanitized JSON by product contract) → pure interpretation of its exit code --------
-s2b_exit_meaning() {   # <exit code> → COMPLETE | INCOMPLETE | USAGE | UNKNOWN
-  case "${1:-}" in 0) echo COMPLETE ;; 2) echo INCOMPLETE ;; 1) echo USAGE ;; *) echo UNKNOWN ;; esac
+# exit 1 is no result at all: a usage / configuration error, a fatal failure, or a run that stopped before it settled
+# (MIGRATION_UNSETTLED; no summary). A stalled source transfer is NOT exit 1: it fails its own row (reason
+# TRANSFER_STALLED) and the run ends INCOMPLETE (exit 2). Only COMPLETE is ever accepted by the evaluator.
+s2b_exit_meaning() {   # <exit code> → COMPLETE | INCOMPLETE | USAGE_OR_FATAL | UNKNOWN
+  case "${1:-}" in 0) echo COMPLETE ;; 2) echo INCOMPLETE ;; 1) echo USAGE_OR_FATAL ;; *) echo UNKNOWN ;; esac
 }
 # =============================================================================================================
 # stage2b_eligibility <preflight|dryrun|copy|postverify> — reads the k=v fact stream of stage2b-apply's readers, prints
