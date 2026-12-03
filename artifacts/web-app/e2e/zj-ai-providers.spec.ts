@@ -23,6 +23,8 @@ import { API_BASE, RUN_TAG } from "./fixtures/seed-values";
  *     in the page before anything is sent;
  *   • month-to-date usage and cost are the ledger's own figures;
  *   • a company can be pinned to a provider and unpinned;
+ *   • restricted acceptance mode (who may use AI at all) is saved on its own, confirmed with
+ *     the server's reasons, and lifted the same way — the provider policy is not touched;
  *   • a save never overwrites a change someone else made meanwhile;
  *   • a database without the settings storage is shown read-only;
  *   • the tenant's AI Settings shows the provider the platform chose, without a selector;
@@ -53,6 +55,7 @@ let platform: Auth;
 let tenant: Auth;
 let pg: Client;
 let original: Policy;
+let originalRestriction: { acceptanceRestricted: boolean; allowedCompanyIds: number[] };
 let demoCompanyName = "";
 
 test.describe.configure({ mode: "serial" });
@@ -120,6 +123,12 @@ function plain(s: any): Policy {
 async function setPolicy(policy: Policy) {
   const current = await status();
   const res = await api("PUT", "/platform/ai/providers", { policy, expectedVersion: current.version, confirm: true }, platform.token);
+  expect(res.status, res.text).toBe(200);
+  return res.json;
+}
+async function setRestriction(acceptanceRestricted: boolean, allowedCompanyIds: number[]) {
+  const current = await status();
+  const res = await api("PUT", "/platform/ai/acceptance-restriction", { acceptanceRestricted, allowedCompanyIds, expectedVersion: current.restriction.version, confirm: true }, platform.token);
   expect(res.status, res.text).toBe(200);
   return res.json;
 }
@@ -216,6 +225,11 @@ test.beforeAll(async () => {
   const found = plain(await status());
   const leftover = found.providers.anthropic.model.startsWith("stub-") || found.providers.gemini.model.startsWith("stub-") || found.tenantOverrides.some((o) => (o.model ?? "").startsWith("stub-"));
   original = leftover ? shipped() : found;
+  // A restriction left on by an interrupted run would shut AI off for every other spec: put back "off".
+  const foundStatus = await status();
+  originalRestriction = foundStatus.policy.acceptanceRestricted
+    ? { acceptanceRestricted: false, allowedCompanyIds: [] }
+    : { acceptanceRestricted: false, allowedCompanyIds: foundStatus.policy.allowedCompanies.map((c: { companyId: number }) => c.companyId) };
   const company = await pg.query("select name from companies where id = $1", [tenant.user.companyId]);
   demoCompanyName = company.rows[0].name;
   await pg.query("delete from ai_invocations where request_id like $1", [`${LEDGER_TAG}%`]);
@@ -228,6 +242,11 @@ test.afterAll(async () => {
       const current = await status();
       const res = await api("PUT", "/platform/ai/providers", { policy: original, expectedVersion: current.version, confirm: true }, platform.token);
       if (res.status !== 200) throw new Error(`could not restore the AI provider policy: ${res.status} ${res.text}`);
+    }
+    if (platform && originalRestriction) {
+      const current = await status();
+      const res = await api("PUT", "/platform/ai/acceptance-restriction", { ...originalRestriction, expectedVersion: current.restriction.version, confirm: true }, platform.token);
+      if (res.status !== 200) throw new Error(`could not restore the AI acceptance restriction: ${res.status} ${res.text}`);
     }
   } finally {
     await pg.end();
@@ -493,6 +512,68 @@ test("a company can be pinned to a provider and unpinned", async ({ page }) => {
   await expect(page.getByTestId("ai-overrides-empty")).toBeVisible();
 });
 
+test("restricted acceptance mode is saved on its own, confirmed with the server's reasons, and lifted the same way", async ({ page }) => {
+  await setPolicy(ready());
+  await setRestriction(false, []);
+  await seedAs(page, platform);
+  await open(page);
+  const restricted = page.getByTestId("ai-access-restricted");
+  await expect(page.getByTestId("ai-access-summary")).toContainText("Every company may use AI");
+  await expect(restricted).toHaveAttribute("data-state", "unchecked");
+  await expect(page.getByTestId("ai-access-save")).toBeDisabled();
+
+  // On, with one company on the allow-list (picked through the companies API).
+  await restricted.click();
+  await page.locator("#ai-access-search").fill(demoCompanyName);
+  await pickOption(page, "ai-access-company", demoCompanyName);
+  await page.getByTestId("ai-access-add").click();
+  await expect(page.getByTestId(`ai-access-${tenant.user.companyId}`)).toContainText(demoCompanyName);
+  await expect(page.getByTestId("ai-access-summary")).toContainText("AI serves only 1 company");
+  await expect(page.getByTestId("ai-access-dirty-state")).toHaveText("The restriction has unsaved changes.");
+  // It is not part of the provider policy: that form has nothing to save.
+  await expect(page.getByTestId("ai-dirty-state")).toHaveText("All changes are saved.");
+
+  const before = await status();
+  const isRestrictionPut = (r: { request(): { method(): string }; url(): string }) => r.request().method() === "PUT" && r.url().includes("/platform/ai/acceptance-restriction");
+  const held = page.waitForResponse(isRestrictionPut);
+  await page.getByTestId("ai-access-save").click();
+  const first = await held;
+  expect(first.status()).toBe(409);
+  // The mode, the company ids (no names) and the version it was read at — nothing else.
+  expect(first.request().postDataJSON()).toEqual({ acceptanceRestricted: true, allowedCompanyIds: [tenant.user.companyId], expectedVersion: before.restriction.version });
+  const dialog = page.getByTestId("ai-access-confirm-dialog");
+  await expect(dialog).toContainText("Restricted acceptance mode will be on: AI serves only the 1 company on the allow-list");
+  const applied = page.waitForResponse(isRestrictionPut);
+  await page.getByTestId("ai-access-confirm-apply").click();
+  const second = await applied;
+  expect(second.status()).toBe(200);
+  expect(second.request().postDataJSON().confirm).toBe(true);
+  await expect(dialog).toHaveCount(0);
+
+  const after = await status();
+  expect(after.policy.acceptanceRestricted).toBe(true);
+  expect(after.policy.allowedCompanies).toEqual([{ companyId: tenant.user.companyId, companyName: demoCompanyName }]);
+  expect(after.restriction.version).toBe(before.restriction.version + 1);
+  expect(after.version).toBe(before.version); // the provider policy did not move
+  await expect(page.getByTestId("ai-access-dirty-state")).toHaveText("The restriction is saved.");
+  await expect(page.getByTestId("ai-serving-notes")).toContainText("Restricted acceptance mode is on");
+  // The listed company is served; its own health says so.
+  expect((await api("GET", "/ai/health", undefined, tenant.token)).json.status).toBe("ok");
+
+  // Lifting it is confirmed too.
+  await restricted.click();
+  const heldAgain = page.waitForResponse(isRestrictionPut);
+  await page.getByTestId("ai-access-save").click();
+  expect((await heldAgain).status()).toBe(409);
+  await expect(dialog).toContainText("will be lifted: every company will be able to use AI");
+  const lifted = page.waitForResponse(isRestrictionPut);
+  await page.getByTestId("ai-access-confirm-apply").click();
+  expect((await lifted).status()).toBe(200);
+  await expect(dialog).toHaveCount(0);
+  expect((await status()).policy.acceptanceRestricted).toBe(false);
+  await expect(page.getByTestId("ai-access-summary")).toContainText("Every company may use AI");
+});
+
 test("a save never overwrites a change someone else made meanwhile", async ({ page }) => {
   await setPolicy(ready());
   await seedAs(page, platform);
@@ -531,7 +612,7 @@ test("a database without the settings storage is shown read-only, with the defau
   await expect(page.getByTestId("ai-storage-unavailable")).toContainText("These settings cannot be changed yet");
   await expect(page.getByTestId("ai-policy-meta")).toContainText("the default settings are in effect");
   await expect(page.getByTestId("ai-dirty-state")).toHaveText("Read-only");
-  for (const id of ["ai-enable-anthropic", "ai-enable-gemini", "ai-fallback", "ai-primary-gemini", "ai-limit-anthropic", "ai-alert-threshold", "ai-model-anthropic", "ai-override-add", "ai-save"]) {
+  for (const id of ["ai-enable-anthropic", "ai-enable-gemini", "ai-fallback", "ai-primary-gemini", "ai-limit-anthropic", "ai-alert-threshold", "ai-model-anthropic", "ai-override-add", "ai-save", "ai-access-restricted", "ai-access-add", "ai-access-save"]) {
     await expect(page.getByTestId(id), id).toBeDisabled();
   }
   await page.unroute("**/api/platform/ai/providers");

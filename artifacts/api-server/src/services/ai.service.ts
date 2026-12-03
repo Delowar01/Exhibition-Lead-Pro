@@ -811,15 +811,16 @@ export async function getHealth(user: AuthUser) {
   // While restricted acceptance mode is on, a company that is not on the AI allow-list
   // is not served whatever the providers can do: "not_authorized" (it learns about
   // itself only — never the list).
+  // Nothing about providers or models is shown to such a company.
   const chain = await effectiveProviderOf(settings);
   const authorized = await platformAi.tenantAuthorizedNow(companyId);
   const configured = authorized && chain.candidates.length > 0;
   return {
-    provider: chain.display.provider,
-    model: chain.display.model,
+    provider: authorized ? chain.display.provider : null,
+    model: authorized ? chain.display.model : null,
     configured,
     status: !authorized ? "not_authorized" : configured ? "ok" : "unconfigured",
-    pricingAvailable: hasPricing(chain.display.model),
+    pricingAvailable: authorized && hasPricing(chain.display.model),
     last24h: {
       requests: last24h.requests,
       errors: last24h.errors,

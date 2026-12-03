@@ -6,6 +6,7 @@ import {
   getListCompaniesQueryKey,
   useGetPlatformAiProviders,
   useListCompanies,
+  useUpdatePlatformAiAcceptanceRestriction,
   useUpdatePlatformAiProviders,
   type PlatformAiPolicy,
   type PlatformAiProviders,
@@ -38,12 +39,15 @@ import {
   PROVIDERS,
   PROVIDER_LABEL,
   PROVIDER_VENDOR,
+  accessBody,
+  accessDraftFromStatus,
   accessSummary,
   compactNumber,
   credentialSummary,
   describeSaveFailure,
   draftFromStatus,
   draftToPolicy,
+  isAccessDirty,
   isDirty,
   limitSummary,
   modelPriceLabel,
@@ -52,6 +56,7 @@ import {
   serverDate,
   servingSummary,
   usesTestModel,
+  type AccessDraft,
   type DraftErrors,
   type PolicyDraft,
   type ProviderDraft,
@@ -402,16 +407,30 @@ function OverridesCard({
 
 // Restricted acceptance mode: while it is on, AI serves only the companies on this list —
 // on every provider, for every feature; every other company is refused by the server
-// before anything is reserved, counted or called. The list is part of the same policy
-// document and is saved with the rest of the page (and its confirmation).
+// before anything is reserved, counted or called. It is a document of its own on the
+// server (its own version, confirmation and audit), so this card saves it on its own.
 export function AccessCard({
   draft,
   disabled,
+  dirty,
+  saving,
+  stale,
+  damaged,
   onChange,
+  onSave,
+  onDiscard,
+  onReload,
 }: {
-  draft: PolicyDraft;
+  draft: AccessDraft;
   disabled: boolean;
-  onChange: (next: Pick<PolicyDraft, "acceptanceRestricted" | "allowed">) => void;
+  dirty: boolean;
+  saving: boolean;
+  stale: boolean;
+  damaged: boolean;
+  onChange: (next: AccessDraft) => void;
+  onSave: () => void;
+  onDiscard: () => void;
+  onReload: () => void;
 }) {
   const [search, setSearch] = useState("");
   const [chosen, setChosen] = useState<{ id: number; name: string } | null>(null);
@@ -422,6 +441,7 @@ export function AccessCard({
   // The chosen company stays in the list while the search text changes under it.
   const options = chosen && !listed.has(chosen.id) && !found.some((c) => c.id === chosen.id) ? [{ id: chosen.id, name: chosen.name }, ...found] : found;
   const summary = accessSummary({ acceptanceRestricted: draft.acceptanceRestricted, allowedCount: draft.allowed.length });
+  const locked = disabled || saving;
 
   function add() {
     if (!chosen || listed.has(chosen.id)) return;
@@ -438,6 +458,7 @@ export function AccessCard({
             <CardDescription>
               While this is on, AI serves only the companies on the allow-list — with every provider and for every AI feature. Every other company is
               told that AI is not enabled for it yet; manual, QR and NFC capture keep working. Turn it on, and save, before a provider key is installed.
+              It is saved on its own, with the button below.
             </CardDescription>
           </div>
           <div className="flex items-center gap-2">
@@ -449,13 +470,18 @@ export function AccessCard({
               data-testid="ai-access-restricted"
               aria-label="Restricted acceptance mode"
               checked={draft.acceptanceRestricted}
-              disabled={disabled}
+              disabled={locked}
               onCheckedChange={(acceptanceRestricted) => onChange({ acceptanceRestricted, allowed: draft.allowed })}
             />
           </div>
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        {damaged && (
+          <div role="alert" className={cn("rounded-lg border p-3 text-sm", TONE_SURFACE.destructive)} data-testid="ai-access-damaged">
+            The stored restriction could not be read, so AI is closed for every company. Review the settings below and save them to repair it.
+          </div>
+        )}
         <div className={cn("rounded-lg border p-3", TONE_SURFACE[summary.tone])} data-testid="ai-access-summary">
           <StatusBadge tone={summary.tone}>{summary.title}</StatusBadge>
           <p className="mt-2 text-sm text-foreground [overflow-wrap:anywhere]">{summary.detail}</p>
@@ -484,7 +510,7 @@ export function AccessCard({
                       <Button
                         variant="ghost"
                         size="icon"
-                        disabled={disabled}
+                        disabled={locked}
                         aria-label={`Remove ${c.companyName ?? `company ${c.companyId}`} from the allow-list`}
                         onClick={() => onChange({ acceptanceRestricted: draft.acceptanceRestricted, allowed: draft.allowed.filter((x) => x.companyId !== c.companyId) })}
                       >
@@ -501,7 +527,7 @@ export function AccessCard({
         <div className="grid gap-3 rounded-lg border border-border p-3 sm:grid-cols-2 lg:grid-cols-[1fr_1.4fr_auto] lg:items-end">
           <div className="space-y-1.5">
             <Label htmlFor="ai-access-search">Find a company</Label>
-            <Input id="ai-access-search" placeholder="Search by name" value={search} disabled={disabled} onChange={(e) => setSearch(e.target.value)} />
+            <Input id="ai-access-search" placeholder="Search by name" value={search} disabled={locked} onChange={(e) => setSearch(e.target.value)} />
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="ai-access-company">Company</Label>
@@ -511,7 +537,7 @@ export function AccessCard({
                 const c = options.find((o) => String(o.id) === v);
                 setChosen(c ? { id: c.id, name: c.name } : null);
               }}
-              disabled={disabled || options.length === 0}
+              disabled={locked || options.length === 0}
             >
               <SelectTrigger id="ai-access-company" data-testid="ai-access-company">
                 <SelectValue placeholder={companies.isLoading ? "Loading…" : options.length === 0 ? "No company found" : "Choose a company"} />
@@ -525,13 +551,142 @@ export function AccessCard({
               </SelectContent>
             </Select>
           </div>
-          <Button type="button" variant="outline" onClick={add} disabled={disabled || !chosen} data-testid="ai-access-add">
+          <Button type="button" variant="outline" onClick={add} disabled={locked || !chosen} data-testid="ai-access-add">
             <Plus className="mr-1.5 h-4 w-4" aria-hidden="true" />
             Add to allow-list
           </Button>
         </div>
+
+        {stale && (
+          <div role="alert" className={cn("flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3", TONE_SURFACE.warning)} data-testid="ai-access-stale">
+            <p className="min-w-0 text-sm text-foreground">The restriction was changed by someone else while you were editing. Your unsaved changes cannot be saved over it.</p>
+            <Button variant="outline" size="sm" onClick={onReload}>
+              Load the current restriction
+            </Button>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+          <p className="text-sm text-muted-foreground" aria-live="polite" data-testid="ai-access-dirty-state">
+            {disabled ? "Read-only" : dirty ? "The restriction has unsaved changes." : "The restriction is saved."}
+          </p>
+          <div className="flex gap-2">
+            <Button variant="outline" onClick={onDiscard} disabled={!dirty || saving} data-testid="ai-access-discard">
+              Discard
+            </Button>
+            <Button onClick={onSave} disabled={disabled || !dirty || saving || stale} data-testid="ai-access-save">
+              {saving ? "Saving…" : "Save restriction"}
+            </Button>
+          </div>
+        </div>
       </CardContent>
     </Card>
+  );
+}
+
+// The restriction's own form state, save and confirmation. It follows the same rules as
+// the provider policy below: saved with the version it was read at, confirmed on the
+// server's request with the server's reasons, never silently over someone else's change.
+function AccessSection({ status, readOnly }: { status: PlatformAiProviders; readOnly: boolean }) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const queryKey = getGetPlatformAiProvidersQueryKey();
+  const update = useUpdatePlatformAiAcceptanceRestriction();
+  const [draft, setDraft] = useState<AccessDraft>(() => accessDraftFromStatus(status));
+  const [base, setBase] = useState<PlatformAiProviders>(status);
+  const [confirm, setConfirm] = useState<{ warnings: string[]; disablesAllAi: boolean } | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  function load(next: PlatformAiProviders) {
+    setDraft(accessDraftFromStatus(next));
+    setBase(next);
+  }
+
+  useEffect(() => {
+    // A newer restriction replaces an untouched form; a form with edits is kept, and the card says it moved on.
+    if (status.restriction.version !== base.restriction.version && !isAccessDirty(draftRef.current, base)) load(status);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
+
+  const dirty = isAccessDirty(draft, base);
+  const stale = status.restriction.version !== base.restriction.version;
+  const busy = update.isPending;
+
+  function send(confirmed: boolean) {
+    update.mutate(
+      { data: accessBody(draft, base.restriction.version, confirmed) },
+      {
+        onSuccess: (saved) => {
+          queryClient.setQueryData(queryKey, saved);
+          load(saved);
+          setConfirm(null);
+          toast({ title: "Restricted acceptance mode saved", description: accessSummary({ acceptanceRestricted: saved.policy.acceptanceRestricted, allowedCount: saved.policy.allowedCompanies.length }).title });
+        },
+        onError: (err) => {
+          const failure = describeSaveFailure(err);
+          if (failure.kind === "confirm") {
+            setConfirm({ warnings: failure.warnings, disablesAllAi: failure.disablesAllAi });
+            return;
+          }
+          setConfirm(null);
+          if (failure.kind === "conflict") void queryClient.invalidateQueries({ queryKey });
+          toast({
+            variant: "destructive",
+            title: failure.kind === "conflict" ? "The restriction was changed by someone else" : "The restriction was not saved",
+            description: failure.kind === "conflict" ? "Nothing was saved. Load the current restriction and apply your change again." : failure.message,
+          });
+        },
+      },
+    );
+  }
+
+  return (
+    <>
+      <AccessCard
+        draft={draft}
+        disabled={readOnly}
+        dirty={dirty}
+        saving={busy}
+        stale={stale}
+        damaged={status.restriction.damaged}
+        onChange={setDraft}
+        onSave={() => send(false)}
+        onDiscard={() => load(status)}
+        onReload={() => load(status)}
+      />
+      <AlertDialog open={confirm !== null} onOpenChange={(open) => !open && !busy && setConfirm(null)}>
+        <AlertDialogContent data-testid="ai-access-confirm-dialog">
+          <AlertDialogHeader>
+            <AlertDialogTitle>{confirm?.disablesAllAi ? "Turn AI off for every company?" : "Confirm who may use AI"}</AlertDialogTitle>
+            <AlertDialogDescription>This change decides which companies may use AI. It applies at once.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <ul className="list-disc space-y-2 pl-5 text-sm text-foreground" data-testid="ai-access-confirm-warnings">
+            {confirm?.warnings.map((w) => (
+              <li key={w} className="[overflow-wrap:anywhere]">
+                {w}
+              </li>
+            ))}
+          </ul>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy} data-testid="ai-access-confirm-cancel">
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busy}
+              data-testid="ai-access-confirm-apply"
+              className={confirm?.disablesAllAi ? "bg-destructive text-destructive-foreground hover:bg-destructive/90" : undefined}
+              onClick={(e) => {
+                e.preventDefault();
+                send(true);
+              }}
+            >
+              {busy ? "Applying…" : "Apply change"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </>
   );
 }
 
@@ -711,7 +866,7 @@ export function AiProvidersSettings() {
         </p>
       </div>
 
-      <AccessCard draft={draft} disabled={readOnly || busy} onChange={(next) => patch(next)} />
+      <AccessSection status={status} readOnly={readOnly} />
 
       <Card data-testid="ai-routing">
         <CardHeader>
@@ -850,7 +1005,7 @@ export function AiProvidersSettings() {
         <AlertDialogContent data-testid="ai-confirm-dialog">
           <AlertDialogHeader>
             <AlertDialogTitle>{confirm?.disablesAllAi ? "Turn AI off for every company?" : "Confirm this change"}</AlertDialogTitle>
-            <AlertDialogDescription>This change affects which AI provider answers requests, or which companies may use AI. It applies at once.</AlertDialogDescription>
+            <AlertDialogDescription>This change affects which AI provider answers requests. It applies to every company at once.</AlertDialogDescription>
           </AlertDialogHeader>
           <ul className="list-disc space-y-2 pl-5 text-sm text-foreground" data-testid="ai-confirm-warnings">
             {confirm?.warnings.map((w) => (

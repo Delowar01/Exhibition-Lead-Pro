@@ -8,11 +8,14 @@
 import type { PlatformAiProvidersEffective } from './platformAiProvidersEffective';
 import type { PlatformAiProvidersPeriod } from './platformAiProvidersPeriod';
 import type { PlatformAiProvidersPolicy } from './platformAiProvidersPolicy';
+import type { PlatformAiProvidersRestriction } from './platformAiProvidersRestriction';
 import type { PlatformAiProvidersStorage } from './platformAiProvidersStorage';
 import type { PlatformAiProviderStatus } from './platformAiProviderStatus';
 
 export interface PlatformAiProviders {
   policy: PlatformAiProvidersPolicy;
+  /** The stored state of restricted acceptance mode (a document of its own) */
+  restriction: PlatformAiProvidersRestriction;
   /** 0 while nothing has been saved (the defaults are in effect) */
   version: number;
   persisted: boolean;

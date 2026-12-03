@@ -25,11 +25,4 @@ export interface PlatformAiPolicy {
      * @maxItems 200
      */
   tenantOverrides: PlatformAiTenantOverride[];
-  /** Restricted acceptance mode. true = AI serves ONLY the companies in `allowedCompanyIds`; every other request (another company, or no company) is refused with 403 AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback. Left out = kept as stored (off while nothing has been saved). */
-  acceptanceRestricted?: boolean;
-  /**
-     * The companies AI may serve while restricted acceptance mode is on (existing companies, each listed once; an empty list with the mode on refuses every company). Ignored while the mode is off. Left out = kept as stored.
-     * @maxItems 200
-     */
-  allowedCompanyIds?: number[];
 }

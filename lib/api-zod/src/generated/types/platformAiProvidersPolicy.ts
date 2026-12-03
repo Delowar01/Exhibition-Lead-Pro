@@ -16,7 +16,7 @@ export type PlatformAiProvidersPolicy = {
   fallbackEnabled: boolean;
   alertThresholdPct: number;
   tenantOverrides: PlatformAiProvidersPolicyTenantOverridesItem[];
-  /** Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies` */
+  /** Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`. Stored apart from the provider policy (see `restriction`); saved through PUT /platform/ai/acceptance-restriction. */
   acceptanceRestricted: boolean;
   /** The AI allow-list (applies while `acceptanceRestricted` is true) */
   allowedCompanies: PlatformAiProvidersPolicyAllowedCompaniesItem[];

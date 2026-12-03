@@ -1412,9 +1412,10 @@ export async function phraseAssistantAnswer(context: string, appLanguage: AppLan
 
 export function logAiError(context: string, err: unknown): void {
   // A company outside the AI allow-list is not a failure: the seam has already logged
-  // the refusal (WARN, safe metadata); the feature skipped its AI step.
+  // the refusal (WARN, at most once per company per minute); the feature skipped its AI
+  // step. Kept at debug so a batch for such a company cannot flood the log.
   if (err instanceof AppError && err.code === platformAi.AI_TENANT_NOT_AUTHORIZED) {
-    logger.info({ context, code: err.code }, "AI step skipped: AI is not enabled for this company (restricted acceptance mode)");
+    logger.debug({ context, code: err.code }, "AI step skipped: AI is not enabled for this company (restricted acceptance mode)");
     return;
   }
   logger.error({ err, context }, "AI request failed");

@@ -56,6 +56,7 @@ function status(over: Partial<PlatformAiProviders> = {}): PlatformAiProviders {
       acceptanceRestricted: false,
       allowedCompanies: [],
     },
+    restriction: { version: 0, persisted: false, damaged: false, updatedAt: null, updatedByName: null },
     version: 3,
     persisted: true,
     storage: "ok",
@@ -149,8 +150,6 @@ describe("the form and the policy document", () => {
         },
         // The company's name is for reading; only its id, provider and model are sent.
         tenantOverrides: [{ companyId: 7, provider: "anthropic", model: null }],
-        acceptanceRestricted: false,
-        allowedCompanyIds: [],
       },
     });
     expect(isDirty(draft, s)).toBe(false);
@@ -160,7 +159,7 @@ describe("the form and the policy document", () => {
     const next = draftToPolicy(draftFromStatus(status()));
     expect(next.ok).toBe(true);
     if (next.ok) {
-      expect(Object.keys(next.policy).sort()).toEqual(["acceptanceRestricted", "alertThresholdPct", "allowedCompanyIds", "fallbackEnabled", "primary", "providers", "tenantOverrides"]);
+      expect(Object.keys(next.policy).sort()).toEqual(["alertThresholdPct", "fallbackEnabled", "primary", "providers", "tenantOverrides"]);
       expect(Object.keys(next.policy.providers.anthropic).sort()).toEqual(["enabled", "model", "monthlyLimitMicroUsd"]);
     }
   });

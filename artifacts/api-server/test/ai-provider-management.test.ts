@@ -1028,9 +1028,6 @@ describe("G — the settings are durable: a new server process reads what was sa
       alertThresholdPct: 61,
       providers: { anthropic: { enabled: true, model: "stub-nousage", monthlyLimitMicroUsd: null }, gemini: { enabled: true, model: "stub-model", monthlyLimitMicroUsd: 123_456_789 } },
       tenantOverrides: [{ companyId: pinned.companyId, provider: "anthropic", model: null }],
-      // Restricted acceptance mode is stored explicitly with every save (off here).
-      acceptanceRestricted: false,
-      allowedCompanyIds: [],
     });
 
     // THIS process is not the API server: loading the service here is what a restarted
@@ -1041,7 +1038,7 @@ describe("G — the settings are durable: a new server process reads what was sa
     expect(state.persisted).toBe(true);
     expect(state.storage).toBe("ok");
     expect(state.version).toBe(saved.version);
-    expect(state.policy).toEqual({ ...plain(saved), acceptanceRestricted: false, allowedCompanyIds: [] });
+    expect(state.policy).toEqual(plain(saved));
     const chain = await service.resolveChainFor({ companyId: null, tenant: null });
     expect(chain.candidates.map((c) => `${c.provider}:${c.model}`)).toEqual(["gemini:stub-model"]); // fallback is off
     const pinnedChain = await service.resolveChainFor({ companyId: pinned.companyId, tenant: null });

@@ -12,6 +12,7 @@ import { parseListQuery } from "../lib/list-query.js";
 import { analyzeCaptureFields } from "../lib/capture-validation.js";
 import { createHash } from "node:crypto";
 import { reserveScans, consumeReservation, releaseReservation } from "./entitlements.service.js";
+import { assertTenantAuthorized } from "./platform-ai.service.js";
 
 // Builds the additive OCR-metadata + deterministic-validation columns persisted on a
 // scan after a successful extraction. `captureSource` defaults to "camera" (the only
@@ -87,6 +88,17 @@ export interface CreateScanResult {
   body: Record<string, unknown>;
 }
 
+// The capture paths' pre-check of restricted acceptance mode, with the capture sentence
+// ("you can still add contacts manually, by QR code or by NFC"). The execution seam
+// applies the same rule again at the AI call itself.
+async function assertCaptureAuthorized(companyId: number): Promise<void> {
+  try {
+    await assertTenantAuthorized(companyId, "card_extraction");
+  } catch (err) {
+    throw err instanceof AppError ? withCaptureHint(err) : err;
+  }
+}
+
 export async function createScan(user: AuthUser, body: { imageData?: string; eventId?: unknown; appLanguage?: string; captureSource?: string | null; qualityScore?: number | null; qualityMeta?: unknown; latitude?: number | null; longitude?: number | null; gpsAccuracy?: number | null; notes?: string | null }): Promise<CreateScanResult> {
   const companyId = user.companyId;
   if (!companyId) throw new AppError(400, "No company context");
@@ -112,6 +124,11 @@ export async function createScan(user: AuthUser, body: { imageData?: string; eve
   const longitude = typeof body.longitude === "number" ? body.longitude : null;
   const gpsAccuracy = typeof body.gpsAccuracy === "number" ? body.gpsAccuracy : null;
   const notes = typeof body.notes === "string" && body.notes.trim().length > 0 ? body.notes : null;
+
+  // Restricted acceptance mode: a company that may not use AI is refused BEFORE scan
+  // capacity is reserved, a scan row is written or an image is stored — a refused
+  // capture leaves nothing behind.
+  await assertCaptureAuthorized(companyId);
 
   // Batch 20: reserve scan capacity BEFORE any provider work, under the tenant
   // lock, keyed by the image content so a retry of the same capture never consumes
@@ -279,6 +296,8 @@ export async function reprocessScan(user: AuthUser, id: number, body: { appLangu
   if (!scan) throw new AppError(404, "Scan not found");
   if (!scan.imageUrl) throw new AppError(400, "No stored image to reprocess. Replace the image first.");
   const lang = body.appLanguage === "ar" ? "ar" : "en";
+  // AI runs for the company that owns the scan (not the caller's home company).
+  await assertCaptureAuthorized(scan.companyId);
 
   let base64: string;
   try {
@@ -289,7 +308,7 @@ export async function reprocessScan(user: AuthUser, id: number, body: { appLangu
 
   let ocr: Awaited<ReturnType<typeof extractCardData>>;
   try {
-    ocr = await extractCardData(base64, lang, { companyId: user.companyId, userId: user.id });
+    ocr = await extractCardData(base64, lang, { companyId: scan.companyId, userId: user.id });
   } catch (err) {
     if (err instanceof AppError) throw withCaptureHint(err);
     logAiError("scan-reprocess", err);
@@ -329,6 +348,9 @@ export async function replaceScanImage(user: AuthUser, id: number, body: { image
   // Batch 7: same byte-level validation as scan creation — before storage or AI.
   const image = validateScanImage(body.imageData);
   const lang = body.appLanguage === "ar" ? "ar" : "en";
+  // Restricted acceptance mode, for the company that owns the scan: refused BEFORE the
+  // new image is stored or the scan is touched.
+  await assertCaptureAuthorized(scan.companyId);
 
   try {
     // B25 Correction 1: the new object is stored and bound as one unit; the
@@ -342,7 +364,7 @@ export async function replaceScanImage(user: AuthUser, id: number, body: { image
 
   let ocr: Awaited<ReturnType<typeof extractCardData>>;
   try {
-    ocr = await extractCardData(image.dataUrl, lang, { companyId: user.companyId, userId: user.id });
+    ocr = await extractCardData(image.dataUrl, lang, { companyId: scan.companyId, userId: user.id });
   } catch (err) {
     if (err instanceof AppError) {
       // The image swap already happened, so any previously extracted data no longer
@@ -400,7 +422,8 @@ export async function scoreScan(user: AuthUser, id: number) {
         linkedin: fields.linkedin,
       },
       undefined,
-      { companyId: user.companyId, userId: user.id },
+      // Scored for the company that owns the scan (not the caller's home company).
+      { companyId: scan.companyId, userId: user.id },
     );
     return { score: result.score, temperature: result.temperature, reasoning: result.reasoning };
   } catch (err) {

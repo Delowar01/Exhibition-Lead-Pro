@@ -12,28 +12,46 @@ vi.mock("@workspace/api-client-react", async (importOriginal) => {
 });
 
 import { AccessCard } from "./AiProvidersSettings";
-import type { PolicyDraft } from "@/lib/ai-providers";
+import type { AccessDraft } from "@/lib/ai-providers";
 
 // Platform Owner → Settings → AI Providers → "Restricted acceptance mode": the switch, the
 // allow-list and what the card says about who may use AI. Rendered to static markup.
 
-function draft(over: Partial<PolicyDraft> = {}): PolicyDraft {
-  return {
-    primary: "gemini",
-    fallbackEnabled: false,
-    alertText: "50",
-    providers: {
-      anthropic: { enabled: false, model: "claude-haiku-5-5", limitText: "3" },
-      gemini: { enabled: true, model: "gemini-2.5-flash", limitText: "1" },
-    },
-    overrides: [],
-    acceptanceRestricted: false,
-    allowed: [],
-    ...over,
-  };
+function draft(over: Partial<AccessDraft> = {}): AccessDraft {
+  return { acceptanceRestricted: false, allowed: [], ...over };
 }
 
-const html = (d: PolicyDraft, disabled = false) => renderToStaticMarkup(<AccessCard draft={d} disabled={disabled} onChange={() => undefined} />);
+interface State {
+  disabled?: boolean;
+  dirty?: boolean;
+  saving?: boolean;
+  stale?: boolean;
+  damaged?: boolean;
+}
+const noop = () => undefined;
+const html = (d: AccessDraft, st: State = {}) =>
+  renderToStaticMarkup(
+    <AccessCard
+      draft={d}
+      disabled={st.disabled ?? false}
+      dirty={st.dirty ?? false}
+      saving={st.saving ?? false}
+      stale={st.stale ?? false}
+      damaged={st.damaged ?? false}
+      onChange={noop}
+      onSave={noop}
+      onDiscard={noop}
+      onReload={noop}
+    />,
+  );
+/** The HTML `disabled` attribute itself (class names such as "disabled:opacity-50" do not count). */
+const DISABLED = /\sdisabled=""/;
+
+function button(markup: string, testId: string): string {
+  const m = new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`).exec(markup);
+  expect(m, testId).not.toBeNull();
+  return m![0];
+}
 
 function switchOf(markup: string): string {
   const m = /<button[^>]*data-testid="ai-access-restricted"[^>]*>/.exec(markup);
@@ -66,7 +84,7 @@ describe("the restricted acceptance mode card", () => {
     expect(out).not.toContain('data-testid="ai-access-empty"');
     // The picker is there to add more; nothing is added until a company is chosen.
     expect(out).toContain('id="ai-access-search"');
-    expect(/<button[^>]*data-testid="ai-access-add"[^>]*>/.exec(out)![0]).toContain("disabled");
+    expect(/<button[^>]*data-testid="ai-access-add"[^>]*>/.exec(out)![0]).toMatch(DISABLED);
   });
 
   it("on with an empty list: AI is closed to every company, and the card says what keeps working", () => {
@@ -75,11 +93,30 @@ describe("the restricted acceptance mode card", () => {
     expect(out).toContain("Manual, QR and NFC capture keep working");
   });
 
+  it("is saved on its own: Save is offered only for an unsaved change, never over someone else's newer restriction", () => {
+    const saved = html(draft());
+    expect(saved).toContain("The restriction is saved.");
+    expect((button(saved, "ai-access-save"))).toMatch(DISABLED);
+    const edited = html(draft({ acceptanceRestricted: true }), { dirty: true });
+    expect(edited).toContain("The restriction has unsaved changes.");
+    expect((button(edited, "ai-access-save"))).not.toMatch(DISABLED);
+    expect(edited).toContain("Save restriction");
+    const stale = html(draft({ acceptanceRestricted: true }), { dirty: true, stale: true });
+    expect(stale).toContain('data-testid="ai-access-stale"');
+    expect((button(stale, "ai-access-save"))).toMatch(DISABLED);
+  });
+
+  it("a damaged stored restriction is announced: AI is closed until it is saved again", () => {
+    const out = html(draft({ acceptanceRestricted: true }), { damaged: true, dirty: true });
+    expect(out).toContain('data-testid="ai-access-damaged"');
+    expect(out).toContain("AI is closed for every company");
+  });
+
   it("while saving (or read-only storage) every control is disabled", () => {
-    const out = html(draft({ acceptanceRestricted: true, allowed: [{ companyId: 41, companyName: "Synthetic Acceptance Co" }] }), true);
-    expect(switchOf(out)).toContain("disabled");
-    expect(/<input[^>]*id="ai-access-search"[^>]*>/.exec(out)![0]).toContain("disabled");
-    expect(/<button[^>]*aria-label="Remove Synthetic Acceptance Co from the allow-list"[^>]*>/.exec(out)![0]).toContain("disabled");
+    const out = html(draft({ acceptanceRestricted: true, allowed: [{ companyId: 41, companyName: "Synthetic Acceptance Co" }] }), { disabled: true });
+    expect(switchOf(out)).toMatch(DISABLED);
+    expect(/<input[^>]*id="ai-access-search"[^>]*>/.exec(out)![0]).toMatch(DISABLED);
+    expect(/<button[^>]*aria-label="Remove Synthetic Acceptance Co from the allow-list"[^>]*>/.exec(out)![0]).toMatch(DISABLED);
   });
 
   it("never offers a field for a key", () => {

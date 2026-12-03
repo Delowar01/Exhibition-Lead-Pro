@@ -10,13 +10,18 @@ import { ceilingCostMicroUsd, hasPricing, pricingVersion } from "../ai/pricing.j
 import {
   POLICY_PROVIDERS,
   PROVIDER_LABEL,
+  UNRESTRICTED,
+  accessImpact,
   availabilityImpact,
   defaultPolicy,
   otherProvider,
   parseStoredPolicy,
+  parseStoredRestriction,
   resolveChain,
   tenantAuthorized,
   validatePolicy,
+  validateRestriction,
+  type AcceptanceRestriction,
   type PlatformAiPolicy,
   type PolicyCatalog,
   type PolicyProvider,
@@ -26,8 +31,7 @@ import {
 // Platform Owner → Settings → AI Providers.
 //
 // The policy (which providers are enabled, the primary, automatic fallback, the model of
-// each, monthly spending limits, tenant pins, and restricted acceptance mode with its
-// allow-list of companies) is ONE JSON document in platform_settings
+// each, monthly spending limits, tenant pins) is ONE JSON document in platform_settings
 // under the key "ai_providers". It is the only place those decisions live: no environment
 // variable and no tenant setting can enable a provider the Platform Owner disabled.
 //
@@ -39,9 +43,17 @@ import {
 // Before the reviewed schema change is applied the table does not exist. The service
 // then serves the DEFAULT policy (read-only) and refuses changes with a clear error, so
 // the application can be deployed first and the table added later.
+//
+// Restricted acceptance mode (which companies may use AI at all) is a SEPARATE document
+// in the same table, under its own key, with its own version, confirmation and audit
+// action. A release that predates it neither reads nor rewrites that row, so a rollback
+// followed by a roll-forward cannot erase it (a save of the provider policy on the older
+// release rewrites only "ai_providers").
 
 export const AI_PROVIDERS_SETTING_KEY = "ai_providers";
 export const AI_PROVIDERS_AUDIT_ACTION = "platform.ai_providers.update";
+export const AI_RESTRICTION_SETTING_KEY = "ai_acceptance_restriction";
+export const AI_RESTRICTION_AUDIT_ACTION = "platform.ai_acceptance_restriction.update";
 
 export const AI_POLICY_CONFIRMATION_REQUIRED = "AI_POLICY_CONFIRMATION_REQUIRED";
 export const AI_POLICY_VERSION_CONFLICT = "AI_POLICY_VERSION_CONFLICT";
@@ -84,6 +96,7 @@ const ttlOf = (state: PolicyState) => (state.storage === "unavailable" ? Math.ma
 
 export function invalidatePolicyCache(): void {
   cached = null;
+  restrictionCached = null;
 }
 
 export async function getPolicyState(opts: { fresh?: boolean } = {}): Promise<PolicyState> {
@@ -108,6 +121,52 @@ export async function getPolicyState(opts: { fresh?: boolean } = {}): Promise<Po
     throw new AppError(503, "AI is temporarily unavailable. Please try again shortly.", { code: "AI_POLICY_UNREADABLE" });
   }
   cached = { state, at: now };
+  return state;
+}
+
+// ── Restricted acceptance mode: state (cached) ───────────────────────────────────────────
+
+export interface RestrictionState {
+  value: AcceptanceRestriction;
+  /** 0 = never saved: no restriction applies. */
+  version: number;
+  persisted: boolean;
+  /** The stored document is not what this application writes: AI is closed until it is saved again. */
+  damaged: boolean;
+  storage: "ok" | "unavailable";
+  updatedAt: Date | null;
+  updatedBy: number | null;
+}
+
+let restrictionCached: { state: RestrictionState; at: number } | null = null;
+
+// Read like the provider policy: through a short cache; on a read error the last state
+// known to this process stays in effect, and with none the request fails closed (503) —
+// a restriction never lapses because of a database hiccup.
+export async function getRestrictionState(opts: { fresh?: boolean } = {}): Promise<RestrictionState> {
+  const now = Date.now();
+  const ttl = (st: RestrictionState) => (st.storage === "unavailable" ? Math.max(config.ai.policyCacheTtlMs, STORAGE_MISSING_RECHECK_MS) : config.ai.policyCacheTtlMs);
+  if (!opts.fresh && restrictionCached && now - restrictionCached.at < ttl(restrictionCached.state)) return restrictionCached.state;
+  let state: RestrictionState;
+  try {
+    const { available, row } = await repo.readSetting(AI_RESTRICTION_SETTING_KEY);
+    if (!row) {
+      state = { value: UNRESTRICTED, version: 0, persisted: false, damaged: false, storage: available ? "ok" : "unavailable", updatedAt: null, updatedBy: null };
+    } else {
+      const parsed = parseStoredRestriction(row.value);
+      if (parsed.damaged) logger.error({ key: AI_RESTRICTION_SETTING_KEY, version: row.version }, "The stored AI acceptance restriction is damaged: AI is closed for every company until it is saved again");
+      state = { value: parsed.value, version: row.version, persisted: true, damaged: parsed.damaged, storage: "ok", updatedAt: row.updatedAt, updatedBy: row.updatedBy };
+    }
+  } catch (err) {
+    if (restrictionCached) {
+      logger.warn({ err }, "AI acceptance restriction could not be re-read; the last known restriction stays in effect");
+      restrictionCached = { state: restrictionCached.state, at: now };
+      return restrictionCached.state;
+    }
+    logger.error({ err }, "AI acceptance restriction could not be read and none is cached");
+    throw new AppError(503, "AI is temporarily unavailable. Please try again shortly.", { code: "AI_POLICY_UNREADABLE" });
+  }
+  restrictionCached = { state, at: now };
   return state;
 }
 
@@ -191,26 +250,56 @@ async function notifyProviderProblem(provider: PolicyProvider, subkind: "key_rej
   }
 }
 
-// ── Restricted acceptance mode (who may use AI at all) ───────────────────────────────────
+// ── Restricted acceptance mode: the gate ─────────────────────────────────────────────────
 
-/** May AI serve this company now? (false only while restricted acceptance mode is on and it is not on the allow-list) */
+/** May AI serve this company now? (false only while the mode is on and it is not on the allow-list) */
 export async function tenantAuthorizedNow(companyId: number | null | undefined): Promise<boolean> {
-  const { policy } = await getPolicyState();
-  return tenantAuthorized(policy, companyId);
+  return tenantAuthorized((await getRestrictionState()).value, companyId);
+}
+
+// One WARN line per company per minute at most, with the number of refusals it stands
+// for: refusals are cheap for a client to repeat, and must not be able to flood the log.
+const REFUSAL_LOG_WINDOW_MS = 60_000;
+const REFUSAL_LOG_MAX_KEYS = 1_000;
+const refusalLog = new Map<string, { since: number; suppressed: number }>();
+
+function logRefusal(companyId: number | null, feature: string): void {
+  const now = Date.now();
+  const key = companyId == null ? "none" : String(companyId);
+  const seen = refusalLog.get(key);
+  if (seen && now - seen.since < REFUSAL_LOG_WINDOW_MS) {
+    seen.suppressed += 1;
+    return;
+  }
+  if (refusalLog.size >= REFUSAL_LOG_MAX_KEYS) {
+    for (const [k, v] of refusalLog) if (now - v.since >= REFUSAL_LOG_WINDOW_MS) refusalLog.delete(k);
+    if (refusalLog.size >= REFUSAL_LOG_MAX_KEYS) refusalLog.clear();
+  }
+  refusalLog.set(key, { since: now, suppressed: 0 });
+  // Safe metadata only: the feature, the caller's own company id and how many refusals
+  // of that company the previous line stood for — never the list, a name, a provider or a model.
+  logger.warn(
+    { feature, companyId, code: AI_TENANT_NOT_AUTHORIZED, suppressedSincePrevious: seen ? seen.suppressed : 0 },
+    "AI request refused: restricted acceptance mode is on and this company is not on the AI allow-list",
+  );
+}
+
+/** Test-only: forget the refusal log windows. */
+export function resetRefusalLog(): void {
+  refusalLog.clear();
 }
 
 // The FIRST gate of the execution seam (lib/ai.ts), for every AI feature and every
-// provider: while restricted acceptance mode is on, a request of a company that is not
-// on the allow-list — or of no company at all — is refused before the rate limiter, the
-// tenant gates, provider resolution, duplicate reuse, spending limits, budget
-// reservations, the provider and its fallback. Nothing is counted, reserved, called or
-// recorded in the ledger. The policy is read through the same cache as resolution; if
-// it cannot be read and none is known, getPolicyState fails closed (503).
+// provider — and the pre-check of the capture entry points, which call it before they
+// reserve scan capacity or store anything: while restricted acceptance mode is on, a
+// request of a company that is not on the allow-list — or of no company at all — is
+// refused before the rate limiter, the tenant gates, provider resolution, duplicate
+// reuse, spending limits, budget reservations, the provider and its fallback. Nothing is
+// counted, reserved, called or recorded in the ledger. If the restriction cannot be
+// read and none is known, getRestrictionState fails closed (503).
 export async function assertTenantAuthorized(companyId: number | null | undefined, feature: string): Promise<void> {
   if (await tenantAuthorizedNow(companyId)) return;
-  // Safe metadata only: the feature and the caller's own company id — never the list,
-  // a company name, a provider or a model.
-  logger.warn({ feature, companyId: companyId ?? null, code: AI_TENANT_NOT_AUTHORIZED }, "AI request refused: restricted acceptance mode is on and this company is not on the AI allow-list");
+  logRefusal(companyId ?? null, feature);
   throw new AppError(403, AI_TENANT_NOT_AUTHORIZED_MESSAGE, { code: AI_TENANT_NOT_AUTHORIZED });
 }
 
@@ -383,8 +472,6 @@ function summarise(policy: PlatformAiPolicy) {
     alertThresholdPct: policy.alertThresholdPct,
     providers: Object.fromEntries(POLICY_PROVIDERS.map((p) => [p, { ...policy.providers[p] }])),
     tenantOverrides: policy.tenantOverrides.map((o) => ({ ...o })),
-    acceptanceRestricted: policy.acceptanceRestricted,
-    allowedCompanyIds: [...policy.allowedCompanyIds],
   };
 }
 
@@ -399,18 +486,18 @@ function changedFields(before: PlatformAiPolicy, after: PlatformAiPolicy): strin
     }
   }
   if (JSON.stringify(before.tenantOverrides) !== JSON.stringify(after.tenantOverrides)) out.push("tenantOverrides");
-  if (before.acceptanceRestricted !== after.acceptanceRestricted) out.push("acceptanceRestricted");
-  if (JSON.stringify(before.allowedCompanyIds) !== JSON.stringify(after.allowedCompanyIds)) out.push("allowedCompanyIds");
   return out;
 }
 
 export async function getStatus() {
   const state = await getPolicyState({ fresh: true });
+  const restriction = await getRestrictionState({ fresh: true });
   const { policy } = state;
   const from = monthStart();
   const usage = await repo.monthUsageByProvider(from);
-  const names = await repo.companyNames([...policy.tenantOverrides.map((o) => o.companyId), ...policy.allowedCompanyIds]);
-  const editor = state.updatedBy != null ? (await repo.userNames([state.updatedBy])).get(state.updatedBy) ?? null : null;
+  const names = await repo.companyNames([...policy.tenantOverrides.map((o) => o.companyId), ...restriction.value.allowedCompanyIds]);
+  const editors = await repo.userNames([state.updatedBy, restriction.updatedBy].filter((id): id is number => id != null));
+  const editor = state.updatedBy != null ? editors.get(state.updatedBy) ?? null : null;
   const chain = resolveChain(policy, { stubAvailable: stubRegistered(), usable, legacyDefault: LEGACY_DEFAULT });
 
   const providers = POLICY_PROVIDERS.map((p) => {
@@ -451,8 +538,10 @@ export async function getStatus() {
   if (chain.candidates[0] && chain.candidates[0].provider !== policy.primary) {
     notes.push(`${PROVIDER_LABEL[policy.primary]} is the primary, but ${PROVIDER_LABEL[chain.candidates[0].provider as PolicyProvider]} serves requests for now.`);
   }
-  if (policy.acceptanceRestricted) {
-    const n = policy.allowedCompanyIds.length;
+  if (restriction.damaged) {
+    notes.push("The stored acceptance restriction could not be read: AI is closed for every company until restricted acceptance mode is saved again.");
+  } else if (restriction.value.acceptanceRestricted) {
+    const n = restriction.value.allowedCompanyIds.length;
     notes.push(
       n === 0
         ? "Restricted acceptance mode is on and the allow-list is empty: every company's AI requests are refused."
@@ -470,8 +559,15 @@ export async function getStatus() {
         gemini: { ...policy.providers.gemini },
       },
       tenantOverrides: policy.tenantOverrides.map((o) => ({ companyId: o.companyId, companyName: names.get(o.companyId) ?? null, provider: o.provider, model: o.model })),
-      acceptanceRestricted: policy.acceptanceRestricted,
-      allowedCompanies: policy.allowedCompanyIds.map((id) => ({ companyId: id, companyName: names.get(id) ?? null })),
+      acceptanceRestricted: restriction.value.acceptanceRestricted,
+      allowedCompanies: restriction.value.allowedCompanyIds.map((id) => ({ companyId: id, companyName: names.get(id) ?? null })),
+    },
+    restriction: {
+      version: restriction.version,
+      persisted: restriction.persisted,
+      damaged: restriction.damaged,
+      updatedAt: restriction.updatedAt ? restriction.updatedAt.toISOString() : null,
+      updatedByName: restriction.updatedBy != null ? editors.get(restriction.updatedBy) ?? null : null,
     },
     version: state.version,
     persisted: state.persisted,
@@ -501,8 +597,7 @@ export async function updatePolicy(actor: AuditActor, body: { policy: unknown; e
     throw new AppError(503, "AI provider settings cannot be saved yet: the platform settings storage has not been added to this database. The default policy stays in effect.", { code: AI_POLICY_STORAGE_UNAVAILABLE });
   }
 
-  // The restricted-mode fields a client leaves out are kept as stored (validatePolicy).
-  const checked = validatePolicy(body.policy, catalog, state.policy);
+  const checked = validatePolicy(body.policy, catalog);
   if (!checked.ok) {
     throw new AppError(400, checked.issues[0]?.message ?? "The AI provider policy is not valid.", { code: AI_POLICY_INVALID, details: { issues: checked.issues } });
   }
@@ -524,23 +619,6 @@ export async function updatePolicy(actor: AuditActor, body: { policy: unknown; e
     });
   }
 
-  // The AI allow-list follows the same rule: a company ADDED to it must exist (an id
-  // that names no company would silently authorize nothing — or a company created
-  // later); one that was listed before and has since been deleted is dropped here, so
-  // it can never block a save. Dropping only narrows who AI serves.
-  const listed = await repo.companyNames([...new Set([...next.allowedCompanyIds, ...state.policy.allowedCompanyIds])]);
-  const listedBefore = new Set(state.policy.allowedCompanyIds);
-  const unknownAllowed = next.allowedCompanyIds.findIndex((id) => !listed.has(id) && !listedBefore.has(id));
-  if (unknownAllowed !== -1) {
-    const id = next.allowedCompanyIds[unknownAllowed];
-    throw new AppError(400, `Company ${id} does not exist.`, {
-      code: AI_POLICY_INVALID,
-      details: { issues: [{ field: `allowedCompanyIds.${unknownAllowed}`, code: "POLICY_ALLOWED_COMPANY_UNKNOWN", message: `Company ${id} does not exist.` }] },
-    });
-  }
-  const droppedAllowedCompanies = next.allowedCompanyIds.filter((id) => !listed.has(id));
-  if (droppedAllowedCompanies.length > 0) next.allowedCompanyIds = next.allowedCompanyIds.filter((id) => listed.has(id));
-
   if (body.expectedVersion !== state.version) {
     throw new AppError(409, "These settings were changed by someone else. Reload them and apply your change again.", { code: AI_POLICY_VERSION_CONFLICT, details: { currentVersion: state.version } });
   }
@@ -549,9 +627,8 @@ export async function updatePolicy(actor: AuditActor, body: { policy: unknown; e
   if (fields.length === 0 && state.persisted) return getStatus();
 
   // A change that reduces what AI can do must be confirmed — on the server, so no
-  // client can skip the question. (A deleted company leaving the allow-list is not a
-  // change anyone has to confirm: it could not use AI anyway.)
-  const impact = availabilityImpact({ ...state.policy, allowedCompanyIds: state.policy.allowedCompanyIds.filter((id) => listed.has(id)) }, next, usable);
+  // client can skip the question.
+  const impact = availabilityImpact(state.policy, next, usable);
   // A provider at or above its limit refuses every request routed to it. Say so
   // whenever the change sets that limit or sends requests its way: a new or lower
   // limit, a provider switched back on, a new primary, a newly pinned company.
@@ -584,15 +661,7 @@ export async function updatePolicy(actor: AuditActor, body: { policy: unknown; e
     actor,
     audit: {
       action: AI_PROVIDERS_AUDIT_ACTION,
-      metadata: {
-        changed: fields,
-        before: summarise(state.policy),
-        after: summarise(next),
-        confirmed: body.confirm === true,
-        warnings: impact.warnings,
-        ...(droppedOverrides.length > 0 ? { droppedOverrides } : {}),
-        ...(droppedAllowedCompanies.length > 0 ? { droppedAllowedCompanies } : {}),
-      },
+      metadata: { changed: fields, before: summarise(state.policy), after: summarise(next), confirmed: body.confirm === true, warnings: impact.warnings, ...(droppedOverrides.length > 0 ? { droppedOverrides } : {}) },
     },
   });
   if (result.status === "unavailable") {
@@ -608,6 +677,87 @@ export async function updatePolicy(actor: AuditActor, body: { policy: unknown; e
   invalidatePolicyCache();
   resetPlatformSpendCache();
   logger.info({ actorUserId: actor.userId, changed: fields, version: result.row.version }, "AI provider policy updated");
+  return getStatus();
+}
+
+// ── Update: restricted acceptance mode ───────────────────────────────────────────────────
+
+export async function updateRestriction(actor: AuditActor, body: { acceptanceRestricted: unknown; allowedCompanyIds: unknown; expectedVersion: number; confirm?: boolean }) {
+  const state = await getRestrictionState({ fresh: true });
+  if (state.storage === "unavailable") {
+    throw new AppError(503, "Restricted acceptance mode cannot be saved yet: the platform settings storage has not been added to this database.", { code: AI_POLICY_STORAGE_UNAVAILABLE });
+  }
+  const checked = validateRestriction({ acceptanceRestricted: body.acceptanceRestricted, allowedCompanyIds: body.allowedCompanyIds });
+  if (!checked.ok) {
+    throw new AppError(400, checked.issues[0]?.message ?? "The restriction is not valid.", { code: AI_POLICY_INVALID, details: { issues: checked.issues } });
+  }
+  const next = checked.value;
+
+  // A company ADDED to the list must exist (an id that names no company would authorize
+  // nothing — or a company created later). One that was listed before and has since been
+  // deleted is dropped, so it can never block a save; dropping only narrows.
+  const known = await repo.companyNames([...new Set([...next.allowedCompanyIds, ...state.value.allowedCompanyIds])]);
+  const listedBefore = new Set(state.value.allowedCompanyIds);
+  const unknown = next.allowedCompanyIds.findIndex((id) => !known.has(id) && !listedBefore.has(id));
+  if (unknown !== -1) {
+    const id = next.allowedCompanyIds[unknown];
+    throw new AppError(400, `Company ${id} does not exist.`, {
+      code: AI_POLICY_INVALID,
+      details: { issues: [{ field: `allowedCompanyIds.${unknown}`, code: "POLICY_ALLOWED_COMPANY_UNKNOWN", message: `Company ${id} does not exist.` }] },
+    });
+  }
+  const droppedAllowedCompanies = next.allowedCompanyIds.filter((id) => !known.has(id));
+  if (droppedAllowedCompanies.length > 0) next.allowedCompanyIds = next.allowedCompanyIds.filter((id) => known.has(id));
+
+  if (body.expectedVersion !== state.version) {
+    throw new AppError(409, "Restricted acceptance mode was changed by someone else. Reload the settings and apply your change again.", { code: AI_POLICY_VERSION_CONFLICT, details: { currentVersion: state.version } });
+  }
+
+  const before = state.value;
+  const changed: string[] = [];
+  if (before.acceptanceRestricted !== next.acceptanceRestricted) changed.push("acceptanceRestricted");
+  if (JSON.stringify(before.allowedCompanyIds) !== JSON.stringify(next.allowedCompanyIds)) changed.push("allowedCompanyIds");
+  if (changed.length === 0 && state.persisted && !state.damaged) return getStatus();
+
+  // Confirmed on the server, so no client can skip the question. A deleted company
+  // leaving the list is not announced (it could not use AI anyway). Closing the list to
+  // everyone is announced like disabling both providers — where AI could serve before.
+  const impact = accessImpact({ ...before, allowedCompanyIds: before.allowedCompanyIds.filter((id) => known.has(id)) }, next);
+  const { policy } = await getPolicyState();
+  const aiCouldServe = !before.acceptanceRestricted || before.allowedCompanyIds.length > 0;
+  const providerUsable = POLICY_PROVIDERS.some((p) => policy.providers[p].enabled && usable(p, policy.providers[p].model));
+  const disablesAllAi = impact.closesEveryTenant && aiCouldServe && providerUsable;
+  if (impact.warnings.length > 0 && body.confirm !== true) {
+    throw new AppError(409, "This change affects which companies may use AI and must be confirmed.", { code: AI_POLICY_CONFIRMATION_REQUIRED, details: { warnings: impact.warnings, disablesAllAi } });
+  }
+
+  const result = await repo.writeSetting({
+    key: AI_RESTRICTION_SETTING_KEY,
+    value: { acceptanceRestricted: next.acceptanceRestricted, allowedCompanyIds: [...next.allowedCompanyIds] },
+    expectedVersion: state.version,
+    actor,
+    audit: {
+      action: AI_RESTRICTION_AUDIT_ACTION,
+      metadata: {
+        changed,
+        before: { acceptanceRestricted: before.acceptanceRestricted, allowedCompanyIds: [...before.allowedCompanyIds] },
+        after: { acceptanceRestricted: next.acceptanceRestricted, allowedCompanyIds: [...next.allowedCompanyIds] },
+        confirmed: body.confirm === true,
+        warnings: impact.warnings,
+        ...(state.damaged ? { replacedDamagedValue: true } : {}),
+        ...(droppedAllowedCompanies.length > 0 ? { droppedAllowedCompanies } : {}),
+      },
+    },
+  });
+  if (result.status === "unavailable") {
+    throw new AppError(503, "Restricted acceptance mode cannot be saved yet: the platform settings storage has not been added to this database.", { code: AI_POLICY_STORAGE_UNAVAILABLE });
+  }
+  if (result.status === "conflict") {
+    invalidatePolicyCache();
+    throw new AppError(409, "Restricted acceptance mode was changed by someone else. Reload the settings and apply your change again.", { code: AI_POLICY_VERSION_CONFLICT, details: { currentVersion: result.currentVersion } });
+  }
+  invalidatePolicyCache();
+  logger.info({ actorUserId: actor.userId, changed, version: result.row.version }, "AI acceptance restriction updated");
   return getStatus();
 }
 

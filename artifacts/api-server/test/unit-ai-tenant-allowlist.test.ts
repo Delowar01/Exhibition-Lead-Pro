@@ -2,18 +2,24 @@
 //
 // Two layers, no live API, no database, no provider:
 //
-//   • the policy rule (src/ai/policy.ts): defaults, strict validation of a save, the
-//     tolerant read of a stored document (which may only ever NARROW who AI serves), the
-//     "kept when left out" rule, and the confirmation every change of the mode or the
-//     list needs;
+//   • the restriction (src/ai/policy.ts and services/platform-ai.service.ts): a document
+//     of its OWN under the settings key "ai_acceptance_restriction" — never part of the
+//     provider policy, so a release that predates it can neither read nor rewrite it;
+//     off while never saved; strict validation; anything stored that is not exactly what
+//     this application writes closes AI for every company; its own version, confirmation
+//     and audit action;
 //   • the execution seam (src/lib/ai.ts) with the real platform AI service in front of a
 //     fake settings repository: a company that is not on the list is refused with
 //     403 AI_TENANT_NOT_AUTHORIZED BEFORE the rate limiter, the tenant gates, the
 //     duplicate cache, the spending limit, the budget reservation, the provider and its
 //     fallback — and nothing is written to the ledger. The provider registry is a fake
 //     whose calls are counted; nothing can reach a real provider.
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
+const RESTRICTION_KEY = "ai_acceptance_restriction";
+const POLICY_KEY = "ai_providers";
+
+const store = vi.hoisted(() => ({ rows: new Map<string, { key: string; value: unknown; version: number; updatedAt: Date; updatedBy: number }>(), available: true }));
 const repo = vi.hoisted(() => ({
   readSetting: vi.fn(),
   writeSetting: vi.fn(),
@@ -67,13 +73,16 @@ import { logger } from "../src/lib/logger.js";
 import { AppError } from "../src/middlewares/errorHandler.js";
 import { AiProviderError } from "../src/ai/types.js";
 import {
+  CLOSED,
   MAX_ALLOWED_COMPANIES,
-  availabilityImpact,
+  UNRESTRICTED,
+  accessImpact,
   defaultPolicy,
   parseStoredPolicy,
+  parseStoredRestriction,
   tenantAuthorized,
-  validatePolicy,
-  type PlatformAiPolicy,
+  validateRestriction,
+  type AcceptanceRestriction,
 } from "../src/ai/policy.js";
 
 const catalog = platformAi.catalog;
@@ -81,7 +90,7 @@ const ACTOR = { userId: 1, userName: "owner@example.test", ipAddress: null };
 const ALLOWED = 101;
 const OTHER = 202;
 
-/** A complete client policy: Claude primary, Gemini fallback, both on real (priced) models. */
+/** A complete provider policy: Claude primary, Gemini fallback, both on real (priced) models. */
 function clientPolicy(over: Record<string, unknown> = {}): Record<string, unknown> {
   const d = defaultPolicy(catalog);
   return {
@@ -94,12 +103,13 @@ function clientPolicy(over: Record<string, unknown> = {}): Record<string, unknow
   };
 }
 
-function stored(over: Partial<PlatformAiPolicy> = {}): PlatformAiPolicy {
-  return { ...defaultPolicy(catalog), ...over };
+function storeRow(key: string, value: unknown, version = 3): void {
+  store.rows.set(key, { key, value, version, updatedAt: new Date(), updatedBy: 1 });
+  platformAi.invalidatePolicyCache();
 }
-
-function useStoredPolicy(value: Record<string, unknown> | null, version = 3): void {
-  repo.readSetting.mockResolvedValue(value === null ? { available: true, row: null } : { available: true, row: { key: "ai_providers", value, version, updatedAt: new Date(), updatedBy: 1 } });
+function restrict(r: AcceptanceRestriction | Record<string, unknown> | null, version = 3): void {
+  if (r === null) store.rows.delete(RESTRICTION_KEY);
+  else storeRow(RESTRICTION_KEY, r, version);
   platformAi.invalidatePolicyCache();
 }
 
@@ -117,210 +127,273 @@ const okAnswer = (name: string, req: { model: string }) => ({ text: JSON.stringi
 
 beforeEach(() => {
   vi.clearAllMocks();
+  store.rows.clear();
+  store.available = true;
+  // The settings table: one row per key, read and written by key.
+  repo.readSetting.mockImplementation(async (key: string) => ({ available: store.available, row: store.rows.get(key) ?? null }));
+  repo.writeSetting.mockImplementation(async (p: { key: string; value: Record<string, unknown>; expectedVersion: number }) => {
+    const current = store.rows.get(p.key)?.version ?? 0;
+    if (current !== p.expectedVersion) return { status: "conflict", currentVersion: current };
+    const row = { key: p.key, value: p.value, version: current + 1, updatedAt: new Date(), updatedBy: 1 };
+    store.rows.set(p.key, row);
+    return { status: "ok", row };
+  });
   repo.companyNames.mockImplementation(async (ids: number[]) => new Map<number, string>(ids.filter((id) => id < 1000).map((id) => [id, `Synthetic ${id}`])));
   providers.generate.mockImplementation(async (name: string, req: { model: string }) => okAnswer(name, req));
   platformAi.invalidatePolicyCache();
   platformAi.resetPlatformSpendCache();
+  platformAi.resetRefusalLog();
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 // ═════════════════════════════════════════════════════════════════════════════════════════
 
 describe("the rule", () => {
   it("is off while nothing has been saved: every company — and a system call — may use AI", () => {
-    const d = defaultPolicy(catalog);
-    expect(d.acceptanceRestricted).toBe(false);
-    expect(d.allowedCompanyIds).toEqual([]);
-    expect(tenantAuthorized(d, OTHER)).toBe(true);
-    expect(tenantAuthorized(d, null)).toBe(true);
+    expect(UNRESTRICTED).toEqual({ acceptanceRestricted: false, allowedCompanyIds: [] });
+    expect(tenantAuthorized(UNRESTRICTED, OTHER)).toBe(true);
+    expect(tenantAuthorized(UNRESTRICTED, null)).toBe(true);
   });
 
   it("while on: only a listed company; never an unlisted one, never a call without a company; an empty list refuses everyone", () => {
-    const on = stored({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
+    const on = { acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] };
     expect(tenantAuthorized(on, ALLOWED)).toBe(true);
     expect(tenantAuthorized(on, OTHER)).toBe(false);
     expect(tenantAuthorized(on, null)).toBe(false);
     expect(tenantAuthorized(on, undefined)).toBe(false);
-    expect(tenantAuthorized(stored({ acceptanceRestricted: true, allowedCompanyIds: [] }), ALLOWED)).toBe(false);
-    // The list is ignored while the mode is off.
-    expect(tenantAuthorized(stored({ acceptanceRestricted: false, allowedCompanyIds: [ALLOWED] }), OTHER)).toBe(true);
+    expect(tenantAuthorized(CLOSED, ALLOWED)).toBe(false);
+    expect(tenantAuthorized({ acceptanceRestricted: false, allowedCompanyIds: [ALLOWED] }, OTHER)).toBe(true);
+  });
+
+  it("is not part of the provider policy: that document neither carries nor reads it", () => {
+    expect(Object.keys(defaultPolicy(catalog)).sort()).toEqual(["alertThresholdPct", "fallbackEnabled", "primary", "providers", "tenantOverrides"]);
+    // Fields left inside "ai_providers" by an unreleased build are ignored — they can neither widen nor narrow anything.
+    const p = parseStoredPolicy({ ...clientPolicy(), acceptanceRestricted: false, allowedCompanyIds: [OTHER] }, catalog);
+    expect(p).not.toHaveProperty("acceptanceRestricted");
+    expect(p).not.toHaveProperty("allowedCompanyIds");
   });
 });
 
-describe("a stored document is read so that damage can only narrow who AI serves", () => {
-  it("a document saved before the mode existed is unrestricted (backward compatible)", () => {
-    const p = parseStoredPolicy({ primary: "gemini", fallbackEnabled: false }, catalog);
-    expect(p.acceptanceRestricted).toBe(false);
-    expect(p.allowedCompanyIds).toEqual([]);
+describe("a stored restriction: exactly what this application writes, or AI is closed", () => {
+  it("reads a valid document as it is", () => {
+    expect(parseStoredRestriction({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 7] })).toEqual({ value: { acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 7] }, damaged: false });
+    expect(parseStoredRestriction({ acceptanceRestricted: false, allowedCompanyIds: [] })).toEqual({ value: UNRESTRICTED, damaged: false });
   });
 
-  it("a flag that is present but not a boolean means ON (fail closed), and junk list entries are dropped, not guessed", () => {
-    for (const flag of ["false", 0, null, "yes", {}]) {
-      expect(parseStoredPolicy({ acceptanceRestricted: flag }, catalog).acceptanceRestricted, JSON.stringify(flag)).toBe(true);
+  it("anything else — not an object, a missing or non-boolean flag, a bad list, an extra key — is damage: restricted with an empty list", () => {
+    const damaged = [
+      null,
+      "x",
+      [],
+      42,
+      {},
+      { acceptanceRestricted: "false", allowedCompanyIds: [] },
+      { acceptanceRestricted: false },
+      { allowedCompanyIds: [] },
+      { acceptanceRestricted: false, allowedCompanyIds: "all" },
+      { acceptanceRestricted: false, allowedCompanyIds: [ALLOWED, "7"] },
+      { acceptanceRestricted: false, allowedCompanyIds: [0] },
+      { acceptanceRestricted: false, allowedCompanyIds: [ALLOWED, ALLOWED] },
+      { acceptanceRestricted: false, allowedCompanyIds: Array.from({ length: MAX_ALLOWED_COMPANIES + 1 }, (_, i) => i + 1) },
+      { acceptanceRestricted: false, allowedCompanyIds: [], extra: true },
+    ];
+    for (const raw of damaged) {
+      expect(parseStoredRestriction(raw), JSON.stringify(raw)?.slice(0, 60)).toEqual({ value: CLOSED, damaged: true });
     }
-    expect(parseStoredPolicy({ acceptanceRestricted: false }, catalog).acceptanceRestricted).toBe(false);
-    const p = parseStoredPolicy({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, "202", 0, -1, 3.5, ALLOWED, null, 7] }, catalog);
-    expect(p.acceptanceRestricted).toBe(true);
-    expect(p.allowedCompanyIds).toEqual([ALLOWED, 7]);
-    // Not a list: nobody is listed.
-    expect(parseStoredPolicy({ acceptanceRestricted: true, allowedCompanyIds: { 0: ALLOWED } }, catalog).allowedCompanyIds).toEqual([]);
-    // Bounded.
-    const many = Array.from({ length: MAX_ALLOWED_COMPANIES + 50 }, (_, i) => i + 1);
-    expect(parseStoredPolicy({ acceptanceRestricted: true, allowedCompanyIds: many }, catalog).allowedCompanyIds).toHaveLength(MAX_ALLOWED_COMPANIES);
   });
 });
 
-describe("a save is validated strictly; the two fields may be left out and are then kept", () => {
+describe("a save is validated strictly", () => {
   it("accepts the mode and a list of company ids", () => {
-    const r = validatePolicy(clientPolicy({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 7] }), catalog);
-    expect(r.ok && r.value.acceptanceRestricted).toBe(true);
-    expect(r.ok && r.value.allowedCompanyIds).toEqual([ALLOWED, 7]);
+    expect(validateRestriction({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 7] })).toEqual({ ok: true, value: { acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 7] } });
   });
 
-  it("left out = kept as stored: a client that does not know the mode can never lift it", () => {
-    const keep = { acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] };
-    const r = validatePolicy(clientPolicy(), catalog, keep);
-    expect(r.ok).toBe(true);
-    if (r.ok) {
-      expect(r.value.acceptanceRestricted).toBe(true);
-      expect(r.value.allowedCompanyIds).toEqual([ALLOWED]);
-      expect(r.value.allowedCompanyIds).not.toBe(keep.allowedCompanyIds); // a copy
-    }
-    // Lifting it is explicit.
-    const lifted = validatePolicy(clientPolicy({ acceptanceRestricted: false }), catalog, keep);
-    expect(lifted.ok && lifted.value.acceptanceRestricted).toBe(false);
-    expect(lifted.ok && lifted.value.allowedCompanyIds).toEqual([ALLOWED]);
-  });
-
-  it("refuses a wrong type, a list that is not a list, a bad id, a duplicate and an oversized list — naming the field", () => {
-    const issues = (over: Record<string, unknown>) => {
-      const r = validatePolicy(clientPolicy(over), catalog);
+  it("refuses a wrong type, a missing field, a list that is not a list, a bad id, a duplicate and an oversized list — naming the field", () => {
+    const issues = (input: Record<string, unknown>) => {
+      const r = validateRestriction(input);
       return r.ok ? [] : r.issues.map((i) => `${i.field}:${i.code}`);
     };
-    expect(issues({ acceptanceRestricted: "true" })).toEqual(["acceptanceRestricted:POLICY_RESTRICTION_INVALID"]);
-    expect(issues({ acceptanceRestricted: null })).toEqual(["acceptanceRestricted:POLICY_RESTRICTION_INVALID"]);
-    expect(issues({ allowedCompanyIds: ALLOWED })).toEqual(["allowedCompanyIds:POLICY_ALLOWED_COMPANIES_INVALID"]);
-    expect(issues({ allowedCompanyIds: [ALLOWED, "7", 0, 1.5] })).toEqual([
+    expect(issues({ acceptanceRestricted: "true", allowedCompanyIds: [] })).toEqual(["acceptanceRestricted:POLICY_RESTRICTION_INVALID"]);
+    expect(issues({ allowedCompanyIds: [] })).toEqual(["acceptanceRestricted:POLICY_RESTRICTION_INVALID"]);
+    expect(issues({ acceptanceRestricted: true })).toEqual(["allowedCompanyIds:POLICY_ALLOWED_COMPANIES_INVALID"]);
+    expect(issues({ acceptanceRestricted: true, allowedCompanyIds: ALLOWED })).toEqual(["allowedCompanyIds:POLICY_ALLOWED_COMPANIES_INVALID"]);
+    expect(issues({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, "7", 0, 1.5] })).toEqual([
       "allowedCompanyIds.1:POLICY_ALLOWED_COMPANY_INVALID",
       "allowedCompanyIds.2:POLICY_ALLOWED_COMPANY_INVALID",
       "allowedCompanyIds.3:POLICY_ALLOWED_COMPANY_INVALID",
     ]);
-    expect(issues({ allowedCompanyIds: [ALLOWED, 7, ALLOWED] })).toEqual(["allowedCompanyIds.2:POLICY_ALLOWED_COMPANY_DUPLICATE"]);
-    expect(issues({ allowedCompanyIds: Array.from({ length: MAX_ALLOWED_COMPANIES + 1 }, (_, i) => i + 1) })).toEqual(["allowedCompanyIds:POLICY_ALLOWED_COMPANIES_TOO_MANY"]);
-    expect(issues({ allowedCompanyNames: ["x"] })).toEqual(["allowedCompanyNames:POLICY_UNKNOWN_FIELD"]);
+    expect(issues({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 7, ALLOWED] })).toEqual(["allowedCompanyIds.2:POLICY_ALLOWED_COMPANY_DUPLICATE"]);
+    expect(issues({ acceptanceRestricted: true, allowedCompanyIds: Array.from({ length: MAX_ALLOWED_COMPANIES + 1 }, (_, i) => i + 1) })).toEqual(["allowedCompanyIds:POLICY_ALLOWED_COMPANIES_TOO_MANY"]);
+    expect(issues({ acceptanceRestricted: true, allowedCompanyIds: [], allowedCompanyNames: ["x"] })).toEqual(["allowedCompanyNames:POLICY_UNKNOWN_FIELD"]);
   });
 });
 
-describe("every change of the mode or the list needs a confirmation that says what it does", () => {
-  const usable = () => true;
-  const off = stored();
-  const on = (ids: number[]) => stored({ acceptanceRestricted: true, allowedCompanyIds: ids });
+describe("what a change does (the confirmation)", () => {
+  const on = (ids: number[]) => ({ acceptanceRestricted: true, allowedCompanyIds: ids });
 
-  it("turning it on (with a list, and with an empty list — which takes AI down for everyone)", () => {
-    const withList = availabilityImpact(off, on([ALLOWED]), usable);
+  it("turning it on (with a list, and with an empty list — which closes AI for everyone)", () => {
+    const withList = accessImpact(UNRESTRICTED, on([ALLOWED]));
     expect(withList.warnings.join(" ")).toMatch(/Restricted acceptance mode will be on: AI serves only the 1 company on the allow-list/);
-    expect(withList.disablesAllAi).toBe(false);
-    const empty = availabilityImpact(off, on([]), usable);
+    expect(withList.closesEveryTenant).toBe(false);
+    const empty = accessImpact(UNRESTRICTED, on([]));
     expect(empty.warnings.join(" ")).toMatch(/empty allow-list: every AI request of every company is refused/);
-    expect(empty.disablesAllAi).toBe(true);
-    // Before any key exists nothing was being served: no "turn AI off" alarm, the warning still applies.
-    const noKey = availabilityImpact(off, on([]), () => false);
-    expect(noKey.disablesAllAi).toBe(false);
-    expect(noKey.warnings.join(" ")).toMatch(/empty allow-list/);
+    expect(empty.closesEveryTenant).toBe(true);
   });
 
-  it("lifting it, adding and removing companies — and nothing for an unrelated change", () => {
-    expect(availabilityImpact(on([ALLOWED]), off, usable).warnings.join(" ")).toMatch(/will be lifted: every company will be able to use AI/);
-    expect(availabilityImpact(on([ALLOWED]), on([ALLOWED, 7, 8]), usable).warnings.join(" ")).toMatch(/2 companies will be added to the AI allow-list/);
-    const removed = availabilityImpact(on([ALLOWED, 7]), on([ALLOWED]), usable);
-    expect(removed.warnings.join(" ")).toMatch(/1 company will be removed from the AI allow-list/);
-    const emptied = availabilityImpact(on([ALLOWED]), on([]), usable);
+  it("lifting it, adding and removing companies; nothing for the list while the mode is off", () => {
+    expect(accessImpact(on([ALLOWED]), UNRESTRICTED).warnings.join(" ")).toMatch(/will be lifted: every company will be able to use AI/);
+    expect(accessImpact(on([ALLOWED]), on([ALLOWED, 7, 8])).warnings.join(" ")).toMatch(/2 companies will be added to the AI allow-list/);
+    expect(accessImpact(on([ALLOWED, 7]), on([ALLOWED])).warnings.join(" ")).toMatch(/1 company will be removed from the AI allow-list/);
+    const emptied = accessImpact(on([ALLOWED]), on([]));
     expect(emptied.warnings.join(" ")).toMatch(/allow-list will be empty/);
-    expect(emptied.disablesAllAi).toBe(true);
-    expect(availabilityImpact(on([ALLOWED]), { ...on([ALLOWED]), alertThresholdPct: 90 }, usable).warnings).toEqual([]);
-    // The list is ignored while the mode is off: editing it then changes nothing that matters now.
-    expect(availabilityImpact(off, stored({ allowedCompanyIds: [ALLOWED] }), usable).warnings).toEqual([]);
+    expect(emptied.closesEveryTenant).toBe(true);
+    expect(accessImpact(on([ALLOWED]), on([ALLOWED])).warnings).toEqual([]);
+    expect(accessImpact(UNRESTRICTED, { acceptanceRestricted: false, allowedCompanyIds: [ALLOWED] }).warnings).toEqual([]);
   });
 
-  it("no warning names a company, a list entry or a provider key", () => {
-    const all = [availabilityImpact(off, on([ALLOWED, 7]), usable), availabilityImpact(on([ALLOWED]), on([7]), usable), availabilityImpact(on([ALLOWED]), off, usable)].flatMap((i) => i.warnings).join(" ");
+  it("no warning names a company or a list entry", () => {
+    const all = [accessImpact(UNRESTRICTED, on([ALLOWED, 7])), accessImpact(on([ALLOWED]), on([7])), accessImpact(on([ALLOWED]), UNRESTRICTED)].flatMap((i) => i.warnings).join(" ");
     expect(all).not.toMatch(new RegExp(`\\b(${ALLOWED}|7)\\b`));
   });
 });
 
-describe("the save: confirmation, existing companies, kept fields, audit", () => {
-  beforeEach(() => {
-    repo.writeSetting.mockImplementation(async (p: { value: Record<string, unknown> }) => ({ status: "ok", row: { key: "ai_providers", value: p.value, version: 4, updatedAt: new Date(), updatedBy: 1 } }));
+describe("the stored restriction, read by the service", () => {
+  it("never saved, or no settings table yet: no restriction", async () => {
+    expect(await platformAi.getRestrictionState({ fresh: true })).toMatchObject({ value: UNRESTRICTED, version: 0, persisted: false, damaged: false, storage: "ok" });
+    store.available = false;
+    platformAi.invalidatePolicyCache();
+    expect(await platformAi.getRestrictionState({ fresh: true })).toMatchObject({ value: UNRESTRICTED, persisted: false, storage: "unavailable" });
   });
 
-  it("turning the mode on is held back until confirmed, then stored with its audit row", async () => {
-    useStoredPolicy({ ...clientPolicy() });
-    const held = await rejection(platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] }), expectedVersion: 3 }));
-    expect(held.statusCode).toBe(409);
-    expect(held.code).toBe("AI_POLICY_CONFIRMATION_REQUIRED");
+  it("is read from its own key — the provider policy's row is never consulted for it", async () => {
+    storeRow(POLICY_KEY, { ...clientPolicy(), acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
+    expect((await platformAi.getRestrictionState({ fresh: true })).value).toEqual(UNRESTRICTED);
+    expect(repo.readSetting).toHaveBeenCalledWith(RESTRICTION_KEY);
+  });
+
+  it("a damaged row closes AI for every company, logs an error, and the status says so", async () => {
+    const error = vi.spyOn(logger, "error");
+    restrict({ acceptanceRestricted: "no", allowedCompanyIds: [ALLOWED] } as Record<string, unknown>, 6);
+    const state = await platformAi.getRestrictionState({ fresh: true });
+    expect(state).toMatchObject({ value: CLOSED, damaged: true, persisted: true, version: 6 });
+    expect(error).toHaveBeenCalled();
+    expect(await platformAi.tenantAuthorizedNow(ALLOWED)).toBe(false);
+    const s = await platformAi.getStatus();
+    expect(s.policy.acceptanceRestricted).toBe(true);
+    expect(s.policy.allowedCompanies).toEqual([]);
+    expect(s.restriction).toMatchObject({ version: 6, persisted: true, damaged: true });
+    expect(s.effective.notes.join(" ")).toMatch(/could not be read: AI is closed for every company/);
+    error.mockRestore();
+  });
+
+  it("cannot be read: the last known restriction stays in effect; with none known, AI fails closed (503)", async () => {
+    restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
+    await platformAi.getRestrictionState({ fresh: true });
+    repo.readSetting.mockRejectedValue(new Error("synthetic database outage"));
+    expect((await platformAi.getRestrictionState({ fresh: true })).value.allowedCompanyIds).toEqual([ALLOWED]);
+    platformAi.invalidatePolicyCache();
+    const err = await rejection(platformAi.getRestrictionState({ fresh: true }));
+    expect([err.statusCode, err.code]).toEqual([503, "AI_POLICY_UNREADABLE"]);
+  });
+});
+
+describe("the save: its own document, version, confirmation and audit", () => {
+  const save = (body: { acceptanceRestricted: unknown; allowedCompanyIds: unknown; expectedVersion: number; confirm?: boolean }) => platformAi.updateRestriction(ACTOR, body);
+
+  it("turning the mode on is held back until confirmed, then stored under its own key with its own audit action", async () => {
+    const held = await rejection(save({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED], expectedVersion: 0 }));
+    expect([held.statusCode, held.code]).toEqual([409, "AI_POLICY_CONFIRMATION_REQUIRED"]);
+    expect((held.details as { warnings: string[] }).warnings.join(" ")).toMatch(/AI serves only the 1 company/);
     expect(repo.writeSetting).not.toHaveBeenCalled();
 
-    await platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] }), expectedVersion: 3, confirm: true });
-    const written = repo.writeSetting.mock.calls[0][0] as { value: Record<string, unknown>; audit: { action: string; metadata: Record<string, unknown> } };
-    expect(written.value).toMatchObject({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
-    expect(written.audit.action).toBe("platform.ai_providers.update");
-    expect(written.audit.metadata.changed).toEqual(["acceptanceRestricted", "allowedCompanyIds"]);
-    expect(written.audit.metadata.confirmed).toBe(true);
-    expect((written.audit.metadata.before as Record<string, unknown>).acceptanceRestricted).toBe(false);
+    const s = await save({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED], expectedVersion: 0, confirm: true });
+    expect(repo.writeSetting).toHaveBeenCalledTimes(1);
+    const written = repo.writeSetting.mock.calls[0][0] as { key: string; value: Record<string, unknown>; audit: { action: string; metadata: Record<string, unknown> } };
+    expect(written.key).toBe(RESTRICTION_KEY);
+    expect(written.value).toEqual({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
+    expect(written.audit.action).toBe("platform.ai_acceptance_restriction.update");
+    expect(written.audit.metadata).toMatchObject({ changed: ["acceptanceRestricted", "allowedCompanyIds"], confirmed: true, before: UNRESTRICTED, after: { acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] } });
+    expect(s.restriction).toMatchObject({ version: 1, persisted: true, damaged: false });
+    expect(s.policy.allowedCompanies).toEqual([{ companyId: ALLOWED, companyName: `Synthetic ${ALLOWED}` }]);
+    expect(s.version).toBe(0); // the provider policy is untouched
+    expect(store.rows.has(POLICY_KEY)).toBe(false);
   });
 
-  it("a company added to the list must exist; one listed before and since deleted is dropped instead of blocking the save", async () => {
-    useStoredPolicy({ ...clientPolicy(), acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 5000] });
-    const unknown = await rejection(platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ allowedCompanyIds: [ALLOWED, 5000, 6000] }), expectedVersion: 3, confirm: true }));
+  it("a stale version is refused (409) before anything is written", async () => {
+    restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] }, 3);
+    const stale = await rejection(save({ acceptanceRestricted: false, allowedCompanyIds: [], expectedVersion: 2, confirm: true }));
+    expect([stale.statusCode, stale.code]).toEqual([409, "AI_POLICY_VERSION_CONFLICT"]);
+    expect(repo.writeSetting).not.toHaveBeenCalled();
+  });
+
+  it("a company added to the list must exist; one listed before and since deleted is dropped without a confirmation", async () => {
+    restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 5000] }, 3);
+    const unknown = await rejection(save({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 5000, 6000], expectedVersion: 3, confirm: true }));
     expect(unknown.statusCode).toBe(400);
     expect((unknown.details as { issues: Array<{ field: string; code: string }> }).issues[0]).toMatchObject({ field: "allowedCompanyIds.2", code: "POLICY_ALLOWED_COMPANY_UNKNOWN" });
     expect(repo.writeSetting).not.toHaveBeenCalled();
 
-    // 5000 was listed before and no longer exists: dropped, recorded in the audit row.
-    await platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ allowedCompanyIds: [ALLOWED, 5000, 7] }), expectedVersion: 3, confirm: true });
-    const written = repo.writeSetting.mock.calls[0][0] as { value: Record<string, unknown>; audit: { metadata: Record<string, unknown> } };
-    expect(written.value.allowedCompanyIds).toEqual([ALLOWED, 7]);
-    expect(written.value.acceptanceRestricted).toBe(true); // left out → kept
-    expect(written.audit.metadata.droppedAllowedCompanies).toEqual([5000]);
-  });
-
-  it("a save that only drops a deleted company from the list needs no confirmation (it could not use AI anyway)", async () => {
-    useStoredPolicy({ ...clientPolicy(), acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 5000] });
-    await platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ alertThresholdPct: 90 }), expectedVersion: 3 });
+    await save({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, 5000], expectedVersion: 3 });
     const written = repo.writeSetting.mock.calls[0][0] as { value: Record<string, unknown>; audit: { metadata: Record<string, unknown> } };
     expect(written.value.allowedCompanyIds).toEqual([ALLOWED]);
     expect(written.audit.metadata.droppedAllowedCompanies).toEqual([5000]);
     expect(written.audit.metadata.warnings).toEqual([]);
   });
 
-  it("a save that leaves both fields out keeps the restriction as it is (no confirmation for them, nothing lifted)", async () => {
-    useStoredPolicy({ ...clientPolicy(), acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
-    await platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ alertThresholdPct: 90 }), expectedVersion: 3 });
-    const written = repo.writeSetting.mock.calls[0][0] as { value: Record<string, unknown>; audit: { metadata: Record<string, unknown> } };
-    expect(written.value).toMatchObject({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED], alertThresholdPct: 90 });
-    expect(written.audit.metadata.changed).toEqual(["alertThresholdPct"]);
+  it("the list may be prepared while the mode is off without a confirmation; switching it on then is confirmed", async () => {
+    await save({ acceptanceRestricted: false, allowedCompanyIds: [ALLOWED], expectedVersion: 0 });
+    expect(repo.writeSetting).toHaveBeenCalledTimes(1);
+    const held = await rejection(save({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED], expectedVersion: 1 }));
+    expect(held.code).toBe("AI_POLICY_CONFIRMATION_REQUIRED");
   });
 
-  it("a stale version is refused (409) before anything is written", async () => {
-    useStoredPolicy({ ...clientPolicy() });
-    const stale = await rejection(platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] }), expectedVersion: 2, confirm: true }));
-    expect(stale.statusCode).toBe(409);
-    expect(stale.code).toBe("AI_POLICY_VERSION_CONFLICT");
+  it("closing the list to everyone is announced as 'AI off' only where a provider could serve before", async () => {
+    restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] }, 3);
+    const held = await rejection(save({ acceptanceRestricted: true, allowedCompanyIds: [], expectedVersion: 3 }));
+    expect((held.details as { disablesAllAi: boolean }).disablesAllAi).toBe(true);
+    // Both providers disabled: nothing could serve anyway — the warning stays, the alarm does not.
+    storeRow(POLICY_KEY, { ...clientPolicy(), providers: { anthropic: { ...defaultPolicy(catalog).providers.anthropic, enabled: false }, gemini: { ...defaultPolicy(catalog).providers.gemini, enabled: false } } });
+    const quiet = await rejection(save({ acceptanceRestricted: true, allowedCompanyIds: [], expectedVersion: 3 }));
+    expect((quiet.details as { disablesAllAi: boolean }).disablesAllAi).toBe(false);
+  });
+
+  it("a damaged row is replaced by the next save (and the audit says so)", async () => {
+    restrict({ broken: true } as Record<string, unknown>, 9);
+    await save({ acceptanceRestricted: true, allowedCompanyIds: [], expectedVersion: 9 });
+    const written = repo.writeSetting.mock.calls[0][0] as { value: Record<string, unknown>; audit: { metadata: Record<string, unknown> } };
+    expect(written.value).toEqual({ acceptanceRestricted: true, allowedCompanyIds: [] });
+    expect(written.audit.metadata.replacedDamagedValue).toBe(true);
+    expect((await platformAi.getRestrictionState({ fresh: true })).damaged).toBe(false);
+  });
+
+  it("no settings table yet: refused with 503, nothing written", async () => {
+    store.available = false;
+    platformAi.invalidatePolicyCache();
+    const err = await rejection(save({ acceptanceRestricted: true, allowedCompanyIds: [], expectedVersion: 0, confirm: true }));
+    expect([err.statusCode, err.code]).toEqual([503, "AI_POLICY_STORAGE_UNAVAILABLE"]);
     expect(repo.writeSetting).not.toHaveBeenCalled();
   });
 
-  it("the status shows the mode, the list with names, and a note — for the Platform Owner's page", async () => {
-    useStoredPolicy({ ...clientPolicy(), acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
-    const s = await platformAi.getStatus();
-    expect(s.policy.acceptanceRestricted).toBe(true);
-    expect(s.policy.allowedCompanies).toEqual([{ companyId: ALLOWED, companyName: `Synthetic ${ALLOWED}` }]);
-    expect(s.effective.notes.join(" ")).toMatch(/Restricted acceptance mode is on: AI serves only the 1 company on the allow-list/);
+  it("saving the provider policy never touches the restriction — and the fields are not accepted there", async () => {
+    restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] }, 4);
+    const refused = await rejection(platformAi.updatePolicy(ACTOR, { policy: { ...clientPolicy(), acceptanceRestricted: false }, expectedVersion: 0, confirm: true }));
+    expect(refused.statusCode).toBe(400);
+    expect((refused.details as { issues: Array<{ code: string }> }).issues[0].code).toBe("POLICY_UNKNOWN_FIELD");
+    await platformAi.updatePolicy(ACTOR, { policy: clientPolicy({ alertThresholdPct: 90 }), expectedVersion: 0 });
+    const written = repo.writeSetting.mock.calls.map((c) => (c[0] as { key: string }).key);
+    expect(written).toEqual([POLICY_KEY]);
+    expect(Object.keys((store.rows.get(POLICY_KEY)!.value as Record<string, unknown>))).not.toContain("acceptanceRestricted");
+    expect((await platformAi.getRestrictionState({ fresh: true })).value).toEqual({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
   });
 });
 
 // ── The execution seam ──────────────────────────────────────────────────────────────────
 
 describe("the execution seam refuses a company outside the allow-list before anything else", () => {
-  const restricted = (over: Record<string, unknown> = {}) => useStoredPolicy({ ...clientPolicy(over), acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
+  const restricted = () => restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
   const nothingHappened = () => {
     expect(rateLimit.check).not.toHaveBeenCalled();
     expect(aiService.ensureAiAllowed).not.toHaveBeenCalled();
@@ -385,6 +458,12 @@ describe("the execution seam refuses a company outside the allow-list before any
     nothingHappened();
   });
 
+  it("a damaged stored restriction refuses everyone, the listed company included", async () => {
+    restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED, "x"] } as Record<string, unknown>);
+    expect((await rejection(ai.scoreLead({ firstName: "S" }, null, { companyId: ALLOWED, userId: 9 }))).code).toBe("AI_TENANT_NOT_AUTHORIZED");
+    nothingHappened();
+  });
+
   it("the listed company is served as before — through the gates, the rate limiter, the reservation and the ledger", async () => {
     restricted();
     const result = await ai.scoreLead({ firstName: "Synthetic" }, null, { companyId: ALLOWED, userId: 9 });
@@ -411,46 +490,52 @@ describe("the execution seam refuses a company outside the allow-list before any
   });
 
   it("a refused company never gets an answer from the duplicate cache either (the gate comes first)", async () => {
-    // Same company id, allowed first: its answer is cached for the short reuse window.
-    useStoredPolicy({ ...clientPolicy() });
     const ctx = { companyId: OTHER, userId: 9, entityType: "contact", entityId: 1 };
     await ai.analyzeContactIntelligence("same context", ctx);
     expect(providers.generate).toHaveBeenCalledTimes(1);
     vi.clearAllMocks();
-    // Now the company is not on the list: the identical request is refused, not replayed.
     restricted();
     expect((await rejection(ai.analyzeContactIntelligence("same context", { ...ctx }))).code).toBe("AI_TENANT_NOT_AUTHORIZED");
     nothingHappened();
   });
 
-  it("unrestricted (nothing saved, or the mode lifted): every company is served exactly as before", async () => {
-    // (Distinct leads, so no answer comes from the duplicate cache.)
-    useStoredPolicy(null);
+  it("unrestricted (never saved, or the mode lifted): every company is served exactly as before", async () => {
     await ai.scoreLead({ firstName: "Unrestricted-1" }, null, { companyId: OTHER, userId: 9 });
     await ai.scoreLead({ firstName: "Unrestricted-2" });
-    useStoredPolicy({ ...clientPolicy(), acceptanceRestricted: false, allowedCompanyIds: [ALLOWED] });
+    restrict({ acceptanceRestricted: false, allowedCompanyIds: [ALLOWED] });
     await ai.scoreLead({ firstName: "Unrestricted-3" }, null, { companyId: OTHER, userId: 9 });
     expect(providers.generate).toHaveBeenCalledTimes(3);
   });
 
-  it("the policy cannot be read and none is known: AI fails closed (503), nothing is called", async () => {
+  it("the restriction cannot be read and none is known: AI fails closed (503), nothing is called", async () => {
     repo.readSetting.mockRejectedValue(new Error("synthetic database outage"));
     platformAi.invalidatePolicyCache();
     const err = await rejection(ai.scoreLead({ firstName: "S" }, null, { companyId: ALLOWED, userId: 9 }));
-    expect(err.statusCode).toBe(503);
-    expect(err.code).toBe("AI_POLICY_UNREADABLE");
+    expect([err.statusCode, err.code]).toEqual([503, "AI_POLICY_UNREADABLE"]);
     nothingHappened();
   });
+});
 
-  it("logs the refusal once, as a WARN with safe metadata only — no list, no company name, no provider", async () => {
-    restricted();
+describe("refusals cannot flood the log", () => {
+  it("one WARN per company per minute, with safe metadata only and the number of refusals it stands for", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-03T10:00:00Z"));
+    restrict({ acceptanceRestricted: true, allowedCompanyIds: [ALLOWED] });
     const warn = vi.spyOn(logger, "warn");
     const error = vi.spyOn(logger, "error");
-    await rejection(ai.scoreLead({ firstName: "S" }, null, { companyId: OTHER, userId: 9 }));
-    const refusals = warn.mock.calls.filter((c) => String(c[1]).includes("restricted acceptance mode"));
-    expect(refusals).toHaveLength(1);
-    expect(refusals[0][0]).toEqual({ feature: "lead_scoring", companyId: OTHER, code: "AI_TENANT_NOT_AUTHORIZED" });
-    expect(JSON.stringify(refusals[0])).not.toMatch(new RegExp(`${ALLOWED}|Synthetic|anthropic|gemini|claude`, "i"));
+    const refusals = () => warn.mock.calls.filter((c) => String(c[1]).includes("restricted acceptance mode"));
+    for (let i = 0; i < 25; i++) await rejection(ai.scoreLead({ firstName: `S${i}` }, null, { companyId: OTHER, userId: 9 }));
+    expect(refusals()).toHaveLength(1);
+    expect(refusals()[0][0]).toEqual({ feature: "lead_scoring", companyId: OTHER, code: "AI_TENANT_NOT_AUTHORIZED", suppressedSincePrevious: 0 });
+    // Another company has its own window.
+    await rejection(ai.scoreLead({ firstName: "T" }, null, { companyId: OTHER + 1, userId: 9 }));
+    expect(refusals()).toHaveLength(2);
+    // A minute later: one more line, carrying the 24 refusals it did not log.
+    vi.setSystemTime(new Date("2026-12-03T10:01:01Z"));
+    await rejection(ai.enrichContact({ firstName: "S" }, { companyId: OTHER, userId: 9 }));
+    expect(refusals()).toHaveLength(3);
+    expect(refusals()[2][0]).toEqual({ feature: "contact_enrichment", companyId: OTHER, code: "AI_TENANT_NOT_AUTHORIZED", suppressedSincePrevious: 24 });
+    expect(JSON.stringify(refusals())).not.toMatch(new RegExp(`${ALLOWED}|Synthetic|anthropic|gemini|claude`, "i"));
     expect(error).not.toHaveBeenCalled();
     warn.mockRestore();
     error.mockRestore();
@@ -458,14 +543,17 @@ describe("the execution seam refuses a company outside the allow-list before any
 });
 
 describe("what callers do with the refusal", () => {
-  it("a feature that soft-degrades logs a skip (info), not an 'AI request failed' error", () => {
+  it("a feature that soft-degrades records the skip at debug — no 'AI request failed' error, nothing per entity at info", () => {
+    const debug = vi.spyOn(logger, "debug");
     const info = vi.spyOn(logger, "info");
     const error = vi.spyOn(logger, "error");
     ai.logAiError("lead-scoring", new AppError(403, platformAi.AI_TENANT_NOT_AUTHORIZED_MESSAGE, { code: platformAi.AI_TENANT_NOT_AUTHORIZED }));
     expect(error).not.toHaveBeenCalled();
-    expect(info).toHaveBeenCalledWith({ context: "lead-scoring", code: "AI_TENANT_NOT_AUTHORIZED" }, expect.stringContaining("skipped"));
+    expect(info).not.toHaveBeenCalled();
+    expect(debug).toHaveBeenCalledWith({ context: "lead-scoring", code: "AI_TENANT_NOT_AUTHORIZED" }, expect.stringContaining("skipped"));
     ai.logAiError("lead-scoring", new Error("synthetic provider failure"));
     expect(error).toHaveBeenCalledTimes(1);
+    debug.mockRestore();
     info.mockRestore();
     error.mockRestore();
   });
@@ -476,7 +564,6 @@ describe("what callers do with the refusal", () => {
     expect(hinted.code).toBe("AI_TENANT_NOT_AUTHORIZED");
     expect(hinted.message).toBe(`AI is not enabled for your organization yet. ${ai.CAPTURE_STILL_WORKS}`);
     expect(ai.withCaptureHint(hinted).message).toBe(hinted.message);
-    // Other refusals keep their own message.
     expect(ai.withCaptureHint(new AppError(403, "AI features are disabled for your organization", { code: "AI_DISABLED" })).message).toBe("AI features are disabled for your organization");
   });
 });

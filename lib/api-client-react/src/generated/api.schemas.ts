@@ -6504,13 +6504,6 @@ export interface PlatformAiPolicy {
      * @maxItems 200
      */
   tenantOverrides: PlatformAiTenantOverride[];
-  /** Restricted acceptance mode. true = AI serves ONLY the companies in `allowedCompanyIds`; every other request (another company, or no company) is refused with 403 AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback. Left out = kept as stored (off while nothing has been saved). */
-  acceptanceRestricted?: boolean;
-  /**
-     * The companies AI may serve while restricted acceptance mode is on (existing companies, each listed once; an empty list with the mode on refuses every company). Ignored while the mode is off. Left out = kept as stored.
-     * @maxItems 200
-     */
-  allowedCompanyIds?: number[];
 }
 
 export interface UpdatePlatformAiProviders {
@@ -6521,6 +6514,23 @@ export interface UpdatePlatformAiProviders {
      */
   expectedVersion: number;
   /** Send true to apply a change the server reported as affecting AI availability */
+  confirm?: boolean;
+}
+
+export interface UpdatePlatformAiAcceptanceRestriction {
+  /** true = AI serves ONLY the companies in `allowedCompanyIds`; false = every company may use AI */
+  acceptanceRestricted: boolean;
+  /**
+     * The companies AI may serve while the mode is on — existing companies, each listed once. An empty list with the mode on refuses every company. Applies to nobody while the mode is off.
+     * @maxItems 200
+     */
+  allowedCompanyIds: number[];
+  /**
+     * The `restriction.version` the status was read at (0 while it has never been saved)
+     * @minimum 0
+     */
+  expectedVersion: number;
+  /** Send true to apply a change the server reported as affecting which companies may use AI */
   confirm?: boolean;
 }
 
@@ -6668,10 +6678,25 @@ export type PlatformAiProvidersPolicy = {
   fallbackEnabled: boolean;
   alertThresholdPct: number;
   tenantOverrides: PlatformAiProvidersPolicyTenantOverridesItem[];
-  /** Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies` */
+  /** Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`. Stored apart from the provider policy (see `restriction`); saved through PUT /platform/ai/acceptance-restriction. */
   acceptanceRestricted: boolean;
   /** The AI allow-list (applies while `acceptanceRestricted` is true) */
   allowedCompanies: PlatformAiProvidersPolicyAllowedCompaniesItem[];
+};
+
+/**
+ * The stored state of restricted acceptance mode (a document of its own)
+ */
+export type PlatformAiProvidersRestriction = {
+  /** 0 while it has never been saved (no restriction applies); send it back as `expectedVersion` */
+  version: number;
+  persisted: boolean;
+  /** true = the stored document could not be read as written; AI is closed for every company until it is saved again */
+  damaged: boolean;
+  /** @nullable */
+  updatedAt: string | null;
+  /** @nullable */
+  updatedByName: string | null;
 };
 
 /**
@@ -6720,6 +6745,8 @@ export type PlatformAiProvidersPeriod = {
 
 export interface PlatformAiProviders {
   policy: PlatformAiProvidersPolicy;
+  /** The stored state of restricted acceptance mode (a document of its own) */
+  restriction: PlatformAiProvidersRestriction;
   /** 0 while nothing has been saved (the defaults are in effect) */
   version: number;
   persisted: boolean;
@@ -6927,8 +6954,16 @@ export interface AiHealthLast24h {
 }
 
 export interface AiHealthResponse {
-  provider: string;
-  model: string;
+  /**
+     * null while AI is not enabled for this company (status not_authorized)
+     * @nullable
+     */
+  provider: string | null;
+  /**
+     * null while AI is not enabled for this company (status not_authorized)
+     * @nullable
+     */
+  model: string | null;
   /** true when AI can serve this company now (false also while it is not on the AI allow-list) */
   configured: boolean;
   /** ok = AI can serve this company; unconfigured = no enabled provider has a credential; not_authorized = restricted acceptance mode is on and this company is not on the platform's AI allow-list (AI requests answer 403 AI_TENANT_NOT_AUTHORIZED). */

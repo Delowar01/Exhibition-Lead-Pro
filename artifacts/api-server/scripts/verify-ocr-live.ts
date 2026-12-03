@@ -189,7 +189,13 @@ async function main() {
     if (st.status !== 200) throw new Error(`ai settings failed: ${st.status} ${await st.text()}`);
     await setOverride(platformToken, companyId, wanted);
     pinned = true;
-    const health = (await (await api("GET", "/ai/health", adminToken)).json()) as { provider?: string; model?: string; configured?: boolean };
+    const health = (await (await api("GET", "/ai/health", adminToken)).json()) as { provider?: string | null; model?: string | null; configured?: boolean; status?: string };
+    if (health.status === "not_authorized") {
+      throw new Error(
+        `restricted acceptance mode is on and the throwaway company ${companyId} is not on the AI allow-list, so nothing can be served (and nothing was called). ` +
+          "Run the live acceptance through the product API as the listed acceptance company instead, or — by an owner decision — lift the restriction or add this company in Settings → AI Providers first.",
+      );
+    }
     if (health.provider !== wanted || health.configured !== true) {
       throw new Error(`the tenant would be served by "${health.provider}" (configured: ${health.configured}), not by "${wanted}" — is ${wanted} enabled in Settings → AI Providers, and is its key on the server?`);
     }

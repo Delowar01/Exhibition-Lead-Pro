@@ -369,7 +369,7 @@ function HealthCard({ from, to }: { from: string; to: string }) {
           Provider Health
         </CardTitle>
         <CardDescription>
-          {AI_PROVIDER_NAME[health.provider] ?? health.provider} · {health.model}
+          {health.provider == null ? "AI is not enabled for your organization yet" : `${AI_PROVIDER_NAME[health.provider] ?? health.provider} · ${health.model ?? ""}`}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -381,7 +381,7 @@ function HealthCard({ from, to }: { from: string; to: string }) {
           ) : (
             !health.configured && <Badge variant="destructive">No provider available</Badge>
           )}
-          {!health.pricingAvailable && <Badge variant="secondary">Pricing unavailable</Badge>}
+          {!health.pricingAvailable && !notEnabled && <Badge variant="secondary">Pricing unavailable</Badge>}
         </div>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <div>

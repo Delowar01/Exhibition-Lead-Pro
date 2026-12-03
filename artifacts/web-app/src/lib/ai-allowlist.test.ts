@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, type PlatformAiProviders } from "@workspace/api-client-react";
-import { accessSummary, describeSaveFailure, draftFromStatus, draftToPolicy, isDirty } from "./ai-providers";
+import { accessBody, accessDraftFromStatus, accessSummary, describeSaveFailure, draftFromStatus, draftToPolicy, isAccessDirty, isDirty } from "./ai-providers";
 import { AI_NOT_ENABLED_DESCRIPTION, aiErrorToastVariant, describeAiError } from "./ai-errors";
 
 // Restricted acceptance mode on the web: the Platform Owner's allow-list on the AI
@@ -25,6 +25,7 @@ function status(policy: Partial<PlatformAiProviders["policy"]> = {}): PlatformAi
       ],
       ...policy,
     },
+    restriction: { version: 4, persisted: true, damaged: false, updatedAt: "2026-12-01T10:00:00.000Z", updatedByName: "Platform Owner" },
     version: 7,
     persisted: true,
     storage: "ok",
@@ -41,33 +42,34 @@ function status(policy: Partial<PlatformAiProviders["policy"]> = {}): PlatformAi
 const apiError = (status: number, body: Record<string, unknown>) => new ApiError(new Response(null, { status }), body, { method: "POST", url: "/api/scans" });
 
 describe("the allow-list on the AI Providers page", () => {
-  it("the form is filled from the saved policy, and a save sends the mode and the ids — names are only for reading", () => {
+  it("is filled from the status and saved on its own: the mode, the ids and the version it was read at — names are only for reading", () => {
     const s = status();
-    const draft = draftFromStatus(s);
-    expect(draft.acceptanceRestricted).toBe(true);
-    expect(draft.allowed).toEqual([
-      { companyId: 41, companyName: "Synthetic Acceptance Co" },
-      { companyId: 42, companyName: null },
-    ]);
-    const next = draftToPolicy(draft);
-    expect(next.ok).toBe(true);
-    if (next.ok) {
-      expect(next.policy.acceptanceRestricted).toBe(true);
-      expect(next.policy.allowedCompanyIds).toEqual([41, 42]);
-      expect(JSON.stringify(next.policy)).not.toContain("Synthetic Acceptance Co");
-    }
-    expect(isDirty(draft, s)).toBe(false);
+    const draft = accessDraftFromStatus(s);
+    expect(draft).toEqual({ acceptanceRestricted: true, allowed: [{ companyId: 41, companyName: "Synthetic Acceptance Co" }, { companyId: 42, companyName: null }] });
+    expect(accessBody(draft, s.restriction.version)).toEqual({ acceptanceRestricted: true, allowedCompanyIds: [41, 42], expectedVersion: 4 });
+    expect(accessBody(draft, s.restriction.version, true)).toEqual({ acceptanceRestricted: true, allowedCompanyIds: [41, 42], expectedVersion: 4, confirm: true });
+    expect(JSON.stringify(accessBody(draft, 4))).not.toContain("Synthetic Acceptance Co");
+    expect(isAccessDirty(draft, s)).toBe(false);
   });
 
-  it("turning the mode off or on, adding or removing a company is a change; the same list is not", () => {
+  it("is not part of the provider policy document: saving the providers sends the same five keys as before", () => {
+    const next = draftToPolicy(draftFromStatus(status()));
+    expect(next.ok).toBe(true);
+    if (next.ok) expect(Object.keys(next.policy).sort()).toEqual(["alertThresholdPct", "fallbackEnabled", "primary", "providers", "tenantOverrides"]);
+    // A change of the restriction does not make the provider policy "unsaved", nor the reverse.
     const s = status();
-    const base = draftFromStatus(s);
-    expect(isDirty({ ...base, acceptanceRestricted: false }, s)).toBe(true);
-    expect(isDirty({ ...base, allowed: base.allowed.slice(0, 1) }, s)).toBe(true);
-    expect(isDirty({ ...base, allowed: [...base.allowed, { companyId: 43, companyName: "Another" }] }, s)).toBe(true);
-    expect(isDirty({ ...base, allowed: base.allowed.map((c) => ({ ...c, companyName: "renamed" })) }, s)).toBe(false);
-    const off = status({ acceptanceRestricted: false, allowedCompanies: [] });
-    expect(isDirty({ ...draftFromStatus(off), acceptanceRestricted: true }, off)).toBe(true);
+    expect(isDirty(draftFromStatus(s), status({ acceptanceRestricted: false, allowedCompanies: [] }))).toBe(false);
+  });
+
+  it("turning the mode off or on, adding or removing a company is a change; the same list is not; a damaged stored value always needs saving", () => {
+    const s = status();
+    const base = accessDraftFromStatus(s);
+    expect(isAccessDirty({ ...base, acceptanceRestricted: false }, s)).toBe(true);
+    expect(isAccessDirty({ ...base, allowed: base.allowed.slice(0, 1) }, s)).toBe(true);
+    expect(isAccessDirty({ ...base, allowed: [...base.allowed, { companyId: 43, companyName: "Another" }] }, s)).toBe(true);
+    expect(isAccessDirty({ ...base, allowed: base.allowed.map((c) => ({ ...c, companyName: "renamed" })) }, s)).toBe(false);
+    const damaged = { ...s, restriction: { ...s.restriction, damaged: true } };
+    expect(isAccessDirty(accessDraftFromStatus(damaged), damaged)).toBe(true);
   });
 
   it("says who may use AI: everyone, only the listed companies, or nobody", () => {

@@ -1268,12 +1268,11 @@ paths:
       summary: Replace the AI provider policy (audited; takes effect without a deployment)
       description: >
         Platform owner only. The body carries the COMPLETE policy and the version it was read at.
-        A change that reduces AI availability — and every change of restricted acceptance mode or
-        of its allow-list — is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in
-        `context.warnings`) until it is sent again with `confirm: true`. A stale `expectedVersion`
-        is refused with 409 AI_POLICY_VERSION_CONFLICT. `acceptanceRestricted` and
-        `allowedCompanyIds` may be left out; each is then kept as stored, so a client that does not
-        know them can never lift a restriction.
+        A change that reduces AI availability is refused with 409 AI_POLICY_CONFIRMATION_REQUIRED
+        (the reasons are in `context.warnings`) until it is sent again with `confirm: true`. A
+        stale `expectedVersion` is refused with 409 AI_POLICY_VERSION_CONFLICT. Restricted
+        acceptance mode is not part of this document: it has its own endpoint,
+        PUT /platform/ai/acceptance-restriction, and this save never changes it.
       requestBody:
         required: true
         content:
@@ -1289,6 +1288,53 @@ paths:
                 $ref: "#/components/schemas/PlatformAiProviders"
         "400":
           description: Invalid policy (AI_POLICY_INVALID; per-field issues in `context.issues`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Confirmation required (AI_POLICY_CONFIRMATION_REQUIRED) or version conflict (AI_POLICY_VERSION_CONFLICT)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The settings storage is not available in this database yet (AI_POLICY_STORAGE_UNAVAILABLE)
+
+  /platform/ai/acceptance-restriction:
+    put:
+      operationId: updatePlatformAiAcceptanceRestriction
+      tags: [platform]
+      summary: Replace restricted acceptance mode — which companies may use AI at all (audited; takes effect without a deployment)
+      description: >
+        Platform owner only. While `acceptanceRestricted` is true, AI serves ONLY the companies in
+        `allowedCompanyIds`: every other AI request (another company, or none) is refused with 403
+        AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback, and
+        without a ledger row. Stored as a document of its own (its own version, audit action
+        `platform.ai_acceptance_restriction.update`), so a release that predates it never rewrites
+        it. Every change of the mode, and every change of the allow-list while the mode is on, is
+        refused with 409 AI_POLICY_CONFIRMATION_REQUIRED (the reasons are in `context.warnings`)
+        until it is sent again with `confirm: true`; a change of the list while the mode is off
+        applies to nobody and is saved without one. A stale `expectedVersion` (the
+        `restriction.version` it was read at) is refused with 409 AI_POLICY_VERSION_CONFLICT. A
+        company added to the list must exist (400, POLICY_ALLOWED_COMPANY_UNKNOWN); one listed
+        before and deleted since is dropped. The answer is the same status as GET
+        /platform/ai/providers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePlatformAiAcceptanceRestriction"
+      responses:
+        "200":
+          description: The restriction as stored, with fresh status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlatformAiProviders"
+        "400":
+          description: Invalid restriction (AI_POLICY_INVALID; per-field issues in `context.issues`)
           content:
             application/json:
               schema:
@@ -16794,23 +16840,6 @@ components:
           description: Companies the platform owner has pinned to one provider
           items:
             $ref: "#/components/schemas/PlatformAiTenantOverride"
-        acceptanceRestricted:
-          type: boolean
-          description: >-
-            Restricted acceptance mode. true = AI serves ONLY the companies in `allowedCompanyIds`;
-            every other request (another company, or no company) is refused with 403
-            AI_TENANT_NOT_AUTHORIZED before any rate limit, reservation, provider or fallback. Left
-            out = kept as stored (off while nothing has been saved).
-        allowedCompanyIds:
-          type: array
-          maxItems: 200
-          description: >-
-            The companies AI may serve while restricted acceptance mode is on (existing companies, each
-            listed once; an empty list with the mode on refuses every company). Ignored while the mode
-            is off. Left out = kept as stored.
-          items:
-            type: integer
-            minimum: 1
 
     UpdatePlatformAiProviders:
       type: object
@@ -16825,6 +16854,32 @@ components:
         confirm:
           type: boolean
           description: Send true to apply a change the server reported as affecting AI availability
+
+    UpdatePlatformAiAcceptanceRestriction:
+      type: object
+      required: [acceptanceRestricted, allowedCompanyIds, expectedVersion]
+      properties:
+        acceptanceRestricted:
+          type: boolean
+          description: true = AI serves ONLY the companies in `allowedCompanyIds`; false = every company may use AI
+        allowedCompanyIds:
+          type: array
+          maxItems: 200
+          description: >-
+            The companies AI may serve while the mode is on — existing companies, each listed once.
+            An empty list with the mode on refuses every company. Applies to nobody while the mode is
+            off.
+          items:
+            type: integer
+            minimum: 1
+            maximum: 2147483647
+        expectedVersion:
+          type: integer
+          minimum: 0
+          description: The `restriction.version` the status was read at (0 while it has never been saved)
+        confirm:
+          type: boolean
+          description: Send true to apply a change the server reported as affecting which companies may use AI
 
     PlatformAiModelUsage:
       type: object
@@ -16953,7 +17008,7 @@ components:
     PlatformAiProviders:
       type: object
       required:
-        [policy, version, persisted, storage, updatedAt, updatedByName, simulationAvailable, providers, effective, period, pricingVersion]
+        [policy, restriction, version, persisted, storage, updatedAt, updatedByName, simulationAvailable, providers, effective, period, pricingVersion]
       properties:
         policy:
           type: object
@@ -16989,7 +17044,10 @@ components:
                     type: ["string", "null"]
             acceptanceRestricted:
               type: boolean
-              description: Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`
+              description: >-
+                Restricted acceptance mode — true = AI serves only the companies in `allowedCompanies`.
+                Stored apart from the provider policy (see `restriction`); saved through
+                PUT /platform/ai/acceptance-restriction.
             allowedCompanies:
               type: array
               description: The AI allow-list (applies while `acceptanceRestricted` is true)
@@ -17001,6 +17059,24 @@ components:
                     type: integer
                   companyName:
                     type: ["string", "null"]
+        restriction:
+          type: object
+          required: [version, persisted, damaged, updatedAt, updatedByName]
+          description: The stored state of restricted acceptance mode (a document of its own)
+          properties:
+            version:
+              type: integer
+              description: 0 while it has never been saved (no restriction applies); send it back as `expectedVersion`
+            persisted:
+              type: boolean
+            damaged:
+              type: boolean
+              description: true = the stored document could not be read as written; AI is closed for every company until it is saved again
+            updatedAt:
+              type: ["string", "null"]
+              format: date-time
+            updatedByName:
+              type: ["string", "null"]
         version:
           type: integer
           description: 0 while nothing has been saved (the defaults are in effect)
@@ -17471,9 +17547,11 @@ components:
       required: [provider, model, configured, status, pricingAvailable, last24h, checkedAt]
       properties:
         provider:
-          type: string
+          type: ["string", "null"]
+          description: null while AI is not enabled for this company (status not_authorized)
         model:
-          type: string
+          type: ["string", "null"]
+          description: null while AI is not enabled for this company (status not_authorized)
         configured:
           type: boolean
           description: true when AI can serve this company now (false also while it is not on the AI allow-list)
