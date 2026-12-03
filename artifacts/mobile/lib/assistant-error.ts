@@ -17,6 +17,7 @@ export type SendErrorKind =
   | "ai_unavailable"
   | "ai_not_configured"
   | "ai_disabled"
+  | "ai_not_authorized"
   | "server";
 
 const FROM_FAILURE: Partial<Record<ApiFailureKind, SendErrorKind>> = {
@@ -31,6 +32,7 @@ const FROM_FAILURE: Partial<Record<ApiFailureKind, SendErrorKind>> = {
   upstream: "ai_unavailable",
   ai_not_configured: "ai_not_configured",
   ai_disabled: "ai_disabled",
+  ai_not_authorized: "ai_not_authorized",
 };
 
 const TO_FAILURE: Record<SendErrorKind, ApiFailureKind> = {
@@ -43,6 +45,7 @@ const TO_FAILURE: Record<SendErrorKind, ApiFailureKind> = {
   ai_unavailable: "ai_unavailable",
   ai_not_configured: "ai_not_configured",
   ai_disabled: "ai_disabled",
+  ai_not_authorized: "ai_not_authorized",
   server: "server",
 };
 

@@ -321,6 +321,8 @@ export function syncProblemKey(kind: string | undefined): string {
       return "sync.problem.duplicate";
     case "ai_disabled":
       return "sync.problem.aiDisabled";
+    case "ai_not_authorized":
+      return "sync.problem.aiNotAuthorized";
     case "ai_not_configured":
       return "sync.problem.aiNotConfigured";
     case "ai_unavailable":

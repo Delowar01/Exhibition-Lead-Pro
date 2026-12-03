@@ -20,6 +20,8 @@ export type ApiFailureKind =
   | "permission"
   /** AI is switched off for the company (AI_DISABLED / AI_FEATURE_DISABLED). */
   | "ai_disabled"
+  /** AI is not enabled for the company yet: the platform serves only an allow-list of companies (AI_TENANT_NOT_AUTHORIZED). */
+  | "ai_not_authorized"
   /** The AI provider has no credential on the server (AI_NOT_CONFIGURED). */
   | "ai_not_configured"
   /** The provider — and its fallback, where one is allowed — did not answer (AI_PROVIDER_UNAVAILABLE). */
@@ -80,6 +82,8 @@ export function classifyHttpFailure(status: number, data: unknown): ApiFailure {
     case "AI_DISABLED":
     case "AI_FEATURE_DISABLED":
       return make("ai_disabled");
+    case "AI_TENANT_NOT_AUTHORIZED":
+      return make("ai_not_authorized");
     case "AI_NOT_CONFIGURED":
       return make("ai_not_configured");
     case "AI_PROVIDER_UNAVAILABLE":
@@ -141,6 +145,7 @@ export function classifyApiFailure(err: unknown): ApiFailure {
 
 const AI_WIDE: ReadonlySet<ApiFailureKind> = new Set<ApiFailureKind>([
   "ai_disabled",
+  "ai_not_authorized",
   "ai_not_configured",
   "ai_unavailable",
   "ai_platform_limit",
@@ -187,6 +192,8 @@ export function scanFailureKey(kind: ApiFailureKind): string {
       return "capture.errPermission";
     case "ai_disabled":
       return "capture.errAiDisabled";
+    case "ai_not_authorized":
+      return "capture.errAiNotAuthorized";
     case "ai_not_configured":
       return "capture.errAiNotConfigured";
     // A provider outage and a reached platform spending limit get the SAME
@@ -231,6 +238,8 @@ export function assistantFailureKey(kind: ApiFailureKind): string {
       return "assistant.sendFailedPermission";
     case "ai_disabled":
       return "assistant.sendFailedDisabled";
+    case "ai_not_authorized":
+      return "assistant.sendFailedNotAuthorized";
     case "ai_not_configured":
       return "assistant.sendFailedNotConfigured";
     case "ai_unavailable":
@@ -248,7 +257,7 @@ export function assistantFailureKey(kind: ApiFailureKind): string {
 
 /** Should the Assistant offer "Retry" for this failure? (Pointless while AI is unavailable for the company.) */
 export function assistantCanRetry(kind: ApiFailureKind): boolean {
-  return kind !== "session_expired" && kind !== "not_entitled" && kind !== "permission" && kind !== "ai_disabled" && kind !== "ai_not_configured" && kind !== "ai_budget";
+  return kind !== "session_expired" && kind !== "not_entitled" && kind !== "permission" && kind !== "ai_disabled" && kind !== "ai_not_authorized" && kind !== "ai_not_configured" && kind !== "ai_budget";
 }
 
 /**
