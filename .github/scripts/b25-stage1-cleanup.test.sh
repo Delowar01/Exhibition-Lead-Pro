@@ -532,7 +532,7 @@ check "activate requires the product commit, the window and ACTIVATE_B25_STAGE2A
 check "activate refuses the smoke / rollback / residue confirmations (mutually exclusive)" "$(awk '/^            stage2a_activate\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -c 'empty confirm_stage2a_smoke "$IN_STAGE2A_SMOKE"; empty confirm_stage2a_rollback "$IN_STAGE2A_ROLLBACK"; empty confirm_residue "$IN_RESIDUE"')" "1"
 check "smoke requires RUN_B25_STAGE2A_DISPOSABLE_SMOKE and refuses the activate / rollback confirmations" "$(awk '/^            stage2a_smoke\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -cE 'need confirm_stage2a_smoke "\$IN_STAGE2A_SMOKE" "\$REQUIRED_STAGE2A_SMOKE"|empty confirm_stage2a "\$IN_STAGE2A"; empty confirm_stage2a_rollback')" "2"
 check "rollback requires ROLLBACK_B25_STAGE2A_TO_GCS and refuses the activate / smoke confirmations" "$(awk '/^            stage2a_rollback\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -cE 'need confirm_stage2a_rollback "\$IN_STAGE2A_ROLLBACK" "\$REQUIRED_STAGE2A_ROLLBACK"|empty confirm_stage2a "\$IN_STAGE2A"; empty confirm_stage2a_smoke')" "2"
-check "the read-only Stage 2A modes refuse EVERY confirmation input" "$(awk '/^            stage2a_precheck\|stage2a_postswitch_verify\|stage2a_residue_inspect_1c512c90f2c8\|stage2a_residue_inspect_5d408c442c64\|stage2a_residue_inspect_ec7ceda89a58\|stage2a_residue_inspect_2c4bfb197fd4\|stage2a_tenant_drift_inspect\|stage2a_protected_inventory_inspect\|stage2a_company_change_inspect\|stage2a_predeploy_snapshot\|stage2a_postdeploy_verify\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -oE 'empty confirm_[a-z0-9_]+' | sort -u | tr '\n' ' ')" "empty confirm_product_sha empty confirm_residue empty confirm_stage2a empty confirm_stage2a_residue empty confirm_stage2a_residue2 empty confirm_stage2a_residue3 empty confirm_stage2a_residue4 empty confirm_stage2a_rollback empty confirm_stage2a_smoke empty confirm_window "
+check "the read-only Stage 2A modes refuse EVERY confirmation input" "$(awk '/^            stage2a_precheck\|stage2a_postswitch_verify\|stage2a_residue_inspect_1c512c90f2c8\|stage2a_residue_inspect_5d408c442c64\|stage2a_residue_inspect_ec7ceda89a58\|stage2a_residue_inspect_2c4bfb197fd4\|stage2a_tenant_drift_inspect\|stage2a_protected_inventory_inspect\|stage2a_company_change_inspect\|stage2a_predeploy_snapshot\|stage2a_postdeploy_verify\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -oE 'empty confirm_[a-z0-9_]+' | sort -u | tr '\n' ' ')" "empty confirm_product_sha empty confirm_residue empty confirm_stage2a empty confirm_stage2a_ai_record empty confirm_stage2a_residue empty confirm_stage2a_residue2 empty confirm_stage2a_residue3 empty confirm_stage2a_residue4 empty confirm_stage2a_rollback empty confirm_stage2a_smoke empty confirm_window "
 check "no workflow input, env or secret carries the encryption key" "$(grep -cE '^\s+(IN_[A-Z_]+|[A-Z_]+):.*(ENCRYPTION_KEY|secrets\.OBJECT)' "$WF" || true)" "0"
 check "no workflow input names a driver, a root or a bucket" "$(grep -cE '^      (driver|fs_root|root|bucket|storage_[a-z_]+):$' "$WF" || true)" "0"
 for ph in stage2a-precheck stage2a-postswitch-verify stage2a-activate stage2a-rollback stage2a-state stage2a-smoke-setup stage2a-smoke-verify stage2a-recreate-api stage2a-smoke-settle stage2a-cleanup stage2a-residue-eligibility stage2a-residue-settle stage2a-residue2-eligibility stage2a-residue2-settle stage2a-tenant-drift stage2a-protected-inventory-inspect; do
@@ -633,6 +633,8 @@ init_legacy_delete=false
 env_names_set=0
 banner_root_not_set=true
 env_core_identity_ok=true
+ai_gemini_key_lines=1
+ai_anthropic_key_lines=0
 env_mode=600
 key_line_count=1
 volume_exists=true
@@ -791,6 +793,8 @@ env_file_managed_ok=true
 env_file_key_lines=1
 env_mode=600
 env_core_identity_ok=true
+ai_gemini_key_lines=1
+ai_anthropic_key_lines=0
 log_mirror_failures=0
 log_integrity_failures=0
 log_init_failures=0
@@ -1225,6 +1229,8 @@ env_key_set=true
 lock_absent=true
 env_record_present=true
 env_core_identity_ok=true
+ai_gemini_key_lines=1
+ai_anthropic_key_lines=0
 env_mode=600
 key_line_count=1
 env_file_managed_ok=true
@@ -1618,7 +1624,7 @@ wiring_suite() {   # <suffix ""|2> <prefix> <marker> <tag> <required env name> <
   check "[$MK] workflow offers the two residue modes (inspect = read-only, settle = mutation)" "$(grep -oE "stage2a_residue_(inspect|settle)_${TAG}" "$WF" | sort -u | tr '\n' ' ')" "stage2a_residue_inspect_${TAG} stage2a_residue_settle_${TAG} "
   check "[$MK] the incident-specific typed confirmation is a fixed constant with its own input" "$(grep -cE "^  ${REQ}: \"${REQV}\"\$" "$WF")|$(grep -cE "^      confirm_stage2a_residue${SFX}:\$" "$WF")" "1|1"
   check "[$MK] settle mode requires the product commit, the window and ${REQV} and refuses every other confirmation" "$(awk "/^            stage2a_residue_settle_${TAG}\\)\$/{on=1;next} on&&/;;\$/{print;exit} on{print}" "$WF" | grep -cE "need confirm_product_sha \"\\\$IN_PRODUCT_SHA\" \"\\\$STAGE2A_PRODUCT_SHA\"; need confirm_window \"\\\$IN_WINDOW\" \"\\\$REQUIRED_WINDOW\"; need confirm_stage2a_residue${SFX} \"\\\$IN_STAGE2A_RESIDUE${SFX}\" \"\\\$${REQ}\"|empty confirm_stage2a \"\\\$IN_STAGE2A\"; empty confirm_stage2a_smoke \"\\\$IN_STAGE2A_SMOKE\"; empty confirm_stage2a_rollback \"\\\$IN_STAGE2A_ROLLBACK\"; empty confirm_residue \"\\\$IN_RESIDUE\"")" "2"
-  check "[$MK] every other Stage 2A mode (read-only, activate, smoke, rollback, the three other residue settles) and the default branch refuse this residue confirmation" "$(grep -c "empty confirm_stage2a_residue${SFX} \"\$IN_STAGE2A_RESIDUE${SFX}\"" "$WF")" "8"
+  check "[$MK] every other Stage 2A mode (read-only, activate, smoke, rollback, the three other residue settles, the AI key exclusion record mode) and the default branch refuse this residue confirmation" "$(grep -c "empty confirm_stage2a_residue${SFX} \"\$IN_STAGE2A_RESIDUE${SFX}\"" "$WF")" "9"
   check "[$MK] the residue manifest / uuids are NOT workflow inputs (no input default carries them; the SSH steps pass no ARG)" "$(grep -E '^        default:' "$WF" | grep -cE "${WP_UUID_DOC:0:8}|${WP_UUID_LOGO:0:8}|${TAG}" || true)|$(grep -E "PHASE='stage2a-residue${SFX}-(eligibility|settle)' " "$WF" | grep -cE 'ARG[123]=' || true)" "0|0"
   check "[$MK] both residue steps are ONE SSH session each and require the host's TRUE marker" "$(grep -c "grep -qx 'B25_STAGE2A_${MK}_ELIGIBLE=TRUE'" "$WF")|$(grep -c "grep -qx 'B25_STAGE2A_${MK}_SETTLED=TRUE'" "$WF")|$(grep -cE "if: inputs.mode == 'stage2a_residue_settle_${TAG}'\$" "$WF")|$(grep -cE "if: inputs.mode == 'stage2a_residue_inspect_${TAG}'\$" "$WF")" "1|1|1|1"
   check "[$MK] the branch guard requires the residue library (evaluators + manifest constant) before any SSH" "$(grep -c "grep -q '^stage2a_residue${SFX}_eligibility()'" "$WF")|$(grep -c "grep -q '^readonly ${P}_MANIFEST='" "$WF")" "1|1"
@@ -2825,6 +2831,8 @@ env_key_set=true
 lock_absent=true
 env_record_present=true
 env_core_identity_ok=true
+ai_gemini_key_lines=1
+ai_anthropic_key_lines=0
 env_mode=600
 key_line_count=1
 env_file_managed_ok=true
@@ -3072,7 +3080,7 @@ check "[RESIDUE4] settle: the post proof re-reads fs / provider absence with the
 check "[RESIDUE4] the residue block never edits the environment, recreates a container, renders a storage variable, contains a migration wrapper or disables fallback / mirror / enables legacy delete; it denies the exception by constant" "$(printf '%s\n' "$BLK4" | grep -ciE 'stage2a_env_apply|stage2a_recreate_api|OBJECT_STORAGE_[A-Z_]+=|compose (up|down|rm|restart)|migrate.storage|--dry-run|--copy|--verify|LEGACY_FALLBACK=false|OBJECT_STORAGE_MIRROR=|LEGACY_DELETE=true' || true)|$(printf '%s\n' "$BLK4" | grep -cE "id <> '\\\$B25PHYS_UUID'|s2ar4_constants_ok \|\| fail")" "0|3"
 check "[RESIDUE4] the row facts are read through the read-only q only, the two rows in one statement, sizes read from the rows, the form derived from the named-row count (2 / 0 / other)" "$(body stage2a_residue4_row_facts | grep -cE '(^|[^a-z_])qw ' || true)|$(body stage2a_residue4_row_facts | grep -c "q \"select 'res_rows_named='")|$(body stage2a_residue4_row_facts | grep -c 'res_doc_size=$(q "select coalesce((select size_bytes::text')|$(body stage2a_residue4_row_facts | grep -cE '^\s+(2|0|\*)\) echo "res_form=')" "0|1|1|3"
 check "[RESIDUE4] dispatch entries exist exactly once; the header documents Correction 7 and the residue-4 modes" "$(grep -cE '^  stage2a-residue4-(eligibility|settle)\) phase_stage2a_residue4_(eligibility|settle) ;;$' "$APPLY")|$(grep -c '^#   stage2a-residue4-eligibility / stage2a-residue4-settle$' "$APPLY")|$(grep -c '^#   (Correction 7)' "$APPLY")" "2|1|1"
-check "[RESIDUE4] workflow: both modes offered (inspect = read-only, settle = mutation), the typed confirmation is a fixed constant with its own input, the settle mode requires product commit + window + SETTLE_B25_STAGE2A_RESIDUE_2c4bfb197fd4 and refuses every other confirmation; every other mode (read-only, activate, smoke, rollback, the three other settles, default) refuses this confirmation" "$(grep -oE 'stage2a_residue_(inspect|settle)_2c4bfb197fd4' "$WF" | sort -u | tr '\n' ' ')|$(grep -cE '^  REQUIRED_STAGE2A_RESIDUE4: "SETTLE_B25_STAGE2A_RESIDUE_2c4bfb197fd4"$' "$WF")|$(grep -cE '^      confirm_stage2a_residue4:$' "$WF")|$(awk '/^            stage2a_residue_settle_2c4bfb197fd4\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -oE 'need confirm_product_sha|need confirm_window|need confirm_stage2a_residue4' | wc -l | tr -d ' ')|$(awk '/^            stage2a_residue_settle_2c4bfb197fd4\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -oE 'empty confirm_[a-z0-9_]+' | sort -u | wc -l | tr -d ' ')|$(grep -c 'empty confirm_stage2a_residue4 "$IN_STAGE2A_RESIDUE4"' "$WF")" "stage2a_residue_inspect_2c4bfb197fd4 stage2a_residue_settle_2c4bfb197fd4 |1|1|3|7|8"
+check "[RESIDUE4] workflow: both modes offered (inspect = read-only, settle = mutation), the typed confirmation is a fixed constant with its own input, the settle mode requires product commit + window + SETTLE_B25_STAGE2A_RESIDUE_2c4bfb197fd4 and refuses every other confirmation; every other mode (read-only, activate, smoke, rollback, the three other settles, the AI key exclusion record mode, default) refuses this confirmation" "$(grep -oE 'stage2a_residue_(inspect|settle)_2c4bfb197fd4' "$WF" | sort -u | tr '\n' ' ')|$(grep -cE '^  REQUIRED_STAGE2A_RESIDUE4: "SETTLE_B25_STAGE2A_RESIDUE_2c4bfb197fd4"$' "$WF")|$(grep -cE '^      confirm_stage2a_residue4:$' "$WF")|$(awk '/^            stage2a_residue_settle_2c4bfb197fd4\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -oE 'need confirm_product_sha|need confirm_window|need confirm_stage2a_residue4' | wc -l | tr -d ' ')|$(awk '/^            stage2a_residue_settle_2c4bfb197fd4\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF" | grep -oE 'empty confirm_[a-z0-9_]+' | sort -u | wc -l | tr -d ' ')|$(grep -c 'empty confirm_stage2a_residue4 "$IN_STAGE2A_RESIDUE4"' "$WF")" "stage2a_residue_inspect_2c4bfb197fd4 stage2a_residue_settle_2c4bfb197fd4 |1|1|3|8|9"
 check "[RESIDUE4] workflow: the read-only mode is in the read-only list (every confirmation empty), both modes are allow-listed before SSH, the two steps are ONE SSH session each with no ARG, the inspect step accepts ELIGIBLE or ALREADY_ABSENT, the settle step SETTLED or SKIPPED_ALREADY_ABSENT, the log is removed by the always-step, no input default carries a uuid / tag" "$(grep -c 'stage2a_residue_inspect_ec7ceda89a58|stage2a_residue_inspect_2c4bfb197fd4|stage2a_tenant_drift_inspect' "$WF")|$(grep -cE '^          case "\$MODE" in stage2a_precheck\|.*stage2a_residue_inspect_2c4bfb197fd4\|stage2a_residue_settle_2c4bfb197fd4\|' "$WF")|$(grep -cE "PHASE='stage2a-residue4-(eligibility|settle)' /usr/local/sbin/vps-op lcp light -- bash -s\" < <\(cat" "$WF")|$(grep -c "grep -qxE 'B25_STAGE2A_RESIDUE4_(ELIGIBLE|ALREADY_ABSENT)=TRUE'" "$WF")|$(grep -c "grep -qxE 'B25_STAGE2A_RESIDUE4_(SETTLED|SETTLEMENT_SKIPPED_ALREADY_ABSENT)=TRUE'" "$WF")|$(grep -c '"$RUNNER_TEMP"/stage2a-residue4.log' "$WF")|$(grep -E '^        default:' "$WF" | grep -cE '04769ee1|6f2594d8|2c4bfb197fd4' || true)" "1|1|2|1|1|1|0"
 check "[RESIDUE4] the branch guard requires the Correction 7 functions, the residue-4 library and phases, the strict live-row predicate, refuses a plain verdict assignment and a writing / input-reading residue-4 inspection" "$(grep -c "grep -q '^stage2a_smoke_logo_sql()'" "$WF")|$(grep -c "grep -q '^stage2a_residue4_eligibility()'" "$WF")|$(grep -c "grep -q '^readonly S2AR4_MANIFEST='" "$WF")|$(grep -c 'lost its smoke-tenant exclusion' "$WF")|$(grep -c 'still assigned in the plain form' "$WF")|$(grep -c 'the residue-4 inspection is not read-only or reads an input' "$WF")" "1|1|1|1|1|1"
 check "[RESIDUE4] the hosted branch-guard regexes simulated locally: the live-row predicate still carries the exclusion; no plain verdict form; the residue-4 inspection bodies are clean" "$(awk '/^stage2a_live_row_sql\(\) \{/{on=1} on{print} on&&/^}$/{on=0}' "$APPLY" | grep -c "lc.name not like 'B25 SMOKE %'")|$(grep -cE '^\s*(local verdict; )?verdict="\$\(printf [^|]*\| [a-z0-9_]+( [^)]*)?\)"; printf' "$APPLY" || true)|$(awk '/^(stage2a_residue4_row_facts|stage2a_residue4_blobs|stage2a_residue4_protected_facts|stage2a_residue4_eligibility_run)\(\) \{/{on=1} on{print} on&&/^}$/{on=0}' "$APPLY" | grep -cE '(^|[^a-z_])qw |purge_rows_sql|stage2a_env_apply|stage2a_recreate_api|compose (up|down|rm|restart|stop|start)|ARG[123]|inputs\.' || true)" "1|0|0"
@@ -3427,7 +3435,259 @@ check "the guard's deploy-verifier block fails on a tampered constant or tie: th
 rm -rf "$DG_DIR" "$DG_BODY"
 
 # ---- shared-VPS coordinator (vps-op v3, rel2 contract): every SSH session streams its script under vps-op ----
-check "[VPS-OP v3] every SSH session of the workflow runs its streamed script under the shared-VPS coordinator: 41 sessions, each with exactly one vps-op call right before bash -s; schema-apply (the only phase that builds an image) as build with VPS_OP_BUILD_WAIT=900, every other phase as light; no bare bash -s; the only VPS_OP_* name in the workflow and the scripts is VPS_OP_BUILD_WAIT=900; no VPS_OP_BYPASS anywhere; project lcp only" "$(grep -c 'ssh vps "' "$WF")|$(grep 'ssh vps "' "$WF" | grep -c ' /usr/local/sbin/vps-op lcp light -- bash -s"')|$(grep 'ssh vps "' "$WF" | grep -c "PHASE='schema-apply' VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s\"")|$(grep 'ssh vps "' "$WF" | grep -o 'vps-op' | wc -l | tr -d ' ')|$(grep 'ssh vps "' "$WF" | grep -vcE ' /usr/local/sbin/vps-op lcp (light|build) -- bash -s"' || true)|$(grep -ho 'VPS_OP_[A-Z_]*=*[0-9]*' "$WF" "$APPLY" "$LIB" | sort -u | tr '\n' ',')|$(cat "$WF" "$APPLY" "$LIB" | grep -c 'VPS_OP_BYPASS' || true)|$(grep -ho 'vps-op [a-z]*' "$WF" "$APPLY" "$LIB" | sort -u | tr '\n' ',')" "41|40|1|41|0|VPS_OP_BUILD_WAIT=900,|0|vps-op lcp,"
+check "[VPS-OP v3] every SSH session of the workflow runs its streamed script under the shared-VPS coordinator: 42 sessions (41 + the AI key exclusion record mode), each with exactly one vps-op call right before bash -s; schema-apply (the only phase that builds an image) as build with VPS_OP_BUILD_WAIT=900, every other phase as light; no bare bash -s; the only VPS_OP_* name in the workflow and the scripts is VPS_OP_BUILD_WAIT=900; no VPS_OP_BYPASS anywhere; project lcp only" "$(grep -c 'ssh vps "' "$WF")|$(grep 'ssh vps "' "$WF" | grep -c ' /usr/local/sbin/vps-op lcp light -- bash -s"')|$(grep 'ssh vps "' "$WF" | grep -c "PHASE='schema-apply' VPS_OP_BUILD_WAIT=900 /usr/local/sbin/vps-op lcp build -- bash -s\"")|$(grep 'ssh vps "' "$WF" | grep -o 'vps-op' | wc -l | tr -d ' ')|$(grep 'ssh vps "' "$WF" | grep -vcE ' /usr/local/sbin/vps-op lcp (light|build) -- bash -s"' || true)|$(grep -ho 'VPS_OP_[A-Z_]*=*[0-9]*' "$WF" "$APPLY" "$LIB" | sort -u | tr '\n' ',')|$(cat "$WF" "$APPLY" "$LIB" | grep -c 'VPS_OP_BYPASS' || true)|$(grep -ho 'vps-op [a-z]*' "$WF" "$APPLY" "$LIB" | sort -u | tr '\n' ',')" "42|41|1|42|0|VPS_OP_BUILD_WAIT=900,|0|vps-op lcp,"
+
+# =============================================================================
+# AI PROVIDER KEY EXCLUSION (env baseline): GEMINI_API_KEY / ANTHROPIC_API_KEY may be installed in the VPS env file
+# without breaking env_core_identity_ok — only after the guarded record mode appended core_ex_ai_sha256_16 to the
+# activation record while the env file still equalled the recorded core. Every check here is offline (temporary
+# directories; synthetic env files; no database, no container).
+# =============================================================================
+echo "== Stage 2A — AI provider key exclusion (record field core_ex_ai_sha256_16; guarded record mode; AI key line counts in every env condition)"
+AIX="$(mktemp -d)"
+AI_PHRASE='at most one GEMINI_API_KEY and one ANTHROPIC_API_KEY line'
+# the patterns, readers, identity, lock and record phase extracted verbatim from the streamed script, plus the identity as
+# reviewed at be4fbc16 (the reference for "no ex-AI field → behaviour unchanged")
+{
+  grep -E "^(STAGE2A_MANAGED_RE|STAGE2A_KEY_RE|STAGE2A_AI_KEY_RE)='" "$APPLY"
+  grep -E '^(stage2a_key_lines|stage2a_record_core)\(\) \{ .*; \}$' "$APPLY"
+  for fn in stage2a_env_core_sha stage2a_env_strict_sha stage2a_env_core_ex_ai_sha stage2a_ai_key_lines stage2a_record_core_ex_ai stage2a_env_core_identity stage2a_lock phase_stage2a_env_record_ai_exclusion; do body "$fn"; done
+  cat <<'REF'
+aix_reference_identity() {   # stage2a_env_core_identity exactly as reviewed at be4fbc16
+  local rec cur; rec="$(stage2a_record_core)"
+  if [ -n "$rec" ]; then cur="$(stage2a_env_core_sha)"; [ "$cur" = "$rec" ] && echo true || echo false
+  else [ "$(stage2a_env_strict_sha)" = "$ENV_SHA_PREFIX" ] && echo true || echo false; fi
+}
+REF
+} > "$AIX/code.sh"
+check "[AI-EXCL] the extracted code is complete (3 patterns; 2 one-line readers + 8 functions + the reference) and parses; the AI pattern names exactly GEMINI_API_KEY and ANTHROPIC_API_KEY" "$(grep -cE "^STAGE2A_(MANAGED_RE|KEY_RE|AI_KEY_RE)='" "$AIX/code.sh")|$(grep -cE '^[a-z0-9_]+\(\) \{' "$AIX/code.sh")|$(bash -n "$AIX/code.sh" && echo parses)|$(grep -cxF "STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='" "$APPLY")" "3|11|parses|1"
+# aix_run <dir> <command…>: the extracted code against <dir>/.env and <dir>/.b25-stage2a-env-record (set -euo pipefail, as on the host)
+aix_run() {
+  local d="$1"; shift
+  ( set -euo pipefail
+    STATE_DIR="$d"; ENV_FILE="$d/.env"; STAGE2A_ENV_RECORD="$d/.b25-stage2a-env-record"; STAGE2A_LOCK_FILE="$d/.b25-stage2a-activation.lock"; LOCK_FILE="$d/.b25-stage1-activation.lock"
+    PHASE=stage2a-env-record-ai-exclusion; ENV_SHA_PREFIX="${AIX_STRICT:-0000000000000000}"
+    log() { echo "[b25-s1:$PHASE] $*" >&2; }; fail() { echo "[b25-s1:$PHASE] ERROR: $*" >&2; exit 1; }; section() { echo; echo "== $* =="; }
+    # a platform whose chmod cannot express 0600 (NTFS under Git Bash) reads the mode from <file>.aixmode; Linux uses the real mode
+    stat() { if [ "${1:-}" = "-c" ] && [ "${2:-}" = "%a" ] && [ -f "${3:-}.aixmode" ]; then cat "$3.aixmode"; else command stat "$@"; fi; }
+    # shellcheck source=/dev/null
+    source "$AIX/code.sh"
+    "$@" )
+}
+aix_mode() { chmod "$2" "$1"; if [ "$(stat -c %a "$1")" = "$2" ]; then rm -f "$1.aixmode"; else printf '%s\n' "$2" > "$1.aixmode"; fi; }
+printf 'x\n' > "$AIX/probe"; aix_mode "$AIX/probe" 600; AIX_NOMODE=no
+if [ -f "$AIX/probe.aixmode" ]; then AIX_NOMODE=yes; echo "note: chmod cannot express 0600 on this filesystem (NTFS under Git Bash) — the env file and record modes come from the test's stat shim here; on Linux the real modes are checked"; fi
+AIX_KEY="$(printf 'c%.0s' $(seq 1 64))"
+cat > "$AIX/base.env" <<ENV
+# runtime env (synthetic test copy — never the hosted file)
+DATABASE_URL=postgres://u:SENTINELdbpw7f3a@postgres:5432/db
+SESSION_SECRET=SENTINELsession91c2
+GEMINI_API_KEY=
+AI_INTEGRATIONS_ANTHROPIC_BASE_URL=http://sentinel-ai-base.invalid
+OBJECT_STORAGE_ENCRYPTION_KEY=$AIX_KEY
+DEFAULT_OBJECT_STORAGE_BUCKET_ID=synthetic-bucket
+OBJECT_STORAGE_DRIVER=fs
+OBJECT_STORAGE_FS_ROOT=/data/objects
+OBJECT_STORAGE_LEGACY_FALLBACK=true
+OBJECT_STORAGE_MIRROR=gcs
+OBJECT_STORAGE_LEGACY_DELETE=false
+ENV
+AIR=.b25-stage2a-env-record
+aix_record() { printf 'core_sha256_16=%s\nmanaged_before_sha256_16=0123456789abcdef\nrecorded_at=2026-11-27T10:00:00Z\nproduct_sha=%s\n' "$(aix_run "$1" stage2a_env_core_sha)" "$STAGE2A_PRODUCT_SHA" > "$1/$AIR"; }
+# aix_new <name> [env] → a fresh state dir: the env file (mode 600) + an activation record of its CURRENT core (as stage2a-activate writes it)
+aix_new() { local d="$AIX/$1"; rm -rf "$d"; mkdir -p "$d"; cp "${2:-$AIX/base.env}" "$d/.env"; aix_mode "$d/.env" 600; aix_record "$d"; [ "$AIX_NOMODE" = no ] || printf '600\n' > "$d/$AIR.aixmode"; printf '%s' "$d"; }
+aix_copy() { local d="$AIX/$2"; rm -rf "$d"; cp -a "$1" "$d"; printf '%s' "$d"; }
+aix_id() { aix_run "$1" stage2a_env_core_identity; }
+aix_ref() { aix_run "$1" aix_reference_identity; }
+aix_sha() { sha256sum < "$1" | cut -c1-64; }
+aix_phase() { local rc=0 out; out="$(aix_run "$1" phase_stage2a_env_record_ai_exclusion 2>&1)" || rc=$?; printf '%s\n' "$out" >> "$AIX/all-output.txt"; printf 'rc=%s\n%s\n' "$rc" "$out"; }
+aix_tmp_left() { find "$1" -maxdepth 1 -name "$AIR.*" ! -name '*.aixmode' | wc -l | tr -d ' '; }
+AIX_D0="$(aix_new d0)"; AIX_STRICT_BASE="$(aix_run "$AIX_D0" stage2a_env_strict_sha)"; AIX_XAI_BASE="$(aix_run "$AIX_D0" stage2a_env_core_ex_ai_sha)"
+
+# ---- 1. without the ex-AI field the identity is EXACTLY the be4fbc16 identity (record core, or the strict Stage 1 identity) ----
+AIX_EDITS=('' 's/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/' '/^GEMINI_API_KEY=/d' '$a ANTHROPIC_API_KEY=SENTINELanthropic66bb' '$a GEMINI_API_KEY=SENTINELgemini55aa' 's#^DATABASE_URL=.*#DATABASE_URL=postgres://other#' 's#^AI_INTEGRATIONS_ANTHROPIC_BASE_URL=.*#AI_INTEGRATIONS_ANTHROPIC_BASE_URL=http://other.invalid#' 's/^OBJECT_STORAGE_DRIVER=fs$/OBJECT_STORAGE_DRIVER=gcs/' '$a OPENAI_API_KEY=x')
+aix_form() {   # <dir> <form>: the record shape under test (the ex-AI value is the REAL one of the unedited file, so a wrongly accepted field would show)
+  case "$2" in
+    record) ;;
+    norecord) rm -f "$1/$AIR" ;;
+    short) printf 'core_ex_ai_sha256_16=%s\n' "${AIX_XAI_BASE:0:15}" >> "$1/$AIR" ;;
+    upper) printf 'core_ex_ai_sha256_16=%s\n' "$(printf '%s' "$AIX_XAI_BASE" | tr 'a-f' 'A-F')" >> "$1/$AIR" ;;
+    trailing) printf 'core_ex_ai_sha256_16=%s \n' "$AIX_XAI_BASE" >> "$1/$AIR" ;;
+    empty) printf 'core_ex_ai_sha256_16=\n' >> "$1/$AIR" ;;
+    duplicated) printf 'core_ex_ai_sha256_16=%s\ncore_ex_ai_sha256_16=%s\n' "$AIX_XAI_BASE" "$AIX_XAI_BASE" >> "$1/$AIR" ;;
+    nocore) printf 'core_ex_ai_sha256_16=%s\n' "$AIX_XAI_BASE" > "$1/$AIR" ;;
+  esac
+}
+AIX_CMP=0; AIX_MISMATCH=""; AIX_TRUE=0; AIX_FALSE=0; n=0
+for e in "${AIX_EDITS[@]}"; do
+  n=$((n + 1))
+  for form in record norecord short upper trailing empty duplicated nocore; do
+    D="$(aix_new "eq-$n-$form")"; aix_form "$D" "$form"; sed -i -E "$e" "$D/.env"
+    a="$(AIX_STRICT="$AIX_STRICT_BASE" aix_id "$D")"; b="$(AIX_STRICT="$AIX_STRICT_BASE" aix_ref "$D")"
+    AIX_CMP=$((AIX_CMP + 1)); [ "$a" = "$b" ] || AIX_MISMATCH="$AIX_MISMATCH edit$n/$form($a≠$b)"
+    [ "$a" = true ] && AIX_TRUE=$((AIX_TRUE + 1)); [ "$a" = false ] && AIX_FALSE=$((AIX_FALSE + 1))
+    rm -rf "$D"
+  done
+done
+check "[AI-EXCL] no valid ex-AI field (no field; no record; a 15-hex / uppercase / trailing-space / empty / duplicated field; a field without a core line) → identity identical to the be4fbc16 identity for 9 env edits (unchanged, GEMINI value installed, GEMINI line removed, ANTHROPIC added, GEMINI duplicated, DATABASE_URL, an AI base URL, a managed line, OPENAI_API_KEY): 72 comparisons, no mismatch, both verdicts exercised" "$AIX_CMP|${AIX_MISMATCH:-none}|$([ "$AIX_TRUE" -gt 0 ] && [ "$AIX_FALSE" -gt 0 ] && echo both)" "72|none|both"
+D="$(aix_new legacy)"
+check "[AI-EXCL] no field: unchanged → true; a GEMINI_API_KEY value installed → false (today's failure, kept for a record without the field)" "$(aix_id "$D")|$(sed -i -E 's/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/' "$D/.env"; aix_id "$D")" "true|false"
+
+# ---- 2. the record mode on an unchanged env file ----
+D="$(aix_new rec)"; RB="$(aix_sha "$D/$AIR")"; EB="$(aix_sha "$D/.env")"; RL="$(grep -c '' "$D/$AIR")"
+OUT="$(aix_phase "$D")"
+check "[AI-EXCL] record mode on an unchanged env file: exit 0, the TRUE marker, the counts printed (GEMINI 1 / ANTHROPIC 0)" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -cx 'B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE')|$(printf '%s\n' "$OUT" | grep -c 'AI key lines: GEMINI_API_KEY=1 ANTHROPIC_API_KEY=0 (counted; values never read)')" "rc=0|1|1"
+check "[AI-EXCL] the record = the old record byte for byte + core_ex_ai_sha256_16 (= the ex-AI core of the file) + ai_exclusion_recorded_utc (UTC); mode 600; the env file byte-identical; the lock released; no temporary file left" "$(head -n "$RL" "$D/$AIR" | sha256sum | cut -c1-64 | grep -cx "$RB")|$(sed -n "$((RL + 1))p" "$D/$AIR" | grep -cx "core_ex_ai_sha256_16=$AIX_XAI_BASE")|$(sed -n "$((RL + 2))p" "$D/$AIR" | grep -cE '^ai_exclusion_recorded_utc=20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')|$(grep -c '' "$D/$AIR")|$(aix_run "$D" stat -c %a "$D/$AIR")|$(aix_sha "$D/.env" | grep -cx "$EB")|$([ -e "$D/.b25-stage2a-activation.lock" ] && echo held || echo released)|$(aix_tmp_left "$D")" "1|1|1|$((RL + 2))|600|1|released|0"
+REC="$D"
+check "[AI-EXCL] the extended record reads back: core unchanged, ex-AI value well-formed; identity true" "$(aix_run "$REC" stage2a_record_core)|$(aix_run "$REC" stage2a_record_core_ex_ai)|$(aix_id "$REC")" "$(aix_run "$AIX_D0" stage2a_env_core_sha)|$AIX_XAI_BASE|true"
+
+# ---- 3. with the field: AI key lines may be added / changed / removed; every other change still fails ----
+n=0
+while IFS='@' read -r label expr add want; do
+  [ -n "$label" ] || continue
+  n=$((n + 1)); D="$(aix_copy "$REC" "with-$n")"
+  [ -z "$expr" ] || sed -i -E "$expr" "$D/.env"
+  [ -z "$add" ] || printf '%s\n' "$add" >> "$D/.env"
+  check "[AI-EXCL] with the ex-AI field: $label → identity $want" "$(aix_id "$D")" "$want"
+  rm -rf "$D"
+done <<'TABLE'
+GEMINI_API_KEY value installed@s/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/@@true
+GEMINI_API_KEY value installed, then replaced@s/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/;s/SENTINELgemini55aa/SENTINELgemini77cc/@@true
+GEMINI_API_KEY line removed@/^GEMINI_API_KEY=/d@@true
+ANTHROPIC_API_KEY added at the end@@ANTHROPIC_API_KEY=SENTINELanthropic66bb@true
+ANTHROPIC_API_KEY added at the top@1i ANTHROPIC_API_KEY=SENTINELanthropic66bb@@true
+GEMINI_API_KEY line moved to the end, with a value@/^GEMINI_API_KEY=/d@GEMINI_API_KEY=SENTINELgemini55aa@true
+a managed storage line changed (excluded from every core form, as before)@s/^OBJECT_STORAGE_LEGACY_FALLBACK=true$/OBJECT_STORAGE_LEGACY_FALLBACK=false/@@true
+DATABASE_URL changed@s#^DATABASE_URL=.*#DATABASE_URL=postgres://other#@@false
+SESSION_SECRET changed@s#^SESSION_SECRET=.*#SESSION_SECRET=other#@@false
+GEMINI value installed AND DATABASE_URL changed@s/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/;s#^DATABASE_URL=.*#DATABASE_URL=postgres://other#@@false
+AI_INTEGRATIONS_ANTHROPIC_BASE_URL changed (AI-related, stays in the core)@s#^AI_INTEGRATIONS_ANTHROPIC_BASE_URL=.*#AI_INTEGRATIONS_ANTHROPIC_BASE_URL=http://other.invalid#@@false
+AI_ANTHROPIC_BASE_URL added@@AI_ANTHROPIC_BASE_URL=http://other.invalid@false
+AI_INTEGRATIONS_OPENAI_API_KEY added@@AI_INTEGRATIONS_OPENAI_API_KEY=x@false
+OPENAI_API_KEY added@@OPENAI_API_KEY=x@false
+export GEMINI_API_KEY=… added (not the exact assignment form)@@export GEMINI_API_KEY=x@false
+GEMINI_API_KEY with a leading space added@@ GEMINI_API_KEY=x@false
+GEMINI_API_KEY with a space before = added@@GEMINI_API_KEY =x@false
+GEMINI_API_KEY_BACKUP added (prefix of a longer name)@@GEMINI_API_KEY_BACKUP=x@false
+lowercase gemini_api_key added@@gemini_api_key=x@false
+a comment line added@@# note@false
+TABLE
+D="$(aix_copy "$REC" "blank")"; printf '\n' >> "$D/.env"
+check "[AI-EXCL] with the ex-AI field: a blank line added → identity false (the table cannot express an empty line)" "$(aix_id "$D")" "false"
+D="$(aix_copy "$REC" "dup")"; printf 'GEMINI_API_KEY=SENTINELgemini55aa\n' >> "$D/.env"
+check "[AI-EXCL] a duplicated AI key line is invisible to the ex-AI core (identity true) — the counts expose it: GEMINI 2 / ANTHROPIC 0; an unknown name → ?; a missing env file → empty (fails every count condition)" "$(aix_id "$D")|$(aix_run "$D" stage2a_ai_key_lines GEMINI_API_KEY)|$(aix_run "$D" stage2a_ai_key_lines ANTHROPIC_API_KEY)|$(aix_run "$D" stage2a_ai_key_lines OPENAI_API_KEY)|$(rm -f "$D/.env"; aix_run "$D" stage2a_ai_key_lines GEMINI_API_KEY 2>/dev/null)" "true|2|0|?|"
+
+# ---- 4. every env condition that relies on the core identity bounds both AI key lines to 0 / 1 (a missing or malformed count fails) ----
+AIX_ENVF="lock_absent=true
+env_record_present=true
+env_core_identity_ok=true
+env_mode=600
+key_line_count=1
+env_file_managed_ok=true
+env_file_key_lines=1
+init_record_found=true
+init_driver=fs
+init_fallback=true
+init_mirror=true
+init_legacy_delete=false
+env_driver_is_fs=true
+env_root_is_locked=true
+env_fallback_is_true=true
+env_mirror_is_gcs=true
+env_legacy_delete_off=true
+env_key_set=true"
+aix_cond() {   # <evaluator words> <gemini|-> <anthropic|-> → OK / FAIL of the ONE env condition carrying the AI bound ('-' = fact absent)
+  local f="$AIX_ENVF"; [ "$2" = "-" ] || f="$f"$'\n'"ai_gemini_key_lines=$2"; [ "$3" = "-" ] || f="$f"$'\n'"ai_anthropic_key_lines=$3"
+  local lines; lines="$(printf '%s\n' "$f" | $1 2>/dev/null | grep -F "$AI_PHRASE" || true)"
+  [ "$(printf '%s\n' "$lines" | grep -c .)" = "1" ] || { echo "lines=$(printf '%s\n' "$lines" | grep -c .)"; return 0; }
+  printf '%s\n' "$lines" | sed -nE 's/^.* — (OK|FAIL) \(.*$/\1/p'
+}
+for ev in stage2a_precheck_eligibility stage2a_postswitch_eligibility stage2a_residue_eligibility stage2a_residue2_eligibility stage2a_residue3_eligibility stage2a_residue_settled stage2a_residue2_settled stage2a_residue3_settled stage2a_residue4_eligibility "stage2a_deploy_eligibility pre" "stage2a_deploy_eligibility post"; do
+  check "[AI-EXCL] $ev: the env condition accepts 0/1 of each AI key line (0/0 1/0 0/1 1/1) and fails 2/0, 0/2, 3/1, a missing GEMINI or ANTHROPIC count, x, 01, '', ?" "$(for p in 0:0 1:0 0:1 1:1 2:0 0:2 3:1 -:0 0:- x:0 01:0 :0 '?:0'; do printf '%s,' "$(aix_cond "$ev" "${p%%:*}" "${p#*:}")"; done)" "OK,OK,OK,OK,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,FAIL,"
+done
+check "[AI-EXCL] exactly the six env conditions that rely on env_core_identity_ok carry the AI bound (and every one of them does)" "$(grep -cF 'is_true env_core_identity_ok' "$LIB")|$(grep -F 'is_true env_core_identity_ok' "$LIB" | grep -cF '[[ "$(g ai_gemini_key_lines)" =~ ^[01]$ ]] && [[ "$(g ai_anthropic_key_lines)" =~ ^[01]$ ]]')|$(grep -cF '$(g ai_gemini_key_lines)" =~ ^[01]$' "$LIB")" "6|6|6"
+check "[AI-EXCL] golden verdicts stay TRUE with GEMINI 1 / ANTHROPIC 0 and with GEMINI 0 / ANTHROPIC 1 (precheck, post-switch, deploy pre / post, residue, residue post-settlement)" "$(s2golden | stage2a_precheck_eligibility | s2v),$(s2golden | sed -E 's/^ai_gemini_key_lines=1/ai_gemini_key_lines=0/; s/^ai_anthropic_key_lines=0/ai_anthropic_key_lines=1/' | stage2a_precheck_eligibility | s2v)|$(s2pgolden | stage2a_postswitch_eligibility | s2pv),$(s2pgolden | sed -E 's/^ai_gemini_key_lines=1/ai_gemini_key_lines=0/; s/^ai_anthropic_key_lines=0/ai_anthropic_key_lines=1/' | stage2a_postswitch_eligibility | s2pv)|$(s2dpre | stage2a_deploy_eligibility pre | s2dv B25_DEPLOY_PREDEPLOY_BASELINE),$(s2dpost | stage2a_deploy_eligibility post | s2dv B25_DEPLOY_POSTDEPLOY_STORAGE_READY)|$(printf '%s\n' "$S2AR_GOLDEN" | stage2a_residue_eligibility | grep -oE '^B25_STAGE2A_RESIDUE_ELIGIBLE=[A-Z]+$'),$(printf '%s\n' "$S2AR_POST" | stage2a_residue_settled | grep -oE '^B25_STAGE2A_RESIDUE_SETTLED=[A-Z]+$')" "TRUE,TRUE|TRUE,TRUE|TRUE,TRUE|B25_STAGE2A_RESIDUE_ELIGIBLE=TRUE,B25_STAGE2A_RESIDUE_SETTLED=TRUE"
+check "[AI-EXCL] a duplicated AI key line fails exactly ONE condition of each golden verdict (precheck, post-switch, deploy post, residue condition 3)" "$(s2golden | sed -E 's/^ai_gemini_key_lines=1/ai_gemini_key_lines=2/' | stage2a_precheck_eligibility | grep -oE '^B25_STAGE2A_PRECHECK_(CONDITIONS_FAILED|ELIGIBLE)=[A-Z0-9]+$' | cut -d= -f2 | tr '\n' '/')|$(s2pgolden | sed -E 's/^ai_anthropic_key_lines=0/ai_anthropic_key_lines=2/' | stage2a_postswitch_eligibility | grep -oE '^B25_STAGE2A_POSTSWITCH_(CONDITIONS_FAILED|READY)=[A-Z0-9]+$' | cut -d= -f2 | tr '\n' '/')|$(s2dpost | sed -E 's/^ai_gemini_key_lines=1/ai_gemini_key_lines=2/' | stage2a_deploy_eligibility post | sed -nE 's/^deploy ([0-9]+): .* — FAIL .*/\1/p' | wc -l | tr -d ' ')/$(s2dpost | sed -E 's/^ai_gemini_key_lines=1/ai_gemini_key_lines=2/' | stage2a_deploy_eligibility post | s2dv B25_DEPLOY_POSTDEPLOY_STORAGE_READY)|$(s2ar_failed "$(s2ar_mut "$S2AR_GOLDEN" "ai_gemini_key_lines=2" | stage2a_residue_eligibility)")" "1/FALSE/|1/FALSE/|1/FALSE|3"
+# end to end: the facts the host would produce, from the real readers, into the deploy verifier's post form
+aix_deploy() { s2dpost | sed -E "s/^env_core_identity_ok=.*/env_core_identity_ok=$(aix_id "$1")/; s/^ai_gemini_key_lines=.*/ai_gemini_key_lines=$(aix_run "$1" stage2a_ai_key_lines GEMINI_API_KEY)/; s/^ai_anthropic_key_lines=.*/ai_anthropic_key_lines=$(aix_run "$1" stage2a_ai_key_lines ANTHROPIC_API_KEY)/" | stage2a_deploy_eligibility post | s2dv B25_DEPLOY_POSTDEPLOY_STORAGE_READY; }
+D1="$(aix_new e2e-norecord-field)"; sed -i -E 's/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/' "$D1/.env"
+D2="$(aix_copy "$REC" e2e-gemini)"; sed -i -E 's/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/' "$D2/.env"; printf 'ANTHROPIC_API_KEY=SENTINELanthropic66bb\n' >> "$D2/.env"
+D3="$(aix_copy "$D2" e2e-dup)"; printf 'GEMINI_API_KEY=SENTINELgemini77cc\n' >> "$D3/.env"
+D4="$(aix_copy "$D2" e2e-db)"; sed -i -E 's#^DATABASE_URL=.*#DATABASE_URL=postgres://other#' "$D4/.env"
+check "[AI-EXCL] end to end (real readers → deploy post form): GEMINI installed WITHOUT the field → FALSE (the defect); WITH the field: GEMINI + ANTHROPIC installed → TRUE; a duplicated GEMINI line → FALSE; DATABASE_URL changed → FALSE" "$(aix_deploy "$D1")|$(aix_deploy "$D2")|$(aix_deploy "$D3")|$(aix_deploy "$D4")" "FALSE|TRUE|FALSE|FALSE"
+
+# ---- 5. the record mode refuses (nothing changed: record and env byte-identical, no temporary file, a foreign lock untouched) ----
+aix_s_changed() { sed -i -E 's/^GEMINI_API_KEY=$/GEMINI_API_KEY=SENTINELgemini55aa/' "$1/.env"; }
+aix_s_lock2a() { printf '1 2026-12-04T00:00:00Z\n' > "$1/.b25-stage2a-activation.lock"; }
+aix_s_lock1() { printf '1 2026-12-04T00:00:00Z\n' > "$1/.b25-stage1-activation.lock"; }
+aix_s_field() { printf 'core_ex_ai_sha256_16=%s\nai_exclusion_recorded_utc=2026-12-01T00:00:00Z\n' "$(aix_run "$1" stage2a_env_core_ex_ai_sha)" >> "$1/$AIR"; }
+aix_s_stamp() { printf 'ai_exclusion_recorded_utc=2026-12-01T00:00:00Z\n' >> "$1/$AIR"; }
+aix_s_badfield() { printf 'core_ex_ai_sha256_16=XYZ\n' >> "$1/$AIR"; }
+aix_s_norecord() { rm -f "$1/$AIR"; }
+aix_s_mode644() { aix_mode "$1/.env" 644; }
+aix_s_dupgemini() { printf 'GEMINI_API_KEY=SENTINELgemini55aa\n' >> "$1/.env"; aix_record "$1"; }
+aix_s_dupanthropic() { printf 'ANTHROPIC_API_KEY=SENTINELanthropic66bb\nANTHROPIC_API_KEY=SENTINELanthropic66bb\n' >> "$1/.env"; aix_record "$1"; }
+aix_s_nonewline() { local c; c="$(cat "$1/$AIR")"; printf '%s' "$c" > "$1/$AIR"; }
+aix_s_twocores() { local l; l="$(grep '^core_sha256_16=' "$1/$AIR")"; printf '%s\n' "$l" >> "$1/$AIR"; }
+aix_s_badcore() { sed -i 's/^core_sha256_16=.*/core_sha256_16=NOTHEX/' "$1/$AIR"; }
+n=0
+while IFS='@' read -r label setup frag lock; do
+  [ -n "$label" ] || continue
+  n=$((n + 1)); D="$(aix_new "refuse-$n")"; "$setup" "$D"
+  rb="$( { aix_sha "$D/$AIR"; } 2>/dev/null || echo absent)"; eb="$(aix_sha "$D/.env")"; OUT="$(aix_phase "$D")"
+  check "[AI-EXCL] record mode refuses: $label (exit 1, fixed reason, no marker, record + env byte-identical, no temporary file, Stage 2A lock $lock)" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -cF "$frag")|$(printf '%s\n' "$OUT" | grep -c 'B25_STAGE2A_AI_EXCLUSION_RECORDED' || true)|$([ "$( { aix_sha "$D/$AIR"; } 2>/dev/null || echo absent)" = "$rb" ] && echo same || echo changed)|$([ "$(aix_sha "$D/.env")" = "$eb" ] && echo same || echo changed)|$(aix_tmp_left "$D")|$([ -e "$D/.b25-stage2a-activation.lock" ] && echo present || echo absent)" "rc=1|1|0|same|same|0|$lock"
+done <<'TABLE'
+the env file changed since the activation (current core ≠ recorded core)@aix_s_changed@the env file's core differs from the recorded core@absent
+a Stage 2A activation lock is present@aix_s_lock2a@an activation lock is present@present
+a Stage 1 activation lock is present@aix_s_lock1@an activation lock is present@absent
+the field is already present@aix_s_field@already carries the AI key exclusion@absent
+only the timestamp line is present@aix_s_stamp@already carries the AI key exclusion@absent
+a malformed field is present@aix_s_badfield@already carries the AI key exclusion@absent
+the activation record is missing@aix_s_norecord@the activation env record is missing@absent
+the env file mode is 644@aix_s_mode644@env file mode is 644, not 600@absent
+GEMINI_API_KEY occurs twice@aix_s_dupgemini@an AI key name occurs more than once@absent
+ANTHROPIC_API_KEY occurs twice@aix_s_dupanthropic@an AI key name occurs more than once@absent
+the record does not end with a newline@aix_s_nonewline@does not end with a newline@absent
+the record holds two core lines@aix_s_twocores@exactly one well-formed core_sha256_16@absent
+the record core is malformed@aix_s_badcore@exactly one well-formed core_sha256_16@absent
+TABLE
+D="$(aix_copy "$REC" "twice")"; RB2="$(aix_sha "$D/$AIR")"; OUT="$(aix_phase "$D")"
+check "[AI-EXCL] a second run after a successful record refuses and leaves the extended record byte-identical" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -c 'already carries the AI key exclusion')|$(aix_sha "$D/$AIR" | grep -cx "$RB2")" "rc=1|1|1"
+
+# ---- 6. the record mode never prints, captures or writes the env file ----
+check "[AI-EXCL] across every record-mode run above (15 runs: 1 success, 13 refusals, 1 repeat — all collected) no env value, line or sentinel was printed (database password, session secret, AI base URL, GEMINI / ANTHROPIC values, the 64-character key, any line of the env file)" "$(grep -c '^== A\. guards' "$AIX/all-output.txt")|$(grep -cE 'SENTINEL|sentinel-ai-base|postgres://|'"$AIX_KEY" "$AIX/all-output.txt" || true)|$(grep -v '^#' "$AIX/base.env" | grep -cxF -f - "$AIX/all-output.txt" || true)" "15|0|0"
+AIB="$(body phase_stage2a_env_record_ai_exclusion)"
+check "[AI-EXCL] the record phase (static): reads the env file only through the counting / digest readers, stat and sha256sum; never cats / heads / tails / seds / awks / copies / sources it; never redirects or moves anything onto it; no database, container, purge, env rendering, recreate or argument" "$(printf '%s\n' "$AIB" | grep -cE '(cat|less|head|tail|sed|awk|cp|tee|source)[^|]*"\$ENV_FILE"' || true)|$(printf '%s\n' "$AIB" | grep -cE '> *"?\$ENV_FILE|mv [^|]*"\$ENV_FILE"' || true)|$(printf '%s\n' "$AIB" | grep -cE '(^|[^a-z_])qw? |purge_rows_sql|stage2a_env_apply|stage2a_env_render|stage2a_recreate_api|compose |docker |ARG[123]|inputs\.' || true)|$(printf '%s\n' "$AIB" | grep -oE 'sha256sum "\$ENV_FILE"|stat -c %a "\$ENV_FILE"' | sort | uniq -c | awk '{ printf "%s:%s ", $1, $2 }')" "0|0|0|2:sha256sum 1:stat "
+check "[AI-EXCL] every grep on the AI key names in the streamed script is a count or an exclusion (never a capture); the record mode is referenced only by its definition and the dispatch" "$(grep -F 'grep ' "$APPLY" | grep -E 'STAGE2A_AI_KEY_RE|"\^\$1="' | grep -vcE 'grep -(c|cE|vE|v) ' || true)|$(grep -F 'grep ' "$APPLY" | grep -cE 'STAGE2A_AI_KEY_RE|"\^\$1="')|$(grep -c 'phase_stage2a_env_record_ai_exclusion' "$APPLY")|$(grep -cxF '  stage2a-env-record-ai-exclusion) phase_stage2a_env_record_ai_exclusion ;;' "$APPLY")" "0|2|2|1"
+
+# ---- 7. workflow: the mode is a guarded MUTATION mode (behavioural run of the real validation step + static wiring) ----
+VBODY="$(awk '/- name: Validate inputs/{g=1} g&&/^        run: \|$/{on=1;next} on&&/^      - name:/{exit} on{print}' "$WF" | sed 's/^          //')"
+mapfile -t VDEF < <(awk '/- name: Validate inputs/{g=1} g&&/^        run: \|$/{exit} g' "$WF" | sed -nE 's/^          (IN_[A-Z0-9_]+): \$\{\{ inputs\.[a-z0-9_]+ \}\}$/\1=/p')
+mapfile -t WFE < <(awk '/^env:$/{on=1;next} /^jobs:$/{exit} on' "$WF" | sed -nE 's/^  ([A-Z0-9_]+): "?([^"]*)"?$/\1=\2/p')
+wfv() { printf '%s\n' "${WFE[@]}" | sed -nE "s/^$1=(.*)$/\1/p"; }
+vrun() { local out; if out="$(env "${VDEF[@]}" "${WFE[@]}" MODE="$1" "${@:2}" bash -euo pipefail -c "$VBODY" 2>&1)"; then printf '%s\n' "$out" | tail -1; else printf '%s\n' "$out" | grep -oE '::error::.*' | head -1; fi; }
+AM=stage2a_env_record_ai_exclusion; AOK=("IN_PRODUCT_SHA=$(wfv STAGE2A_PRODUCT_SHA)" "IN_WINDOW=$(wfv REQUIRED_WINDOW)" "IN_STAGE2A_AI_RECORD=$(wfv REQUIRED_STAGE2A_AI_RECORD)")
+check "[AI-EXCL] the validation step is extracted with its 21 IN_* inputs and the workflow constants; the typed confirmation is RECORD_AI_KEY_EXCLUSION" "${#VDEF[@]}|$(wfv REQUIRED_STAGE2A_AI_RECORD)|$(wfv STAGE2A_PRODUCT_SHA)" "21|RECORD_AI_KEY_EXCLUSION|$STAGE2A_PRODUCT_SHA"
+check "[AI-EXCL] validation (behavioural): product commit + window + RECORD_AI_KEY_EXCLUSION → accepted" "$(vrun "$AM" "${AOK[@]}")" "mode=$AM confirmations=ok"
+check "[AI-EXCL] validation refuses: AI confirmation missing; AI confirmation lowercase; window missing; the deployed 096d7506 typed as product commit; product commit missing" "$(vrun "$AM" "${AOK[0]}" "${AOK[1]}")|$(vrun "$AM" "${AOK[0]}" "${AOK[1]}" IN_STAGE2A_AI_RECORD=record_ai_key_exclusion)|$(vrun "$AM" "${AOK[0]}" "${AOK[2]}")|$(vrun "$AM" IN_PRODUCT_SHA=096d7506a66b5332336274f666159a723036e2f4 "${AOK[1]}" "${AOK[2]}")|$(vrun "$AM" "${AOK[1]}" "${AOK[2]}")" "::error::confirmation 'confirm_stage2a_ai_record' does not match the required value|::error::confirmation 'confirm_stage2a_ai_record' does not match the required value|::error::confirmation 'confirm_window' does not match the required value|::error::confirmation 'confirm_product_sha' does not match the required value|::error::confirmation 'confirm_product_sha' does not match the required value"
+check "[AI-EXCL] validation refuses another mode's confirmation with the record mode (activate / rollback / residue-4 / Stage 1 residue)" "$(vrun "$AM" "${AOK[@]}" IN_STAGE2A=ACTIVATE_B25_STAGE2A_FS_MIRROR_GCS)|$(vrun "$AM" "${AOK[@]}" IN_STAGE2A_ROLLBACK=x)|$(vrun "$AM" "${AOK[@]}" IN_STAGE2A_RESIDUE4=x)|$(vrun "$AM" "${AOK[@]}" IN_RESIDUE=x)" "::error::confirm_stage2a must be empty for mode $AM|::error::confirm_stage2a_rollback must be empty for mode $AM|::error::confirm_stage2a_residue4 must be empty for mode $AM|::error::confirm_residue must be empty for mode $AM"
+check "[AI-EXCL] validation refuses RECORD_AI_KEY_EXCLUSION typed for any other mode: the read-only deploy verifier, activate (with its own confirmations), the residue-4 settle (with its own), a Stage 1 read-only mode (default branch); the read-only verifier without confirmations is still accepted" "$(vrun stage2a_postdeploy_verify "${AOK[2]}")|$(vrun stage2a_activate "${AOK[0]}" "${AOK[1]}" "IN_STAGE2A=$(wfv REQUIRED_STAGE2A)" "${AOK[2]}")|$(vrun stage2a_residue_settle_2c4bfb197fd4 "${AOK[0]}" "${AOK[1]}" "IN_STAGE2A_RESIDUE4=$(wfv REQUIRED_STAGE2A_RESIDUE4)" "${AOK[2]}")|$(vrun b25phys_inspect "${AOK[2]}")|$(vrun stage2a_postdeploy_verify)" "::error::confirm_stage2a_ai_record must be empty for mode stage2a_postdeploy_verify|::error::confirm_stage2a_ai_record must be empty for mode stage2a_activate|::error::confirm_stage2a_ai_record must be empty for mode stage2a_residue_settle_2c4bfb197fd4|::error::confirm_stage2a_ai_record must be empty for mode b25phys_inspect|mode=stage2a_postdeploy_verify confirmations=ok"
+AIBR="$(awk '/^            stage2a_env_record_ai_exclusion\)$/{on=1;next} on&&/;;$/{print;exit} on{print}' "$WF")"
+check "[AI-EXCL] workflow wiring: offered once (after stage2a_rollback), in the known-mode list, NOT in the read-only list; its branch needs product commit + window + its confirmation and refuses the 8 others; all 9 other branches refuse its confirmation; its input, constant and env mapping exist once" "$(grep -c 'stage2a_rollback, stage2a_env_record_ai_exclusion, stage2a_residue_inspect_1c512c90f2c8' "$WF")|$(grep -c '|stage2a_rollback|stage2a_env_record_ai_exclusion|stage2a_residue_inspect_1c512c90f2c8|' "$WF")|$(awk '/^            stage2a_precheck\|stage2a_postswitch_verify\|/{print; exit}' "$WF" | grep -c "$AM" || true)|$(printf '%s\n' "$AIBR" | grep -cF 'need confirm_product_sha "$IN_PRODUCT_SHA" "$STAGE2A_PRODUCT_SHA"; need confirm_window "$IN_WINDOW" "$REQUIRED_WINDOW"; need confirm_stage2a_ai_record "$IN_STAGE2A_AI_RECORD" "$REQUIRED_STAGE2A_AI_RECORD"')|$(printf '%s\n' "$AIBR" | grep -oE 'empty confirm_[a-z0-9_]+' | sort -u | wc -l | tr -d ' ')|$(grep -cF 'empty confirm_stage2a_ai_record "$IN_STAGE2A_AI_RECORD"' "$WF")|$(grep -cE '^      confirm_stage2a_ai_record:$' "$WF")|$(grep -cxF '  REQUIRED_STAGE2A_AI_RECORD: "RECORD_AI_KEY_EXCLUSION"' "$WF")|$(grep -cxF '          IN_STAGE2A_AI_RECORD: ${{ inputs.confirm_stage2a_ai_record }}' "$WF")" "1|1|0|1|8|9|1|1|1"
+check "[AI-EXCL] workflow SSH step: exactly one, under the shared coordinator (light), streams the three scripts, passes no ARG, requires the TRUE marker; its log is removed by the always-step" "$(grep -cF "if: inputs.mode == 'stage2a_env_record_ai_exclusion'" "$WF")|$(grep -cF "ssh vps \"DEPLOY_PATH='\$VPS_DEPLOY_PATH' PHASE='stage2a-env-record-ai-exclusion' /usr/local/sbin/vps-op lcp light -- bash -s\" < <(cat .github/scripts/b25-stage1-purge-lib.sh .github/scripts/b25-stage1-apply-lib.sh .github/scripts/b25-stage1-apply.sh) | tee \"\$RUNNER_TEMP/stage2a-ai-record.log\"" "$WF")|$(grep -E "PHASE='stage2a-env-record-ai-exclusion'" "$WF" | grep -cE 'ARG[123]=' || true)|$(grep -cF "grep -qx 'B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE' \"\$RUNNER_TEMP/stage2a-ai-record.log\"" "$WF")|$(grep -E '^        run: rm -f ' "$WF" | grep -cF '"$RUNNER_TEMP"/stage2a-ai-record.log')" "1|1|0|1|1"
+
+# ---- 8. the hosted branch guard's AI block (extracted from the workflow) over the scripts and tampered copies ----
+AG_DIR="$AIX/ag"; AG_BODY="$AIX/ai-guard.sh"
+awk '/- name: Guard — branch content/{g=1} g&&/^        run: \|$/{on=1;next} on&&/^      - name:/{exit} on{print}' "$WF" | sed 's/^          //' | awk '/^# AI provider key exclusion:/{on=1} on{print} on&&/the AI key exclusion record mode writes, prints or captures the env file/{exit}' > "$AG_BODY"
+ag_reset() { rm -rf "$AG_DIR"; mkdir -p "$AG_DIR/.github/scripts"; cp "$HERE/b25-stage1-apply-lib.sh" "$HERE/b25-stage1-apply.sh" "$AG_DIR/.github/scripts/"; }
+ag_tamper() { local f="$AG_DIR/.github/scripts/$1" s; s="$(cat "$f")"; [[ "$s" == *"$2"* ]] || { echo "TAMPER-TARGET-ABSENT"; return 0; }; printf '%s\n' "${s/"$2"/"$3"}" > "$f"; }
+ag_run() { local out; if out="$(cd "$AG_DIR" && bash -euo pipefail "$AG_BODY" 2>&1)"; then echo pass; else printf '%s' "$out" | tail -1; fi; }
+AG_I="the AI key exclusion tooling is incomplete"; AG_ID="the env core identity lost its record / strict comparison or its ex-AI form"; AG_B="an env condition relying on the core identity does not bound the AI key lines"; AG_W="the AI key exclusion record mode writes, prints or captures the env file, touches the database or a container, or reads an input"
+check "[AI-EXCL] the guard's AI block is the extracted 8-line block (4 comment + 4 requirement lines) and passes on this commit's scripts" "$(grep -c '' "$AG_BODY")|$(ag_reset; ag_run)" "8|pass"
+check "[AI-EXCL] the guard's AI block fails on: a widened AI pattern (OPENAI_API_KEY added); the dispatch removed; the ex-AI comparison made independent of the record core; the legacy record comparison removed; the strict Stage 1 identity removed; the bound dropped from the deploy condition; the bound dropped from one residue condition; the record phase writing the env file; printing it; copying it; reading ARG1; recreating through compose" "$(ag_reset; ag_tamper b25-stage1-apply.sh "STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='" "STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY)='"; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  stage2a-env-record-ai-exclusion) phase_stage2a_env_record_ai_exclusion ;;' ''; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'if [ -n "$rec" ] && [ -n "$xrec" ]; then' 'if [ -n "$xrec" ]; then'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'elif [ -n "$rec" ]; then cur="$(stage2a_env_core_sha)"; [ "$cur" = "$rec" ] && echo true || echo false' 'elif [ -n "$rec" ]; then echo true'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'else [ "$(stage2a_env_strict_sha)" = "$ENV_SHA_PREFIX" ] && echo true || echo false; fi' 'else echo true; fi'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply-lib.sh 'is_true env_core_identity_ok && [[ "$(g ai_gemini_key_lines)" =~ ^[01]$ ]] && [[ "$(g ai_anthropic_key_lines)" =~ ^[01]$ ]] && ok=0
+  cond "VPS env file: managed lines = the fixed activation set, exactly one key line, mode 600, core identity unchanged' 'is_true env_core_identity_ok && ok=0
+  cond "VPS env file: managed lines = the fixed activation set, exactly one key line, mode 600, core identity unchanged'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply-lib.sh 'is_true env_file_managed_ok && [[ "$(g ai_gemini_key_lines)" =~ ^[01]$ ]] && [[ "$(g ai_anthropic_key_lines)" =~ ^[01]$ ]] && ok=0' 'is_true env_file_managed_ok && ok=0'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  printf x > "$ENV_FILE"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  cat "$ENV_FILE"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  cp "$ENV_FILE" /tmp/x; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  echo "$ARG1"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  compose up -d api; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)" "$AG_I|$AG_I|$AG_ID|$AG_ID|$AG_ID|$AG_B|$AG_B|$AG_W|$AG_W|$AG_W|$AG_W|$AG_W"
+rm -rf "$AIX"
 
 echo; echo "cleanup tests: $pass passed, $failn failed"
 [ "$failn" = "0" ]
