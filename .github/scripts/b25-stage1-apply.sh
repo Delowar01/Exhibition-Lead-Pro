@@ -2329,8 +2329,13 @@ STAGE2A_MANAGED_RE='^OBJECT_STORAGE_(DRIVER|FS_ROOT|LEGACY_FALLBACK|MIRROR|LEGAC
 STAGE2A_KEY_RE='^OBJECT_STORAGE_ENCRYPTION_KEY='
 # The AI provider key lines — EXACTLY these two names. Every other AI-related variable (AI_INTEGRATIONS_*,
 # AI_ANTHROPIC_BASE_URL, …) stays part of the core. Excluded from the core comparison ONLY when the activation record
-# carries core_ex_ai_sha256_16; counted with grep -c / stripped with grep -v, never read.
-STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='
+# carries core_ex_ai_sha256_16; counted with grep -c / stripped with grep -v, never read. Both patterns are readonly and
+# assigned exactly once (the hosted guard counts the assignments).
+readonly STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='
+# Shape of a well-formed AI provider key line (mirrors STAGE2A_KEY_LINE_SHAPE): NAME=<letters, digits, _ or ->, the value
+# may be empty. A quoted, multi-line, spaced or CR-carrying value fails it (grep -U: a CR before the newline is never
+# stripped, on any platform). Used ONLY with grep -c.
+readonly STAGE2A_AI_KEY_LINE_SHAPE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)=[A-Za-z0-9_-]*$'
 STAGE2A_INIT_FS='"driver":"fs","legacyFallback":true,"mirror":true,"legacyDelete":false'
 STAGE2A_INIT_GCS='"driver":"gcs","legacyFallback":false,"mirror":false,"legacyDelete":false'
 
@@ -2350,6 +2355,10 @@ stage2a_env_core_ex_ai_sha() {   # the core above ALSO WITHOUT the two AI provid
 stage2a_ai_key_lines() {   # <GEMINI_API_KEY|ANTHROPIC_API_KEY> → how many lines assign that name (grep -c; the value is never read)
   case "$1" in GEMINI_API_KEY|ANTHROPIC_API_KEY) grep -c "^$1=" "$ENV_FILE" || true ;; *) echo "?" ;; esac
 }
+stage2a_ai_key_shape_ok() {   # true only when EVERY AI provider key line has the well-formed shape (two counts compared; no value is read)
+  local all wf; all="$(grep -cUE "$STAGE2A_AI_KEY_RE" "$ENV_FILE" || true)"; wf="$(grep -cUE "$STAGE2A_AI_KEY_LINE_SHAPE" "$ENV_FILE" || true)"
+  [[ "$all" =~ ^[0-9]+$ ]] && [ "$all" = "$wf" ] && echo true || echo false
+}
 stage2a_record_core_ex_ai() {   # the record's core_ex_ai_sha256_16 — only when EXACTLY one such line exists and it is 16 lowercase hex; else ''
   [ -f "$STAGE2A_ENV_RECORD" ] || return 0
   [ "$(grep -c '^core_ex_ai_sha256_16=' "$STAGE2A_ENV_RECORD" || true)" = "1" ] || return 0
@@ -2360,11 +2369,12 @@ stage2a_record_core_ex_ai() {   # the record's core_ex_ai_sha256_16 — only whe
 # AI provider key exclusion: when the record ALSO carries exactly one well-formed core_ex_ai_sha256_16 (appended by
 # stage2a-env-record-ai-exclusion while the env file still equalled the recorded core), the current ex-AI core is
 # compared with THAT value instead — the GEMINI_API_KEY / ANTHROPIC_API_KEY lines may then be added, changed or removed,
-# every other line must stay identical. Without the field (or with a malformed / duplicated one) the comparison is
-# exactly the one above.
+# every other line must stay identical, and every AI key line must have the well-formed shape (a quoted / multi-line /
+# spaced / CR value could otherwise hide content from the core). Without the field (or with a malformed / duplicated
+# one) the comparison is exactly the one above.
 stage2a_env_core_identity() {
   local rec cur xrec; rec="$(stage2a_record_core)"; xrec="$(stage2a_record_core_ex_ai)"
-  if [ -n "$rec" ] && [ -n "$xrec" ]; then cur="$(stage2a_env_core_ex_ai_sha)"; [ "$cur" = "$xrec" ] && echo true || echo false
+  if [ -n "$rec" ] && [ -n "$xrec" ]; then cur="$(stage2a_env_core_ex_ai_sha)"; [ "$cur" = "$xrec" ] && [ "$(stage2a_ai_key_shape_ok)" = true ] && echo true || echo false
   elif [ -n "$rec" ]; then cur="$(stage2a_env_core_sha)"; [ "$cur" = "$rec" ] && echo true || echo false
   else [ "$(stage2a_env_strict_sha)" = "$ENV_SHA_PREFIX" ] && echo true || echo false; fi
 }
@@ -2903,14 +2913,21 @@ phase_stage2a_rollback() {
 # record is a regular file with exactly one well-formed core_sha256_16, ending in a newline, without core_ex_ai_sha256_16 /
 # ai_exclusion_recorded_utc; the env file has mode 600; the CURRENT core equals the recorded core (the env file is
 # unchanged since the activation, so the new value derives from the reviewed state); each AI key name occurs at most
-# once. The new record = the old record byte for byte + the two lines, written to a temporary file in the same directory
-# (umask 077), proven, then moved over the record (mode 600). The env file is read only by grep -c / grep -v | sha256sum;
-# only digests, counts and fixed text are printed. No database, container, object or input is touched.
+# once and every AI key line has the well-formed shape. The full env-file digest is taken BEFORE the core comparison and
+# re-proven right before the rename (a concurrent edit is refused). The new record = the old record byte for byte + the
+# two lines, written to a temporary file in the same directory (umask 077, mode 600, synced), proven, then renamed over
+# the record; a pre-write copy of the record is taken first and, if the read-back proof fails after the rename, renamed
+# back (the previous record restored). The EXIT trap removes the lock and any temporary / copy file left. The env file is
+# read only by grep -c / grep -v | sha256sum / stat; only digests, counts and fixed text are printed. The hosted commit
+# (current-deploy.sha vs the deploy verifier's pinned next commit) is reported, never a gate. No database, container,
+# object or input is touched.
+S2A_AIX_TMP=""; S2A_AIX_BAK=""   # the phase's temporary record and pre-write copy (globals: the EXIT trap reads them)
 phase_stage2a_env_record_ai_exclusion() {
-  section "A. guards (no activation lock; record present, well-formed and not yet extended; env file mode 600 and unchanged since the activation; each AI key line at most once)"
+  section "A. guards (no activation lock; record present, well-formed and not yet extended; env file mode 600 and unchanged since the activation; each AI key line at most once and well-formed)"
   [ ! -e "$LOCK_FILE" ] && [ ! -e "$STAGE2A_LOCK_FILE" ] || fail "stage2a-env-record-ai-exclusion: an activation lock is present — nothing changed"
   stage2a_lock
-  local rec cur xai gl al m before after tmp t
+  trap 'rm -f "$STAGE2A_LOCK_FILE" ${S2A_AIX_TMP:+"$S2A_AIX_TMP"} ${S2A_AIX_BAK:+"$S2A_AIX_BAK"}' EXIT
+  local rec cur xai gl al m e0 e1 after t pin rb_core rb_xai ident
   [ -f "$STAGE2A_ENV_RECORD" ] && [ ! -L "$STAGE2A_ENV_RECORD" ] || fail "stage2a-env-record-ai-exclusion: the activation env record is missing — nothing changed"
   rec="$(stage2a_record_core)"
   [ "$(grep -c '^core_sha256_16=' "$STAGE2A_ENV_RECORD" || true)" = "1" ] && [[ "$rec" =~ ^[0-9a-f]{16}$ ]] || fail "stage2a-env-record-ai-exclusion: the activation record does not hold exactly one well-formed core_sha256_16 — nothing changed"
@@ -2918,31 +2935,46 @@ phase_stage2a_env_record_ai_exclusion() {
   [ -z "$(tail -c 1 "$STAGE2A_ENV_RECORD")" ] || fail "stage2a-env-record-ai-exclusion: the activation record does not end with a newline — nothing changed"
   m="$(stat -c %a "$ENV_FILE" 2>/dev/null || echo unavailable)"
   [ "$m" = "600" ] || fail "stage2a-env-record-ai-exclusion: env file mode is $m, not 600 — nothing changed"
+  e0="$(sha256sum "$ENV_FILE" | cut -c1-64)" || true
+  [[ "$e0" =~ ^[0-9a-f]{64}$ ]] || fail "stage2a-env-record-ai-exclusion: the env file could not be digested — nothing changed"
   cur="$(stage2a_env_core_sha)" || true
   [ "$cur" = "$rec" ] || fail "stage2a-env-record-ai-exclusion: the env file's core differs from the recorded core (the file changed since the activation) — nothing changed; the exclusion is recorded only while the env file is unchanged"
   gl="$(stage2a_ai_key_lines GEMINI_API_KEY)"; al="$(stage2a_ai_key_lines ANTHROPIC_API_KEY)"
-  echo "  AI key lines: GEMINI_API_KEY=$gl ANTHROPIC_API_KEY=$al (counted; values never read)"
+  echo "  AI key lines: GEMINI_API_KEY=$gl ANTHROPIC_API_KEY=$al well-formed=$(stage2a_ai_key_shape_ok) (counted; values never read)"
   [[ "$gl" =~ ^[01]$ ]] && [[ "$al" =~ ^[01]$ ]] || fail "stage2a-env-record-ai-exclusion: an AI key name occurs more than once (or could not be counted) — nothing changed"
+  [ "$(stage2a_ai_key_shape_ok)" = "true" ] || fail "stage2a-env-record-ai-exclusion: an AI key line is not NAME=<letters, digits, _ or -> (quoted, multi-line, spaced or CR-carrying value) — nothing changed"
   xai="$(stage2a_env_core_ex_ai_sha)" || true
   [[ "$xai" =~ ^[0-9a-f]{16}$ ]] || fail "stage2a-env-record-ai-exclusion: the ex-AI core could not be computed — nothing changed"
   echo "  core_sha256_16=$rec (current = recorded); core_ex_ai_sha256_16=$xai"
-  section "B. extend the record (old record byte for byte + two lines; temporary file in the same directory → mv; mode 600; the env file is not written)"
-  before="$(sha256sum "$ENV_FILE" | cut -c1-16)"; t="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  tmp="$(umask 077; mktemp "$STATE_DIR/.b25-stage2a-env-record.XXXXXX")" || fail "stage2a-env-record-ai-exclusion: cannot create the temporary record — nothing changed"
-  { cat "$STAGE2A_ENV_RECORD"; printf 'core_ex_ai_sha256_16=%s\nai_exclusion_recorded_utc=%s\n' "$xai" "$t"; } > "$tmp" || { rm -f "$tmp"; fail "stage2a-env-record-ai-exclusion: could not write the temporary record — nothing changed"; }
-  chmod 600 "$tmp"
-  [ "$(head -n -2 "$tmp" | sha256sum)" = "$(sha256sum < "$STAGE2A_ENV_RECORD")" ] && [ "$(tail -n 2 "$tmp" | sha256sum)" = "$(printf 'core_ex_ai_sha256_16=%s\nai_exclusion_recorded_utc=%s\n' "$xai" "$t" | sha256sum)" ] || { rm -f "$tmp"; fail "stage2a-env-record-ai-exclusion: the temporary record is not the old record + the two lines — nothing changed"; }
-  mv -f "$tmp" "$STAGE2A_ENV_RECORD" || { rm -f "$tmp"; fail "stage2a-env-record-ai-exclusion: could not replace the activation record — nothing changed"; }
-  chmod 600 "$STAGE2A_ENV_RECORD"
-  section "C. proof (record mode, read-back, identity; env file unchanged)"
-  after="$(sha256sum "$ENV_FILE" | cut -c1-16)"; m="$(stat -c %a "$STAGE2A_ENV_RECORD" 2>/dev/null || echo unavailable)"
-  echo "  record mode=$m; env file sha256/16 before=$before after=$after (values never printed)"
-  [ "$m" = "600" ] || fail "stage2a-env-record-ai-exclusion: the activation record mode is $m, not 600, after the write — investigate"
-  [ "$after" = "$before" ] || fail "stage2a-env-record-ai-exclusion: the env file changed during the record write — investigate"
-  [ "$(stage2a_record_core)" = "$rec" ] && [ "$(stage2a_record_core_ex_ai)" = "$xai" ] || fail "stage2a-env-record-ai-exclusion: the extended record does not read back (core / ex-AI core) — investigate"
-  [ "$(stage2a_env_core_identity)" = "true" ] || fail "stage2a-env-record-ai-exclusion: env_core_identity_ok is not true against the extended record — investigate"
-  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"
-  log "stage2a-env-record-ai-exclusion complete (activation record extended; the env file was not written; no container, database or object touched)"
+  pin="$(cat "$STATE_DIR/current-deploy.sha" 2>/dev/null || true)"; [[ "$pin" =~ ^[0-9a-f]{40}$ ]] || pin="none"
+  echo "  current_deploy_sha=$pin; deploy verifier pinned next commit=${S2A_DEPLOY_NEXT_SHA:-unset}; $([ "$pin" = "${S2A_DEPLOY_NEXT_SHA:-}" ] && echo match || echo differs) (reported only; not a gate)"
+  section "B. extend the record (old record byte for byte + two lines; temporary file in the same directory, mode 600, synced → rename; pre-write copy kept until the proof; the env file is not written)"
+  t="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  S2A_AIX_TMP="$(umask 077; mktemp "$STATE_DIR/.b25-stage2a-env-record.XXXXXX")" || fail "stage2a-env-record-ai-exclusion: cannot create the temporary record — nothing changed"
+  { cat "$STAGE2A_ENV_RECORD"; printf 'core_ex_ai_sha256_16=%s\nai_exclusion_recorded_utc=%s\n' "$xai" "$t"; } > "$S2A_AIX_TMP" || fail "stage2a-env-record-ai-exclusion: could not write the temporary record — nothing changed"
+  chmod 600 "$S2A_AIX_TMP" || fail "stage2a-env-record-ai-exclusion: could not set mode 600 on the temporary record — nothing changed"
+  if command -v sync >/dev/null 2>&1; then sync "$S2A_AIX_TMP" 2>/dev/null || sync 2>/dev/null || true; fi
+  [ "$(head -n -2 "$S2A_AIX_TMP" | sha256sum)" = "$(sha256sum < "$STAGE2A_ENV_RECORD")" ] && [ "$(tail -n 2 "$S2A_AIX_TMP" | sha256sum)" = "$(printf 'core_ex_ai_sha256_16=%s\nai_exclusion_recorded_utc=%s\n' "$xai" "$t" | sha256sum)" ] || fail "stage2a-env-record-ai-exclusion: the temporary record is not the old record + the two lines — nothing changed"
+  S2A_AIX_BAK="$(umask 077; mktemp "$STATE_DIR/.b25-stage2a-env-record.bak.XXXXXX")" && cat "$STAGE2A_ENV_RECORD" > "$S2A_AIX_BAK" && [ "$(sha256sum < "$S2A_AIX_BAK")" = "$(sha256sum < "$STAGE2A_ENV_RECORD")" ] || fail "stage2a-env-record-ai-exclusion: could not take the pre-write copy of the activation record — nothing changed"
+  e1="$(sha256sum "$ENV_FILE" | cut -c1-64)" || true
+  [ "$e1" = "$e0" ] || fail "stage2a-env-record-ai-exclusion: the env file changed while the record was being prepared (digest before the core comparison ≠ digest before the rename) — nothing changed"
+  mv -f "$S2A_AIX_TMP" "$STAGE2A_ENV_RECORD" || fail "stage2a-env-record-ai-exclusion: could not replace the activation record — nothing changed"
+  S2A_AIX_TMP=""
+  chmod 600 "$STAGE2A_ENV_RECORD" || echo "  chmod 600 on the record failed (the proof below decides)"
+  section "C. proof (record mode, read-back, identity; env file unchanged); any failure restores the previous record from the pre-write copy"
+  after="$(sha256sum "$ENV_FILE" | cut -c1-64)" || true; m="$(stat -c %a "$STAGE2A_ENV_RECORD" 2>/dev/null || echo unavailable)"
+  rb_core="$(stage2a_record_core)"; rb_xai="$(stage2a_record_core_ex_ai)"; ident="$(stage2a_env_core_identity)"
+  echo "  record mode=$m; read-back core=$([ "$rb_core" = "$rec" ] && echo ok || echo MISMATCH) ex-AI=$([ "$rb_xai" = "$xai" ] && echo ok || echo MISMATCH); env_core_identity_ok=$ident; env file sha256/16 before=${e0:0:16} after=${after:0:16} (values never printed)"
+  if [ "$m" = "600" ] && [ "$after" = "$e0" ] && [ "$rb_core" = "$rec" ] && [ "$rb_xai" = "$xai" ] && [ "$ident" = "true" ]; then
+    echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"
+    log "stage2a-env-record-ai-exclusion complete (activation record extended; the env file was not written; no container, database or object touched)"
+  elif mv -f "$S2A_AIX_BAK" "$STAGE2A_ENV_RECORD"; then
+    S2A_AIX_BAK=""; chmod 600 "$STAGE2A_ENV_RECORD" || true
+    fail "stage2a-env-record-ai-exclusion: the extended record did not prove out (mode / env unchanged / read-back / identity) — the previous record was RESTORED byte for byte; investigate"
+  else
+    S2A_AIX_BAK=""
+    fail "stage2a-env-record-ai-exclusion: the extended record did not prove out AND restoring the previous record failed — the pre-write copy is kept next to the record (.b25-stage2a-env-record.bak.*); operator action required"
+  fi
 }
 
 # =============================================================================

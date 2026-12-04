@@ -3449,9 +3449,10 @@ AI_PHRASE='at most one GEMINI_API_KEY and one ANTHROPIC_API_KEY line'
 # the patterns, readers, identity, lock and record phase extracted verbatim from the streamed script, plus the identity as
 # reviewed at be4fbc16 (the reference for "no ex-AI field → behaviour unchanged")
 {
-  grep -E "^(STAGE2A_MANAGED_RE|STAGE2A_KEY_RE|STAGE2A_AI_KEY_RE)='" "$APPLY"
+  grep -E "^(readonly )?(STAGE2A_MANAGED_RE|STAGE2A_KEY_RE|STAGE2A_AI_KEY_RE|STAGE2A_AI_KEY_LINE_SHAPE)='" "$APPLY"
   grep -E '^(stage2a_key_lines|stage2a_record_core)\(\) \{ .*; \}$' "$APPLY"
-  for fn in stage2a_env_core_sha stage2a_env_strict_sha stage2a_env_core_ex_ai_sha stage2a_ai_key_lines stage2a_record_core_ex_ai stage2a_env_core_identity stage2a_lock phase_stage2a_env_record_ai_exclusion; do body "$fn"; done
+  grep -xF 'S2A_AIX_TMP=""; S2A_AIX_BAK=""   # the phase'"'"'s temporary record and pre-write copy (globals: the EXIT trap reads them)' "$APPLY"
+  for fn in stage2a_env_core_sha stage2a_env_strict_sha stage2a_env_core_ex_ai_sha stage2a_ai_key_lines stage2a_ai_key_shape_ok stage2a_record_core_ex_ai stage2a_env_core_identity stage2a_lock phase_stage2a_env_record_ai_exclusion; do body "$fn"; done
   cat <<'REF'
 aix_reference_identity() {   # stage2a_env_core_identity exactly as reviewed at be4fbc16
   local rec cur; rec="$(stage2a_record_core)"
@@ -3460,7 +3461,7 @@ aix_reference_identity() {   # stage2a_env_core_identity exactly as reviewed at 
 }
 REF
 } > "$AIX/code.sh"
-check "[AI-EXCL] the extracted code is complete (3 patterns; 2 one-line readers + 8 functions + the reference) and parses; the AI pattern names exactly GEMINI_API_KEY and ANTHROPIC_API_KEY" "$(grep -cE "^STAGE2A_(MANAGED_RE|KEY_RE|AI_KEY_RE)='" "$AIX/code.sh")|$(grep -cE '^[a-z0-9_]+\(\) \{' "$AIX/code.sh")|$(bash -n "$AIX/code.sh" && echo parses)|$(grep -cxF "STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='" "$APPLY")" "3|11|parses|1"
+check "[AI-EXCL] the extracted code is complete (4 patterns; the phase globals; 2 one-line readers + 9 functions + the reference) and parses; the AI pattern names exactly GEMINI_API_KEY and ANTHROPIC_API_KEY and is readonly, as is the line shape (NAME=[A-Za-z0-9_-]*)" "$(grep -cE "^(readonly )?STAGE2A_(MANAGED_RE|KEY_RE|AI_KEY_RE|AI_KEY_LINE_SHAPE)='" "$AIX/code.sh")|$(grep -c '^S2A_AIX_TMP=""; S2A_AIX_BAK=""' "$AIX/code.sh")|$(grep -cE '^[a-z0-9_]+\(\) \{' "$AIX/code.sh")|$(bash -n "$AIX/code.sh" && echo parses)|$(grep -cxF "readonly STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='" "$APPLY")|$(grep -cxF "readonly STAGE2A_AI_KEY_LINE_SHAPE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)=[A-Za-z0-9_-]*\$'" "$APPLY")" "4|1|12|parses|1|1"
 # aix_run <dir> <command…>: the extracted code against <dir>/.env and <dir>/.b25-stage2a-env-record (set -euo pipefail, as on the host)
 aix_run() {
   local d="$1"; shift
@@ -3472,6 +3473,8 @@ aix_run() {
     stat() { if [ "${1:-}" = "-c" ] && [ "${2:-}" = "%a" ] && [ -f "${3:-}.aixmode" ]; then cat "$3.aixmode"; else command stat "$@"; fi; }
     # shellcheck source=/dev/null
     source "$AIX/code.sh"
+    # AIX_HOOK: a test-only fault injection (a function override evaluated after the real code, e.g. a failing chmod)
+    [ -z "${AIX_HOOK:-}" ] || eval "$AIX_HOOK"
     "$@" )
 }
 aix_mode() { chmod "$2" "$1"; if [ "$(stat -c %a "$1")" = "$2" ]; then rm -f "$1.aixmode"; else printf '%s\n' "$2" > "$1.aixmode"; fi; }
@@ -3536,7 +3539,7 @@ check "[AI-EXCL] no field: unchanged → true; a GEMINI_API_KEY value installed 
 # ---- 2. the record mode on an unchanged env file ----
 D="$(aix_new rec)"; RB="$(aix_sha "$D/$AIR")"; EB="$(aix_sha "$D/.env")"; RL="$(grep -c '' "$D/$AIR")"
 OUT="$(aix_phase "$D")"
-check "[AI-EXCL] record mode on an unchanged env file: exit 0, the TRUE marker, the counts printed (GEMINI 1 / ANTHROPIC 0)" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -cx 'B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE')|$(printf '%s\n' "$OUT" | grep -c 'AI key lines: GEMINI_API_KEY=1 ANTHROPIC_API_KEY=0 (counted; values never read)')" "rc=0|1|1"
+check "[AI-EXCL] record mode on an unchanged env file: exit 0, the TRUE marker, the counts and the shape printed (GEMINI 1 / ANTHROPIC 0 / well-formed); no current-deploy.sha → reported as none / differs, never a gate" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -cx 'B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE')|$(printf '%s\n' "$OUT" | grep -c 'AI key lines: GEMINI_API_KEY=1 ANTHROPIC_API_KEY=0 well-formed=true (counted; values never read)')|$(printf '%s\n' "$OUT" | grep -c "current_deploy_sha=none; deploy verifier pinned next commit=$S2A_DEPLOY_NEXT_SHA; differs (reported only; not a gate)")" "rc=0|1|1|1"
 check "[AI-EXCL] the record = the old record byte for byte + core_ex_ai_sha256_16 (= the ex-AI core of the file) + ai_exclusion_recorded_utc (UTC); mode 600; the env file byte-identical; the lock released; no temporary file left" "$(head -n "$RL" "$D/$AIR" | sha256sum | cut -c1-64 | grep -cx "$RB")|$(sed -n "$((RL + 1))p" "$D/$AIR" | grep -cx "core_ex_ai_sha256_16=$AIX_XAI_BASE")|$(sed -n "$((RL + 2))p" "$D/$AIR" | grep -cE '^ai_exclusion_recorded_utc=20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$')|$(grep -c '' "$D/$AIR")|$(aix_run "$D" stat -c %a "$D/$AIR")|$(aix_sha "$D/.env" | grep -cx "$EB")|$([ -e "$D/.b25-stage2a-activation.lock" ] && echo held || echo released)|$(aix_tmp_left "$D")" "1|1|1|$((RL + 2))|600|1|released|0"
 REC="$D"
 check "[AI-EXCL] the extended record reads back: core unchanged, ex-AI value well-formed; identity true" "$(aix_run "$REC" stage2a_record_core)|$(aix_run "$REC" stage2a_record_core_ex_ai)|$(aix_id "$REC")" "$(aix_run "$AIX_D0" stage2a_env_core_sha)|$AIX_XAI_BASE|true"
@@ -3576,6 +3579,35 @@ D="$(aix_copy "$REC" "blank")"; printf '\n' >> "$D/.env"
 check "[AI-EXCL] with the ex-AI field: a blank line added → identity false (the table cannot express an empty line)" "$(aix_id "$D")" "false"
 D="$(aix_copy "$REC" "dup")"; printf 'GEMINI_API_KEY=SENTINELgemini55aa\n' >> "$D/.env"
 check "[AI-EXCL] a duplicated AI key line is invisible to the ex-AI core (identity true) — the counts expose it: GEMINI 2 / ANTHROPIC 0; an unknown name → ?; a missing env file → empty (fails every count condition)" "$(aix_id "$D")|$(aix_run "$D" stage2a_ai_key_lines GEMINI_API_KEY)|$(aix_run "$D" stage2a_ai_key_lines ANTHROPIC_API_KEY)|$(aix_run "$D" stage2a_ai_key_lines OPENAI_API_KEY)|$(rm -f "$D/.env"; aix_run "$D" stage2a_ai_key_lines GEMINI_API_KEY 2>/dev/null)" "true|2|0|?|"
+
+# ---- 3b. AI key line SHAPE: with the field every AI line must be NAME=[A-Za-z0-9_-]* (empty allowed). A quoted, unterminated,
+#          multi-line, spaced, tab, CR or shell-meta value fails — even where the ex-AI core is unchanged (the shape is the gate) ----
+aix_regemini() { local c; c="$(grep -v '^GEMINI_API_KEY=' "$1/.env")"; { printf '%s\n' "$c"; printf '%b' "$2"; } > "$1/.env"; }   # in place (mode kept)
+aix_shape() {   # <name> <printf %b text replacing the GEMINI line> → "<ex-AI core unchanged yes|no>|<shape ok>|<identity>"
+  local D; D="$(aix_copy "$REC" "shape-$1")"; aix_regemini "$D" "$2"
+  printf '%s|%s|%s' "$([ "$(aix_run "$D" stage2a_env_core_ex_ai_sha)" = "$AIX_XAI_BASE" ] && echo yes || echo no)" "$(aix_run "$D" stage2a_ai_key_shape_ok)" "$(aix_id "$D")"
+}
+n=0
+while IFS='@' read -r label text want; do
+  [ -n "$label" ] || continue
+  n=$((n + 1)); check "[AI-EXCL] AI line shape with the field: $label → ex-AI core unchanged | well-formed | identity" "$(aix_shape "$n" "$text")" "$want"
+done <<'TABLE'
+GEMINI value of letters, digits, _ and -@GEMINI_API_KEY=AIza-Sy_09xyz\n@yes|true|true
+GEMINI empty + ANTHROPIC sk-ant style value@GEMINI_API_KEY=\nANTHROPIC_API_KEY=sk-ant-api03-AbC_d-9\n@yes|true|true
+double-quoted value@GEMINI_API_KEY="SENTINELgemini55aa"\n@yes|false|false
+single-quoted value@GEMINI_API_KEY='SENTINELgemini55aa'\n@yes|false|false
+unterminated quote (would swallow the following lines; the core bytes are unchanged)@GEMINI_API_KEY="SENTINELgemini55aa\n@yes|false|false
+multi-line quoted value@GEMINI_API_KEY="SENTINELgemini55aa\nSENTINELcontinued"\n@no|false|false
+space inside the value@GEMINI_API_KEY=SENTINEL gemini55aa\n@yes|false|false
+tab inside the value@GEMINI_API_KEY=SENTINEL\tgemini55aa\n@yes|false|false
+trailing space@GEMINI_API_KEY=SENTINELgemini55aa \n@yes|false|false
+CR inside the value@GEMINI_API_KEY=SENTINEL\rgemini55aa\n@yes|false|false
+CR before the newline (CRLF line)@GEMINI_API_KEY=SENTINELgemini55aa\r\n@yes|false|false
+shell metacharacters@ANTHROPIC_API_KEY=sk-$(SENTINEL)\nGEMINI_API_KEY=\n@yes|false|false
+backslash continuation@GEMINI_API_KEY=SENTINELgemini55aa\\\n@yes|false|false
+TABLE
+D="$(aix_new legacy-quoted)"; aix_regemini "$D" 'GEMINI_API_KEY="SENTINELgemini55aa"\n'; aix_record "$D"
+check "[AI-EXCL] the shape applies to the ex-AI form only: a record WITHOUT the field over a file with a quoted AI value keeps the be4fbc16 identity (true = reference)" "$(aix_id "$D")|$(aix_ref "$D")" "true|true"
 
 # ---- 4. every env condition that relies on the core identity bounds both AI key lines to 0 / 1 (a missing or malformed count fails) ----
 AIX_ENVF="lock_absent=true
@@ -3630,6 +3662,12 @@ aix_s_dupanthropic() { printf 'ANTHROPIC_API_KEY=SENTINELanthropic66bb\nANTHROPI
 aix_s_nonewline() { local c; c="$(cat "$1/$AIR")"; printf '%s' "$c" > "$1/$AIR"; }
 aix_s_twocores() { local l; l="$(grep '^core_sha256_16=' "$1/$AIR")"; printf '%s\n' "$l" >> "$1/$AIR"; }
 aix_s_badcore() { sed -i 's/^core_sha256_16=.*/core_sha256_16=NOTHEX/' "$1/$AIR"; }
+# malformed AI lines, recorded over (the legacy core equals the record, so only the shape can refuse)
+aix_s_quoted() { aix_regemini "$1" 'GEMINI_API_KEY="SENTINELgemini55aa"\n'; aix_record "$1"; }
+aix_s_unterminated() { aix_regemini "$1" 'GEMINI_API_KEY="SENTINELgemini55aa\n'; aix_record "$1"; }
+aix_s_multiline() { aix_regemini "$1" 'GEMINI_API_KEY="SENTINELgemini55aa\nSENTINELcontinued"\n'; aix_record "$1"; }
+aix_s_space() { aix_regemini "$1" 'GEMINI_API_KEY=SENTINEL gemini55aa\n'; aix_record "$1"; }
+aix_s_cr() { aix_regemini "$1" 'GEMINI_API_KEY=SENTINEL\rgemini55aa\n'; aix_record "$1"; }
 n=0
 while IFS='@' read -r label setup frag lock; do
   [ -n "$label" ] || continue
@@ -3650,15 +3688,41 @@ ANTHROPIC_API_KEY occurs twice@aix_s_dupanthropic@an AI key name occurs more tha
 the record does not end with a newline@aix_s_nonewline@does not end with a newline@absent
 the record holds two core lines@aix_s_twocores@exactly one well-formed core_sha256_16@absent
 the record core is malformed@aix_s_badcore@exactly one well-formed core_sha256_16@absent
+a double-quoted AI value@aix_s_quoted@an AI key line is not NAME=<letters, digits, _ or ->@absent
+an unterminated quoted AI value@aix_s_unterminated@an AI key line is not NAME=<letters, digits, _ or ->@absent
+a multi-line quoted AI value@aix_s_multiline@an AI key line is not NAME=<letters, digits, _ or ->@absent
+a space inside the AI value@aix_s_space@an AI key line is not NAME=<letters, digits, _ or ->@absent
+a CR inside the AI value@aix_s_cr@an AI key line is not NAME=<letters, digits, _ or ->@absent
 TABLE
 D="$(aix_copy "$REC" "twice")"; RB2="$(aix_sha "$D/$AIR")"; OUT="$(aix_phase "$D")"
 check "[AI-EXCL] a second run after a successful record refuses and leaves the extended record byte-identical" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -c 'already carries the AI key exclusion')|$(aix_sha "$D/$AIR" | grep -cx "$RB2")" "rc=1|1|1"
 
+# ---- 5b. the record mode's failure handling (test-only fault injection through AIX_HOOK, evaluated after the real code) ----
+aix_lock() { [ -e "$1/.b25-stage2a-activation.lock" ] && echo held || echo released; }
+aix_bak() { find "$1" -maxdepth 1 -name "$AIR.bak.*" | head -1; }
+D="$(aix_new race)"; RB="$(aix_sha "$D/$AIR")"
+OUT="$(AIX_HOOK='date() { if [ -e "$STATE_DIR/.aix-date-1" ]; then printf "RACE_LINE=1\n" >> "$ENV_FILE"; else : > "$STATE_DIR/.aix-date-1"; fi; command date "$@"; }' aix_phase "$D")"
+check "[AI-EXCL] race: the env file changes AFTER the core comparison (injected at the record timestamp — the second date call; the first is the lock's) → the digest re-check before the rename refuses; record byte-identical; no temporary / copy file; lock released (the injected line is the only env change)" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -c 'the env file changed while the record was being prepared')|$(printf '%s\n' "$OUT" | grep -c 'B25_STAGE2A_AI_EXCLUSION_RECORDED' || true)|$(aix_sha "$D/$AIR" | grep -cx "$RB")|$(aix_tmp_left "$D")|$(aix_lock "$D")|$(grep -c '^RACE_LINE=1$' "$D/.env")" "rc=1|1|0|1|0|released|1"
+D="$(aix_new chmodfail)"; RB="$(aix_sha "$D/$AIR")"; EB="$(aix_sha "$D/.env")"
+OUT="$(AIX_HOOK='chmod() { case "${2:-}" in *.b25-stage2a-env-record.*) return 1 ;; esac; command chmod "$@"; }' aix_phase "$D")"
+check "[AI-EXCL] chmod 600 on the temporary record fails → refused with its own reason; record + env byte-identical; the temporary file removed by the EXIT trap; lock released" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -c 'could not set mode 600 on the temporary record')|$(printf '%s\n' "$OUT" | grep -c 'B25_STAGE2A_AI_EXCLUSION_RECORDED' || true)|$(aix_sha "$D/$AIR" | grep -cx "$RB")|$(aix_sha "$D/.env" | grep -cx "$EB")|$(aix_tmp_left "$D")|$(aix_lock "$D")" "rc=1|1|0|1|1|0|released"
+D="$(aix_new readback)"; RB="$(aix_sha "$D/$AIR")"; EB="$(aix_sha "$D/.env")"
+OUT="$(AIX_HOOK='stage2a_record_core_ex_ai() { echo 0000000000000000; }' aix_phase "$D")"
+check "[AI-EXCL] the read-back fails after the rename → the previous record is RESTORED byte for byte from the pre-write copy; refused; the mismatch reported; no temporary / copy file left; env untouched; lock released" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -c 'the previous record was RESTORED byte for byte')|$(printf '%s\n' "$OUT" | grep -c 'ex-AI=MISMATCH')|$(printf '%s\n' "$OUT" | grep -c 'B25_STAGE2A_AI_EXCLUSION_RECORDED' || true)|$(aix_sha "$D/$AIR" | grep -cx "$RB")|$(aix_sha "$D/.env" | grep -cx "$EB")|$(aix_tmp_left "$D")|$(aix_lock "$D")" "rc=1|1|1|0|1|1|0|released"
+D="$(aix_new restorefail)"; RB="$(aix_sha "$D/$AIR")"
+OUT="$(AIX_HOOK='stage2a_record_core_ex_ai() { echo 0000000000000000; }; mv() { case "${2:-}" in *.bak.*) return 1 ;; esac; command mv "$@"; }' aix_phase "$D")"
+check "[AI-EXCL] the read-back fails AND the restoring rename fails → operator message; the pre-write copy is KEPT (exactly one copy, byte-identical to the old record); no temporary record left; refused" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -c 'restoring the previous record failed')|$(printf '%s\n' "$OUT" | grep -c 'B25_STAGE2A_AI_EXCLUSION_RECORDED' || true)|$(aix_tmp_left "$D")|$(aix_sha "$(aix_bak "$D")" | grep -cx "$RB")|$(aix_lock "$D")" "rc=1|1|0|1|1|released"
+D="$(aix_new pin-match)"; printf '%s\n' "$S2A_DEPLOY_NEXT_SHA" > "$D/current-deploy.sha"; OUT="$(aix_phase "$D")"
+D2="$(aix_new pin-garbage)"; printf 'SENTINELnot-a-sha\n' > "$D2/current-deploy.sha"; OUT2="$(aix_phase "$D2")"
+check "[AI-EXCL] the hosted commit is reported, never a gate: current-deploy.sha = the deploy verifier's pinned next commit → match; a non-sha file → printed as none (its content never echoed); both succeed" "$(printf '%s\n' "$OUT" | head -1)|$(printf '%s\n' "$OUT" | grep -c "current_deploy_sha=$S2A_DEPLOY_NEXT_SHA; deploy verifier pinned next commit=$S2A_DEPLOY_NEXT_SHA; match (reported only; not a gate)")|$(printf '%s\n' "$OUT2" | head -1)|$(printf '%s\n' "$OUT2" | grep -c 'current_deploy_sha=none; ')|$(printf '%s\n' "$OUT2" | grep -c 'not-a-sha' || true)" "rc=0|1|rc=0|1|0"
+
 # ---- 6. the record mode never prints, captures or writes the env file ----
-check "[AI-EXCL] across every record-mode run above (15 runs: 1 success, 13 refusals, 1 repeat — all collected) no env value, line or sentinel was printed (database password, session secret, AI base URL, GEMINI / ANTHROPIC values, the 64-character key, any line of the env file)" "$(grep -c '^== A\. guards' "$AIX/all-output.txt")|$(grep -cE 'SENTINEL|sentinel-ai-base|postgres://|'"$AIX_KEY" "$AIX/all-output.txt" || true)|$(grep -v '^#' "$AIX/base.env" | grep -cxF -f - "$AIX/all-output.txt" || true)" "15|0|0"
+check "[AI-EXCL] across every record-mode run above (26 runs: 3 successes, 18 refusals, 1 repeat, 4 injected faults — all collected) no env value, line or sentinel was printed (database password, session secret, AI base URL, GEMINI / ANTHROPIC values, the 64-character key, any line of the env file)" "$(grep -c '^== A\. guards' "$AIX/all-output.txt")|$(grep -cE 'SENTINEL|sentinel-ai-base|postgres://|'"$AIX_KEY" "$AIX/all-output.txt" || true)|$(grep -v '^#' "$AIX/base.env" | grep -cxF -f - "$AIX/all-output.txt" || true)" "26|0|0"
 AIB="$(body phase_stage2a_env_record_ai_exclusion)"
-check "[AI-EXCL] the record phase (static): reads the env file only through the counting / digest readers, stat and sha256sum; never cats / heads / tails / seds / awks / copies / sources it; never redirects or moves anything onto it; no database, container, purge, env rendering, recreate or argument" "$(printf '%s\n' "$AIB" | grep -cE '(cat|less|head|tail|sed|awk|cp|tee|source)[^|]*"\$ENV_FILE"' || true)|$(printf '%s\n' "$AIB" | grep -cE '> *"?\$ENV_FILE|mv [^|]*"\$ENV_FILE"' || true)|$(printf '%s\n' "$AIB" | grep -cE '(^|[^a-z_])qw? |purge_rows_sql|stage2a_env_apply|stage2a_env_render|stage2a_recreate_api|compose |docker |ARG[123]|inputs\.' || true)|$(printf '%s\n' "$AIB" | grep -oE 'sha256sum "\$ENV_FILE"|stat -c %a "\$ENV_FILE"' | sort | uniq -c | awk '{ printf "%s:%s ", $1, $2 }')" "0|0|0|2:sha256sum 1:stat "
-check "[AI-EXCL] every grep on the AI key names in the streamed script is a count or an exclusion (never a capture); the record mode is referenced only by its definition and the dispatch" "$(grep -F 'grep ' "$APPLY" | grep -E 'STAGE2A_AI_KEY_RE|"\^\$1="' | grep -vcE 'grep -(c|cE|vE|v) ' || true)|$(grep -F 'grep ' "$APPLY" | grep -cE 'STAGE2A_AI_KEY_RE|"\^\$1="')|$(grep -c 'phase_stage2a_env_record_ai_exclusion' "$APPLY")|$(grep -cxF '  stage2a-env-record-ai-exclusion) phase_stage2a_env_record_ai_exclusion ;;' "$APPLY")" "0|2|2|1"
+check "[AI-EXCL] the record phase (static): reads the env file only through the counting / digest readers, stat and sha256sum; never cats / heads / tails / seds / awks / copies / sources it; never redirects or moves anything onto it; no database, container, purge, env rendering, recreate or argument" "$(printf '%s\n' "$AIB" | grep -cE '(cat|less|head|tail|sed|awk|cp|tee|source)[^|]*"\$ENV_FILE"' || true)|$(printf '%s\n' "$AIB" | grep -cE '> *"?\$ENV_FILE|mv [^|]*"\$ENV_FILE"' || true)|$(printf '%s\n' "$AIB" | grep -cE '(^|[^a-z_])qw? |purge_rows_sql|stage2a_env_apply|stage2a_env_render|stage2a_recreate_api|compose |docker |ARG[123]|inputs\.' || true)|$(printf '%s\n' "$AIB" | grep -oE 'sha256sum "\$ENV_FILE"|stat -c %a "\$ENV_FILE"' | sort | uniq -c | awk '{ printf "%s:%s ", $1, $2 }')" "0|0|0|3:sha256sum 1:stat "
+check "[AI-EXCL] every grep on the AI key names in the streamed script is a count or an exclusion (never a capture); the record mode is referenced only by its definition and the dispatch" "$(grep -F 'grep ' "$APPLY" | grep -E 'STAGE2A_AI_KEY_RE|"\^\$1="' | grep -vcE 'grep -(c|cE|cUE|vE|v) ' || true)|$(grep -F 'grep ' "$APPLY" | grep -cE 'STAGE2A_AI_KEY_RE|"\^\$1="')|$(grep -c 'phase_stage2a_env_record_ai_exclusion' "$APPLY")|$(grep -cxF '  stage2a-env-record-ai-exclusion) phase_stage2a_env_record_ai_exclusion ;;' "$APPLY")" "0|3|2|1"
+AIBN() { printf '%s\n' "$AIB" | grep -nF -- "$1" | head -1 | cut -d: -f1; }
+check "[AI-EXCL] the record phase (static order): the full env digest is taken BEFORE the core comparison and re-checked after the pre-write copy and BEFORE the rename; the shape refusal precedes any write; chmod 600 on the temporary record is guarded; the temporary record is synced before the rename; the EXIT trap covers the lock, the temporary record and the copy; the restore branch renames the copy back" "$([ "$(AIBN 'e0="$(sha256sum "$ENV_FILE"')" -lt "$(AIBN 'cur="$(stage2a_env_core_sha)"')" ] && echo e0-first)|$([ "$(AIBN 'S2A_AIX_BAK="$(umask 077; mktemp')" -lt "$(AIBN '[ "$e1" = "$e0" ] || fail')" ] && [ "$(AIBN '[ "$e1" = "$e0" ] || fail')" -lt "$(AIBN 'mv -f "$S2A_AIX_TMP" "$STAGE2A_ENV_RECORD"')" ] && echo recheck-before-rename)|$([ "$(AIBN '[ "$(stage2a_ai_key_shape_ok)" = "true" ] || fail')" -lt "$(AIBN 'S2A_AIX_TMP="$(umask 077; mktemp')" ] && echo shape-before-write)|$(printf '%s\n' "$AIB" | grep -cF 'chmod 600 "$S2A_AIX_TMP" || fail')|$([ "$(AIBN 'sync "$S2A_AIX_TMP"')" -lt "$(AIBN 'mv -f "$S2A_AIX_TMP" "$STAGE2A_ENV_RECORD"')" ] && echo synced)|$(printf '%s\n' "$AIB" | grep -cF "trap 'rm -f \"\$STAGE2A_LOCK_FILE\" \${S2A_AIX_TMP:+\"\$S2A_AIX_TMP\"} \${S2A_AIX_BAK:+\"\$S2A_AIX_BAK\"}' EXIT")|$(printf '%s\n' "$AIB" | grep -cF 'elif mv -f "$S2A_AIX_BAK" "$STAGE2A_ENV_RECORD"; then')" "e0-first|recheck-before-rename|shape-before-write|1|synced|1|1"
 
 # ---- 7. workflow: the mode is a guarded MUTATION mode (behavioural run of the real validation step + static wiring) ----
 VBODY="$(awk '/- name: Validate inputs/{g=1} g&&/^        run: \|$/{on=1;next} on&&/^      - name:/{exit} on{print}' "$WF" | sed 's/^          //')"
@@ -3679,14 +3743,24 @@ check "[AI-EXCL] workflow SSH step: exactly one, under the shared coordinator (l
 # ---- 8. the hosted branch guard's AI block (extracted from the workflow) over the scripts and tampered copies ----
 AG_DIR="$AIX/ag"; AG_BODY="$AIX/ai-guard.sh"
 awk '/- name: Guard — branch content/{g=1} g&&/^        run: \|$/{on=1;next} on&&/^      - name:/{exit} on{print}' "$WF" | sed 's/^          //' | awk '/^# AI provider key exclusion:/{on=1} on{print} on&&/the AI key exclusion record mode writes, prints or captures the env file/{exit}' > "$AG_BODY"
-ag_reset() { rm -rf "$AG_DIR"; mkdir -p "$AG_DIR/.github/scripts"; cp "$HERE/b25-stage1-apply-lib.sh" "$HERE/b25-stage1-apply.sh" "$AG_DIR/.github/scripts/"; }
+ag_reset() { rm -rf "$AG_DIR"; mkdir -p "$AG_DIR/.github/scripts"; cp "$HERE/b25-stage1-purge-lib.sh" "$HERE/b25-stage1-apply-lib.sh" "$HERE/b25-stage1-apply.sh" "$AG_DIR/.github/scripts/"; }
 ag_tamper() { local f="$AG_DIR/.github/scripts/$1" s; s="$(cat "$f")"; [[ "$s" == *"$2"* ]] || { echo "TAMPER-TARGET-ABSENT"; return 0; }; printf '%s\n' "${s/"$2"/"$3"}" > "$f"; }
+ag_append() { printf '%s\n' "$2" >> "$AG_DIR/.github/scripts/$1"; }
 ag_run() { local out; if out="$(cd "$AG_DIR" && bash -euo pipefail "$AG_BODY" 2>&1)"; then echo pass; else printf '%s' "$out" | tail -1; fi; }
-AG_I="the AI key exclusion tooling is incomplete"; AG_ID="the env core identity lost its record / strict comparison or its ex-AI form"; AG_B="an env condition relying on the core identity does not bound the AI key lines"; AG_W="the AI key exclusion record mode writes, prints or captures the env file, touches the database or a container, or reads an input"
-check "[AI-EXCL] the guard's AI block is the extracted 8-line block (4 comment + 4 requirement lines) and passes on this commit's scripts" "$(grep -c '' "$AG_BODY")|$(ag_reset; ag_run)" "8|pass"
+AG_I="the AI key exclusion tooling is incomplete"; AG_U="the AI key patterns are not assigned exactly once (readonly) across the streamed scripts"; AG_D="an AI key reader is defined more than once (or not at all): "; AG_P="a pinned AI key reader body changed (stage2a_env_core_ex_ai_sha / stage2a_ai_key_lines / stage2a_ai_key_shape_ok)"; AG_ID="the env core identity lost its record / strict comparison, its ex-AI form or the AI line shape requirement"; AG_B="an env condition relying on the core identity does not bound the AI key lines"; AG_R="the AI key exclusion record mode lost its shape refusal, its env re-check before the rename, its guarded temporary file or its restore"; AG_W="the AI key exclusion record mode writes, prints or captures the env file, touches the database or a container, or reads an input"
+AG_MARK='  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'
+check "[AI-EXCL] the guard's AI block is the extracted 15-line block (7 comment + 8 requirement lines) and passes on this commit's scripts" "$(grep -c '' "$AG_BODY")|$(grep -vc '^#' "$AG_BODY")|$(ag_reset; ag_run)" "15|8|pass"
 check "[AI-EXCL] the guard's AI block fails on: a widened AI pattern (OPENAI_API_KEY added); the dispatch removed; the ex-AI comparison made independent of the record core; the legacy record comparison removed; the strict Stage 1 identity removed; the bound dropped from the deploy condition; the bound dropped from one residue condition; the record phase writing the env file; printing it; copying it; reading ARG1; recreating through compose" "$(ag_reset; ag_tamper b25-stage1-apply.sh "STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='" "STAGE2A_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY)='"; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  stage2a-env-record-ai-exclusion) phase_stage2a_env_record_ai_exclusion ;;' ''; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'if [ -n "$rec" ] && [ -n "$xrec" ]; then' 'if [ -n "$xrec" ]; then'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'elif [ -n "$rec" ]; then cur="$(stage2a_env_core_sha)"; [ "$cur" = "$rec" ] && echo true || echo false' 'elif [ -n "$rec" ]; then echo true'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'else [ "$(stage2a_env_strict_sha)" = "$ENV_SHA_PREFIX" ] && echo true || echo false; fi' 'else echo true; fi'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply-lib.sh 'is_true env_core_identity_ok && [[ "$(g ai_gemini_key_lines)" =~ ^[01]$ ]] && [[ "$(g ai_anthropic_key_lines)" =~ ^[01]$ ]] && ok=0
   cond "VPS env file: managed lines = the fixed activation set, exactly one key line, mode 600, core identity unchanged' 'is_true env_core_identity_ok && ok=0
-  cond "VPS env file: managed lines = the fixed activation set, exactly one key line, mode 600, core identity unchanged'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply-lib.sh 'is_true env_file_managed_ok && [[ "$(g ai_gemini_key_lines)" =~ ^[01]$ ]] && [[ "$(g ai_anthropic_key_lines)" =~ ^[01]$ ]] && ok=0' 'is_true env_file_managed_ok && ok=0'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  printf x > "$ENV_FILE"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  cat "$ENV_FILE"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  cp "$ENV_FILE" /tmp/x; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  echo "$ARG1"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"' '  compose up -d api; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)" "$AG_I|$AG_I|$AG_ID|$AG_ID|$AG_ID|$AG_B|$AG_B|$AG_W|$AG_W|$AG_W|$AG_W|$AG_W"
+  cond "VPS env file: managed lines = the fixed activation set, exactly one key line, mode 600, core identity unchanged'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply-lib.sh 'is_true env_file_managed_ok && [[ "$(g ai_gemini_key_lines)" =~ ^[01]$ ]] && [[ "$(g ai_anthropic_key_lines)" =~ ^[01]$ ]] && ok=0' 'is_true env_file_managed_ok && ok=0'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh "$AG_MARK" '  printf x > "$ENV_FILE"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh "$AG_MARK" '  cat "$ENV_FILE"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh "$AG_MARK" '  cp "$ENV_FILE" /tmp/x; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh "$AG_MARK" '  echo "$ARG1"; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh "$AG_MARK" '  compose up -d api; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)" "$AG_I|$AG_I|$AG_ID|$AG_ID|$AG_ID|$AG_B|$AG_B|$AG_W|$AG_W|$AG_W|$AG_W|$AG_W"
+check "[AI-EXCL] the guard's uniqueness: fails when the pattern loses readonly; a second assignment of the pattern (in the library) or of the line shape (in the purge library); a local shadow of the pattern; an unset of the line shape; the line shape widened to accept quotes" "$(ag_reset; ag_tamper b25-stage1-apply.sh "readonly STAGE2A_AI_KEY_RE='" "STAGE2A_AI_KEY_RE='"; ag_run)|$(ag_reset; ag_append b25-stage1-apply-lib.sh "STAGE2A_AI_KEY_RE='^X='"; ag_run)|$(ag_reset; ag_append b25-stage1-purge-lib.sh 'STAGE2A_AI_KEY_LINE_SHAPE=.'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  local rec cur xrec; rec=' '  local rec cur xrec STAGE2A_AI_KEY_RE; rec='; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh "$AG_MARK" '  unset STAGE2A_AI_KEY_LINE_SHAPE; echo "B25_STAGE2A_AI_EXCLUSION_RECORDED=TRUE"'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '=[A-Za-z0-9_-]*$'"'" '=[A-Za-z0-9_"-]*$'"'"; ag_run)" "$AG_I|$AG_U|$AG_U|$AG_U|$AG_U|$AG_I"
+check "[AI-EXCL] the guard's definitions and pinned bodies: fails on a second definition of stage2a_ai_key_lines (later in the script) or of stage2a_env_core_ex_ai_sha (in the library); on a changed body of stage2a_env_core_ex_ai_sha (one more line excluded), of stage2a_ai_key_lines (a constant count) and of stage2a_ai_key_shape_ok (the equality dropped); on the identity's shape requirement removed" "$(ag_reset; ag_tamper b25-stage1-apply.sh 'case "$PHASE" in' 'stage2a_ai_key_lines() { echo 1; }
+case "$PHASE" in'; ag_run)|$(ag_reset; ag_append b25-stage1-apply-lib.sh 'stage2a_env_core_ex_ai_sha() { echo 0000000000000000; }'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '|$STAGE2A_AI_KEY_RE" "$ENV_FILE" | sha256sum' '|$STAGE2A_AI_KEY_RE|^SESSION_SECRET=" "$ENV_FILE" | sha256sum'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'grep -c "^$1=" "$ENV_FILE" || true ;;' 'echo 1 ;;'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '[[ "$all" =~ ^[0-9]+$ ]] && [ "$all" = "$wf" ] && echo true' '[[ "$all" =~ ^[0-9]+$ ]] && echo true'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '[ "$cur" = "$xrec" ] && [ "$(stage2a_ai_key_shape_ok)" = true ] && echo true' '[ "$cur" = "$xrec" ] && echo true'; ag_run)" "${AG_D}stage2a_ai_key_lines|${AG_D}stage2a_env_core_ex_ai_sha|$AG_P|$AG_P|$AG_P|$AG_ID"
+check "[AI-EXCL] the guard's record-mode requirements: fails when the shape refusal, the env re-check before the rename, the guarded chmod of the temporary record, the trap over the temporary record / copy or the restore is removed, or when the env digest is taken only after the core comparison" "$(ag_reset; ag_tamper b25-stage1-apply.sh '[ "$(stage2a_ai_key_shape_ok)" = "true" ] || fail' 'true || fail'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '[ "$e1" = "$e0" ] || fail' 'true || fail'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'chmod 600 "$S2A_AIX_TMP" || fail' 'chmod 600 "$S2A_AIX_TMP" || echo'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh ' ${S2A_AIX_TMP:+"$S2A_AIX_TMP"} ${S2A_AIX_BAK:+"$S2A_AIX_BAK"}' ''; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh 'elif mv -f "$S2A_AIX_BAK" "$STAGE2A_ENV_RECORD"; then' 'elif false; then'; ag_run)|$(ag_reset; ag_tamper b25-stage1-apply.sh '  e0="$(sha256sum "$ENV_FILE" | cut -c1-64)" || true
+  [[ "$e0" =~ ^[0-9a-f]{64}$ ]] || fail "stage2a-env-record-ai-exclusion: the env file could not be digested — nothing changed"
+  cur="$(stage2a_env_core_sha)" || true' '  cur="$(stage2a_env_core_sha)" || true
+  e0="$(sha256sum "$ENV_FILE" | cut -c1-64)" || true
+  [[ "$e0" =~ ^[0-9a-f]{64}$ ]] || fail "stage2a-env-record-ai-exclusion: the env file could not be digested — nothing changed"'; ag_run)" "$AG_R|$AG_R|$AG_R|$AG_R|$AG_R|$AG_R"
 rm -rf "$AIX"
 
 echo; echo "cleanup tests: $pass passed, $failn failed"
