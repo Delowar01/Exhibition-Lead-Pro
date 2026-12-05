@@ -177,6 +177,15 @@ stage2b_eligibility() {
   is_num() { [[ "$(g "$1")" =~ ^[0-9]+$ ]]; }
   is_hex32() { [[ "$(g "$1")" =~ ^[0-9a-f]{32}$ ]]; }
   cond() { n=$((n + 1)); if [ "$2" = "0" ]; then echo "stage2b $n: $1 — OK ($3)"; else echo "stage2b $n: $1 — FAIL ($3)"; failed=$((failed + 1)); fi; }
+  # the env core of condition 3 (AI provider key compatibility, owner 5 Dec 2026): the former rule (env_core_identity_ok)
+  # unchanged and sufficient; otherwise ONLY the recorded ex-AI identity, and only when at least one AI key line is present,
+  # at most one per name, every AI key line well-formed and the activation record carries the AI exclusion. Missing or
+  # malformed AI facts never accept anything (no key present → exactly the former rule).
+  env_core_ok() {
+    is_true env_core_identity_ok && return 0
+    local gl al; gl="$(g env_ai_gemini_key_lines)"; al="$(g env_ai_anthropic_key_lines)"
+    [[ "$gl" =~ ^[01]$ ]] && [[ "$al" =~ ^[01]$ ]] && [ $((gl + al)) -ge 1 ] && is_true env_ai_exclusion_recorded && is_true env_ai_key_shape_ok && is_true env_core_ex_ai_identity_ok
+  }
   local ok N M L U D F
   case "$FORM" in preflight|dryrun|copy|postverify) ;; *) echo "B25_STAGE2B_CONDITIONS_FAILED=1"; echo "B25_STAGE2B_FORM=UNKNOWN"; echo "B25_STAGE2B_PREFLIGHT_READY=FALSE"; echo "B25_STAGE2B_DRY_RUN_REPORTED=FALSE"; echo "B25_STAGE2B_COPY_VERIFIED=FALSE"; echo "B25_STAGE2B_POSTVERIFY_READY=FALSE"; return 0 ;; esac
   N="$(g s2b_native)"; M="$(g s2b_migrated)"; L="$(g s2b_legacy_source)"; U="$(g census_unregistered)"; D="$(g s2b_duplicates)"; F="$(g s2b_failed)"
@@ -198,8 +207,8 @@ stage2b_eligibility() {
   cond "api / web / postgres healthy; readiness ok / database ok / storage ok (proxy and inside the container)" $ok "api=$(g api_running)/$(g api_health) web=$(g web_health) postgres=$(g pg_health) readyz=$(g readyz_status)/$(g readyz_database)/$(g readyz_storage)/$(g readyz_inside)"
   # 3 the five locked variables (fs primary, root, key, fallback, mirror) + legacy delete off + encryption configured
   ok=1; is_eq banner_driver fs && is_true banner_root_set && is_true banner_key_set && is_eq banner_fallback true && is_eq banner_mirror gcs && is_true init_record_found && is_eq init_driver fs && is_eq init_fallback true && is_eq init_mirror true && is_eq init_legacy_delete false && is_eq init_encryption configured \
-    && is_true env_driver_is_fs && is_true env_root_is_locked && is_true env_fallback_is_true && is_true env_mirror_is_gcs && is_true env_legacy_delete_off && is_true env_key_set && is_true env_file_managed_ok && is_eq env_file_key_lines 1 && is_eq env_mode 600 && is_true env_core_identity_ok && ok=0
-  cond "the Stage 2A activation set is unchanged: driver fs, root locked, key present (never printed), legacy fallback true, mirror gcs, legacy delete false, encryption configured — banner, startup record, container env and VPS env file agree" $ok "banner=$(g banner_driver)/$(g banner_root_set)/$(g banner_key_set)/$(g banner_fallback)/$(g banner_mirror) init=$(g init_record_found)/$(g init_driver)/$(g init_fallback)/$(g init_mirror)/$(g init_legacy_delete)/$(g init_encryption) env=$(g env_driver_is_fs)/$(g env_root_is_locked)/$(g env_fallback_is_true)/$(g env_mirror_is_gcs)/$(g env_legacy_delete_off)/$(g env_key_set) file=$(g env_file_managed_ok)/$(g env_file_key_lines)/$(g env_mode)/$(g env_core_identity_ok)"
+    && is_true env_driver_is_fs && is_true env_root_is_locked && is_true env_fallback_is_true && is_true env_mirror_is_gcs && is_true env_legacy_delete_off && is_true env_key_set && is_true env_file_managed_ok && is_eq env_file_key_lines 1 && is_eq env_mode 600 && env_core_ok && ok=0
+  cond "the Stage 2A activation set is unchanged: driver fs, root locked, key present (never printed), legacy fallback true, mirror gcs, legacy delete false, encryption configured — banner, startup record, container env and VPS env file agree" $ok "banner=$(g banner_driver)/$(g banner_root_set)/$(g banner_key_set)/$(g banner_fallback)/$(g banner_mirror) init=$(g init_record_found)/$(g init_driver)/$(g init_fallback)/$(g init_mirror)/$(g init_legacy_delete)/$(g init_encryption) env=$(g env_driver_is_fs)/$(g env_root_is_locked)/$(g env_fallback_is_true)/$(g env_mirror_is_gcs)/$(g env_legacy_delete_off)/$(g env_key_set) file=$(g env_file_managed_ok)/$(g env_file_key_lines)/$(g env_mode)/$(g env_core_identity_ok) ai=$(g env_ai_gemini_key_lines)/$(g env_ai_anthropic_key_lines)/$(g env_ai_key_shape_ok)/$(g env_ai_exclusion_recorded)/$(g env_core_ex_ai_identity_ok)"
   # 4 schema + jobs + counters
   ok=1; is_eq schema_fingerprint "$S2B_BASE_SCHEMA_FINGERPRINT" && is_zero storage_jobs_active && is_zero dead_jobs_total && is_zero log_mirror_failures && is_zero log_integrity_failures && is_zero log_init_failures && is_eq init_records_current 1 && is_zero log_refusals && ok=0
   cond "schema fingerprint $S2B_BASE_SCHEMA_FINGERPRINT; no active storage job, no dead job; mirror / integrity / initialization failures 0; storage initialized once; no start refusal" $ok "fingerprint=$(g schema_fingerprint) storage_jobs=$(g storage_jobs_active) dead_jobs=$(g dead_jobs_total) mirror_failures=$(g log_mirror_failures) integrity_failures=$(g log_integrity_failures) init_failures=$(g log_init_failures) init_records=$(g init_records_current) refusals=$(g log_refusals)"

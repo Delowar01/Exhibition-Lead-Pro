@@ -219,6 +219,32 @@ stage2b_output_leaks() {   # <text> → number of lines carrying a storage path,
   printf '%s\n' "$1" | grep -cE '/data/objects|gs://|tenants/[0-9]+/|OBJECT_STORAGE_ENCRYPTION_KEY=|[0-9a-f]{64}|X-Goog-Signature|Signature=' || true
 }
 # ---- readers (counts, booleans, md5 digests only) ----
+# AI provider key compatibility (owner, 5 Dec 2026). The Stage 2A library streamed here (66807b5, unchanged) compares the
+# WHOLE env core, so a GEMINI_API_KEY / ANTHROPIC_API_KEY line makes env_core_identity_ok false and every Stage 2B form fail
+# closed. These facts let condition 3 accept the env file WITHOUT those two lines — only when the activation record carries
+# the AI exclusion. The definitions are the Stage 2A AI-exclusion correction's (b01ab2a: STAGE2A_AI_KEY_RE,
+# STAGE2A_AI_KEY_LINE_SHAPE, stage2a_env_core_ex_ai_sha, stage2a_record_core_ex_ai, stage2a_ai_key_shape_ok), read here under
+# Stage 2B names; no Stage 2A function is redefined. The record field core_ex_ai_sha256_16 is written ONLY by that
+# correction's guarded mode: this branch never writes the record or the env file. Key values are never read (grep -c / -v).
+readonly S2B_AI_KEY_RE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)='
+readonly S2B_AI_KEY_LINE_SHAPE='^(GEMINI_API_KEY|ANTHROPIC_API_KEY)=[A-Za-z0-9_-]*$'
+stage2b_env_ai_facts() {   # counts and booleans only: AI key lines per name, their shape, the record's AI exclusion, the ex-AI core identity
+  local gl al all wf rec xrec="" cur shape=false recorded=false exai=false
+  gl="$(grep -c '^GEMINI_API_KEY=' "$ENV_FILE" || true)"; al="$(grep -c '^ANTHROPIC_API_KEY=' "$ENV_FILE" || true)"
+  all="$(grep -cUE "$S2B_AI_KEY_RE" "$ENV_FILE" || true)"; wf="$(grep -cUE "$S2B_AI_KEY_LINE_SHAPE" "$ENV_FILE" || true)"
+  [[ "$all" =~ ^[0-9]+$ ]] && [ "$all" = "$wf" ] && shape=true
+  rec="$(stage2a_record_core)"
+  if [ -n "$rec" ] && [ -f "$STAGE2A_ENV_RECORD" ] && [ "$(grep -c '^core_ex_ai_sha256_16=' "$STAGE2A_ENV_RECORD" || true)" = "1" ]; then
+    xrec="$(sed -nE 's/^core_ex_ai_sha256_16=([0-9a-f]{16})$/\1/p' "$STAGE2A_ENV_RECORD" | head -1 || true)"
+  fi
+  [ -n "$xrec" ] && recorded=true
+  if [ "$recorded" = true ]; then
+    cur="$(grep -vE "$STAGE2A_MANAGED_RE|$STAGE2A_KEY_RE|$S2B_AI_KEY_RE" "$ENV_FILE" | sha256sum | cut -c1-16)"
+    [ "$cur" = "$xrec" ] && [ "$shape" = true ] && exai=true
+  fi
+  echo "env_ai_gemini_key_lines=$gl"; echo "env_ai_anthropic_key_lines=$al"; echo "env_ai_key_shape_ok=$shape"
+  echo "env_ai_exclusion_recorded=$recorded"; echo "env_core_ex_ai_identity_ok=$exai"
+}
 stage2b_lock_facts() {   # absent = no entry of any kind at the lock path; owned = this operation's own lock (never true in a read-only phase)
   local l; l="$(stage2b_lock_file)"
   echo "s2b_lock_absent=$([ ! -e "$l" ] && [ ! -L "$l" ] && echo true || echo false)"
@@ -286,6 +312,7 @@ stage2b_facts() {   # the complete read-only fact stream shared by every form
   mg="$(stage2a_env_managed_of activate < "$ENV_FILE" | sha256sum | cut -c1-64)"
   echo "env_file_managed_ok=$([ "$mg" = "$(stage2a_env_lines activate | sha256sum | cut -c1-64)" ] && echo true || echo false)"
   echo "env_file_key_lines=$(stage2a_key_lines)"
+  stage2b_env_ai_facts
   rf="$(stage2a_root_facts "$cid")"; printf '%s\n' "$rf"; echo "root_entries_allowed=$(stage2a_root_entries_allowed "$rf")"
   stage2a_exception_facts
   echo "refs_legacy_count=$(references_legacy "")"; echo "refs_ambiguous=$(references_ambiguous "")"
