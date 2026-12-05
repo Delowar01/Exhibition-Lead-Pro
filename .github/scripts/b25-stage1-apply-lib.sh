@@ -1467,6 +1467,16 @@ stage2a_tenant_post_eval() {   # [strict (default: the smoke's own post gate) | 
     read -r _d _u has_actor _c <<<"$spec"
     pre="$(v "pre_${t}_count")"; post="$(v "post_${t}_count")"
     [[ "$pre" =~ ^[0-9]+$ ]] && [[ "$post" =~ ^[0-9]+$ ]] || { bad "$t: counts unreadable"; continue; }
+    if [ "$MODE" = strict ]; then
+      # Row IDENTITIES (owner, 5 Dec 2026), before and in addition to the count rule below: every row id recorded at the
+      # snapshot (pre_<t>_ids_n / _md5) must still be present among the rows created before the snapshot instant
+      # (<t>_kept_ids_n / _md5). A missing id is a hard deletion WHATEVER the counts say — a concurrent creation in the same
+      # table no longer masks it. Missing or malformed identity facts, or a different id set, fail closed.
+      local pn pd kn kd; pn="$(v "pre_${t}_ids_n")"; pd="$(v "pre_${t}_ids_md5")"; kn="$(v "${t}_kept_ids_n")"; kd="$(v "${t}_kept_ids_md5")"
+      if ! [[ "$pn" =~ ^[0-9]+$ && "$kn" =~ ^[0-9]+$ && "$pd" =~ ^[0-9a-f]{32}$ && "$kd" =~ ^[0-9a-f]{32}$ ]]; then bad "$t: row identities missing or malformed (pre_${t}_ids_* / ${t}_kept_ids_*) — fail closed"; continue; fi
+      if [ "$kn" -lt "$pn" ]; then bad "$t: $((pn-kn)) pre-existing tenant row(s) hard-deleted during the smoke (identity check: $kn of the $pn row ids recorded at the snapshot are present; count $pre → $post)"; continue; fi
+      if [ "$kd" != "$pd" ]; then bad "$t: the ids of the pre-existing tenant rows changed during the smoke ($pn recorded, $kn present, different ids) — fail closed"; continue; fi
+    fi
     if [ "$post" -lt "$pre" ]; then
       if [ "$MODE" = strict ]; then bad "$t: $((pre-post)) tenant row(s) hard-deleted during the smoke (count $pre → $post)"; continue
       elif [ "$tenant_audit_since" -ge 1 ]; then say "$t: $((pre-post)) row(s) fewer than at the snapshot — attributed to the tenant's own audited activity since the snapshot (tenant audit rows since=$tenant_audit_since); not smoke-caused: allowed"; concurrent=$((concurrent+1)); continue

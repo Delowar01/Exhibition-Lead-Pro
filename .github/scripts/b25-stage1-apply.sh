@@ -3005,10 +3005,14 @@ stage2a_tenant_identity_facts() {   # the IDENTITY tier (strict) + the two sweep
   echo "id_brand_logo_set=$(q "select (brand_logo_key is not null) from companies where id = $T" | sed 's/^t$/true/; s/^f$/false/')"
 }
 stage2a_tenant_business_facts() {   # <prefix pre|post>: counts + highest id per BUSINESS table (soft-deleted rows stay counted; a count can only fall by a hard delete)
-  local P="$1" T="$S2A_TENANT_ID" t
+  local P="$1" T="$S2A_TENANT_ID" t n d
   for t in $S2A_BUSINESS_TABLES; do
     echo "${P}_${t}_count=$(q "select count(*) from $t where company_id = $T")"
     echo "${P}_${t}_max_id=$(q "select coalesce(max(id),0) from $t where company_id = $T")"
+    # Row IDENTITIES (owner, 5 Dec 2026): the number and the md5 of the sorted id list of the tenant's rows, read in ONE
+    # statement (consistent with each other). The ids never leave the host — only the count and the digest do.
+    read -r n d <<<"$(q "select count(*)||' '||md5(coalesce(string_agg(id::text, ',' order by id),'')) from $t where company_id = $T")"
+    echo "${P}_${t}_ids_n=$n"; echo "${P}_${t}_ids_md5=$d"
   done
 }
 stage2a_tenant_storage_facts() {   # <prefix pre|post>: the tenant's storage rows — count + row digest (Correction 5: live rows are protected, never required absent)
@@ -3017,11 +3021,15 @@ stage2a_tenant_storage_facts() {   # <prefix pre|post>: the tenant's storage row
   echo "${P}_storage_md5=$(q "select md5(coalesce(string_agg(id||'|'||kind||'|'||state||'|'||driver||'|'||coalesce(sha256,'')||'|'||coalesce(size_bytes::text,'')||'|'||coalesce(mirror_key,'')||'|'||coalesce(mirror_state,'')||'|'||coalesce(last_error,'')||'|'||coalesce(lease_token,'')||'|'||storage_key||'|'||updated_at::text, ',' order by id), '')) from storage_objects where company_id = $T")"
 }
 stage2a_tenant_window_facts() {   # <since ts> <disposable company csv or -1> <disposable user csv or -1>: movement + attribution in the window
-  local W="$1" C="$2" U="$3" T="$S2A_TENANT_ID" t spec del upd actor cc cw mw dw cbd cbt auto
+  local W="$1" C="$2" U="$3" T="$S2A_TENANT_ID" t spec del upd actor cc cw mw dw cbd cbt auto kn kd
   for t in $S2A_BUSINESS_TABLES; do
     spec="$(s2a_tbl_spec "$t")" || fail "unknown business table $t"
     read -r del upd actor cc <<<"$spec"
     cw="$(q "select count(*) from $t where company_id = $T and $cc >= '$W'")"
+    # The rows created BEFORE the snapshot instant that are present now: count + md5 of the sorted id list (one statement).
+    # The strict post gate compares them with the snapshot's pre_<table>_ids_* — a missing id is a hard deletion whatever
+    # the counts say. (A row created between the snapshot instant and the snapshot's reading makes the sets differ: fail closed.)
+    read -r kn kd <<<"$(q "select count(*)||' '||md5(coalesce(string_agg(id::text, ',' order by id),'')) from $t where company_id = $T and $cc < '$W'")"
     if [ "$upd" = yes ]; then mw="$(q "select count(*) from $t where company_id = $T and $cc < '$W' and updated_at >= '$W'")"; else mw="-"; fi
     if [ "$del" = yes ]; then dw="$(q "select count(*) from $t where company_id = $T and deleted_at >= '$W'")"; else dw="-"; fi
     if [ "$actor" != "-" ]; then
@@ -3035,6 +3043,7 @@ stage2a_tenant_window_facts() {   # <since ts> <disposable company csv or -1> <d
     esac
     echo "${t}_created_window=$cw"; echo "${t}_modified_window=$mw"; echo "${t}_soft_deleted_window=$dw"
     echo "${t}_created_by_disposable=$cbd"; echo "${t}_created_by_tenant=$cbt"; echo "${t}_automated_explained=$auto"
+    echo "${t}_kept_ids_n=$kn"; echo "${t}_kept_ids_md5=$kd"
   done
   echo "tenant_audit_rows_window=$(q "select count(*) from audit_logs where company_id = $T and created_at >= '$W' and user_id in $s2a_tenant_users_in")"
   echo "disposable_audit_on_tenant=$(q "select count(*) from audit_logs where created_at >= '$W' and user_id in ($U) and company_id = $T")"
